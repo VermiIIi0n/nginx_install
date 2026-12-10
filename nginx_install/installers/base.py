@@ -3,7 +3,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from importlib import import_module
 import inspect
-import os
 from typing import Any
 
 from pydantic import (
@@ -31,11 +30,9 @@ def parse_enabled_flag(data: dict[str, Any]) -> bool:
 
 
 def is_builtin_module(modulename: str | None) -> bool:
-    if modulename in (None, BUILTIN_MODULE_ROOT):
+    if modulename is None:
         return True
-    from . import NginxInstaller, _non_core_installer_types
-
-    return any(modulename == cls.__module__ for cls in (NginxInstaller, *_non_core_installer_types))
+    return modulename == BUILTIN_MODULE_ROOT or modulename.startswith(f"{BUILTIN_MODULE_ROOT}.")
 
 
 def get_cls_from_dict(data: dict[str, Any]) -> type[BaseInstaller]:
@@ -46,8 +43,6 @@ def get_cls_from_dict(data: dict[str, Any]) -> type[BaseInstaller]:
     if not isinstance(classname, str) or not classname:
         raise ValueError(f"Invalid installer classname: {classname!r}")
 
-    if os.geteuid() == 0 and not is_builtin_module(modulename):
-        raise ValueError("External Python installers must be loaded as a non-root user")
     mod = import_module(modulename)
     cls = getattr(mod, classname)
     if not isinstance(cls, type) or not issubclass(cls, BaseInstaller):

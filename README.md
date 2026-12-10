@@ -93,11 +93,7 @@ nginx-install install
 
 **Workspace safety:** Configuration is validated before any workspace changes occur. Managed workspaces publish new build generations atomically on success and clean only recorded generations; unrelated directories or existing files outside managed generations are never erased. Use `--keep-build` to preserve the managed workspace after `install` or `uninstall`.
 
-Currently only partial support for cross-compiling. If your target system matches the build system, you can copy the managed build workspace to the target system and run `install --no-build` there. The target selects runtime packages using the active configuration and its own package database.
-
-For a legacy build tree, the installer runs the staged binary as the build user to check its flavor and version. An exact version or version range works offline. A release channel such as `stable` requires a lookup of the current upstream release.
-
-Use physical directory paths for custom installation destinations. The host helper accepts standard Debian directory aliases such as `/var/run` pointing to `/run`.
+Currently only partial support for cross-compiling. If your target system matches the build system, you can copy the managed build workspace to the target system and run `install --no-build` there.
 
 **Change `-march` in `config.yaml` if you are installing on systems with different CPUs**
 
@@ -145,8 +141,6 @@ You can add your own modules by subclassing `BaseInstaller`. Every `Installer` c
 - `clean`
 
 Disabled external plugins in `config.yaml` are never imported.
-
-When an enabled external plugin is configured under sudo, the CLI runs as the selected build user before loading the plugin. That user needs access to the configuration and workspace. Privileged host actions use the usual sudo path. Plugins that require additional target packages can declare distribution package names in `runtime_apt_packages(ctx)`.
 
 ### Context
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -23,16 +22,6 @@ from .installers import (
     from_dict,
 )
 from .installers.base import is_builtin_module, parse_enabled_flag
-
-
-def has_enabled_external_plugin(data: dict[str, Any]) -> bool:
-    installers = data.get("installers")
-    return isinstance(installers, list) and any(
-        isinstance(item, dict)
-        and parse_enabled_flag(item)
-        and not is_builtin_module(item.get("modulename"))
-        for item in installers
-    )
 
 
 class BaseConfig(BaseModel):
@@ -69,11 +58,19 @@ class Config(BaseConfig):
         if not isinstance(data, dict):
             return data
 
+        raw_installers = data.get("installers")
         raw_paths = data.get("pymodule_paths")
-        if not isinstance(raw_paths, list) or not has_enabled_external_plugin(data):
+        if not isinstance(raw_installers, list) or not isinstance(raw_paths, list):
             return data
-        if os.geteuid() == 0:
-            raise ValueError("External Python installers must be loaded as a non-root user")
+
+        has_enabled_external = any(
+            isinstance(item, dict)
+            and parse_enabled_flag(item)
+            and not is_builtin_module(item.get("modulename"))
+            for item in raw_installers
+        )
+        if not has_enabled_external:
+            return data
 
         for raw_path in raw_paths:
             path = Path(raw_path).resolve()
