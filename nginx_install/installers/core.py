@@ -681,17 +681,16 @@ class NginxInstaller(BuiltinInstaller):
     def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
         """Compute runtime Debian/Ubuntu packages needed by the configured/built NGINX."""
         pkgs: list[str] = list(RUNTIME_APT_PACKAGES)
-        recorded = list(ctx.runtime_packages)
-        recorded_lower = {p.lower() for p in recorded}
+        providers = ctx.runtime_packages
 
         has_pcre_disabled = any(
             opt == "--without-pcre" or opt.startswith("--with-pcre=")
             for opt in self.configure_opts
         )
         if not has_pcre_disabled and not any(
-            p.startswith("libpcre") for p in recorded_lower
+            p.startswith("libpcre") for p in providers
         ):
-            pkgs.append("libpcre3")
+            pkgs.append("libpcre2-8-0" if "libpcre2-8.so.0" in ctx.required_shared_libs else "libpcre3")
 
         has_geoip = any(
             opt in (
@@ -702,17 +701,17 @@ class NginxInstaller(BuiltinInstaller):
             )
             for opt in self.configure_opts
         )
-        if has_geoip and not any(p.startswith("libgeoip") for p in recorded_lower):
+        if has_geoip and not any(p.startswith("libgeoip") for p in providers):
             pkgs.append("libgeoip1")
 
         has_perl = any(
             opt in ("--with-http_perl_module", "--with-http_perl_module=dynamic")
             for opt in self.configure_opts
         )
-        if has_perl and not any(p.startswith("libperl") for p in recorded_lower):
+        if has_perl and not any(p.startswith("libperl") for p in providers):
             pkgs.append("perl")
 
-        pkgs.extend(recorded)
+        pkgs.extend(providers)
         for inst in ctx.cfg.installers:
             if inst.enabled:
                 pkgs.extend(inst.runtime_apt_packages(ctx))

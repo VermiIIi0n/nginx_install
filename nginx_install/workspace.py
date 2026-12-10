@@ -15,6 +15,7 @@ import subprocess
 import threading
 from typing import Any
 
+from .host import missing_runtime_libraries, runtime_binary_paths
 from .sources import parse_elf_needed_libraries, sha256_file
 
 
@@ -26,7 +27,6 @@ META_FILENAME = "meta.json"
 FORMAT_VERSION = 1
 
 _LOCK_FILES = frozenset({WORKSPACE_LOCK, WORKSPACE_OP_LOCK})
-_VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1", "vdso64.so.1"})
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.RLock] = {}
@@ -458,38 +458,13 @@ def collect_runtime_requirements(
     norm_modules = os.path.normpath(modules_path)
     norm_prefix = os.path.normpath(config_prefix)
 
-    provided_sonames: set[str] = {
-        os.path.basename(hp) for hp in staged_inventory
-    }
+    def binaries() -> Iterator[tuple[str, tuple[list[str], list[str]]]]:
+        for path in runtime_binary_paths(staged_inventory, norm_sbin, norm_modules, norm_prefix):
+            target = stage_root / path.lstrip("/")
+            if target.is_file() and not target.is_symlink():
+                yield path, parse_elf_needed_libraries(target)
 
-    inspect_targets: list[Path] = []
-    for host_path, entry in sorted(staged_inventory.items()):
-        if entry.get("kind") != "file":
-            continue
-        norm_hp = os.path.normpath(host_path)
-        is_sbin = norm_hp == norm_sbin
-        is_mod = (
-            norm_hp.startswith(f"{norm_modules}/")
-            and (".so" in os.path.basename(norm_hp))
-        )
-        is_openresty_bin = norm_hp == f"{norm_prefix}/nginx/sbin/nginx"
-        is_perl_so = (
-            norm_hp.endswith("/auto/nginx/nginx.so")
-            or norm_hp.endswith("/nginx.so")
-        )
-        if is_sbin or is_mod or is_openresty_bin or is_perl_so:
-            inspect_targets.append(stage_root / norm_hp.lstrip("/"))
-
-    needed: set[str] = set()
-    for target in inspect_targets:
-        if not target.is_file() or target.is_symlink():
-            continue
-        libs, _ = parse_elf_needed_libraries(target)
-        for lib in libs:
-            if lib not in provided_sonames and lib not in _VDSO_NAMES:
-                needed.add(lib)
-
-    sorted_libs = sorted(needed)
+    sorted_libs = missing_runtime_libraries(staged_inventory, binaries())
     runtime_packages = _resolve_dpkg_packages_for_libs(sorted_libs)
     return {
         "shared_libraries": sorted_libs,

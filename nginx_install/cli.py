@@ -18,7 +18,7 @@ from semantic_version import SimpleSpec, Version
 import yaml
 
 from . import __version__
-from .config import Config
+from .config import Config, has_enabled_external_plugin
 from .context import Context
 from .installers.base import BaseInstaller
 from .sources import normalize_git_url, redact_argv, redact_text, redact_url
@@ -393,19 +393,48 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
         )
 
 
-def _load_and_validate_config(config_path: Path) -> Config:
+def _read_config(config_path: Path) -> dict[str, Any]:
     raw_text = config_path.read_text(encoding="utf-8")
     loaded = yaml.safe_load(raw_text)
     if loaded is None:
         loaded = {}
     if not isinstance(loaded, dict):
         raise ValueError(f"Config file {config_path} must contain a YAML mapping")
-    return Config.model_validate(loaded)
+    return loaded
 
 
-async def _stage_legacy_tree(ctx: Context, nginx_src_dir: Path) -> dict[str, dict[str, Any]]:
-    stage_dir = Path(tempfile.mkdtemp(prefix="nginx_install-legacy-stage-"))
-    ctx.stage_dir_override = stage_dir
+async def _run_as_plugin_user(argv: Sequence[str], explicit_user: str | None) -> int:
+    """Start the CLI under its build account before importing third-party Python."""
+    account = pwd.getpwnam(_resolve_build_user(explicit_user, require_non_root=True))
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "nginx_install", *argv,
+        user=account.pw_uid,
+        group=account.pw_gid,
+        extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+        env={
+            **os.environ,
+            "HOME": account.pw_dir,
+            "USER": account.pw_name,
+            "LOGNAME": account.pw_name,
+        },
+    )
+    return await child.wait()
+
+
+def _inspect_staged_runtime(ctx: Context, inventory: dict[str, dict[str, Any]]) -> None:
+    requirements = collect_runtime_requirements(
+        ctx.stage_dir, inventory,
+        sbin_path=str(ctx.core.sbin_path),
+        modules_path=str(ctx.core.modules_path),
+        config_prefix=str(ctx.core.config_prefix),
+    )
+    ctx.staged_inventory = inventory
+    ctx.required_shared_libs = requirements["shared_libraries"]
+    ctx.runtime_packages = requirements["runtime_packages"]
+
+
+async def _stage_legacy_tree(ctx: Context, nginx_src_dir: Path) -> None:
+    stage_dir = ctx.stage_dir
     if os.geteuid() == 0 and ctx.build_user != "root":
         _chown_tree_to_user(stage_dir, ctx.build_user)
 
@@ -417,20 +446,25 @@ async def _stage_legacy_tree(ctx: Context, nginx_src_dir: Path) -> dict[str, dic
     rs.raise_for_returncode()
     inventory = collect_staged_inventory(stage_dir)
     expected_sbin = os.path.normpath(str(ctx.core.sbin_path))
-    if expected_sbin not in inventory:
+    if inventory.get(expected_sbin, {}).get("kind") != "file":
         raise WorkspaceError(
             f"Legacy build staged inventory does not contain expected binary {expected_sbin}"
         )
-    rt_reqs = collect_runtime_requirements(
-        stage_dir,
-        inventory,
-        sbin_path=str(ctx.core.sbin_path),
-        modules_path=str(ctx.core.modules_path),
-        config_prefix=str(ctx.core.config_prefix),
-    )
-    ctx.required_shared_libs = rt_reqs["shared_libraries"]
-    ctx.runtime_packages = rt_reqs["runtime_packages"]
-    return inventory
+    binary = stage_dir / expected_sbin.lstrip("/")
+    probe = await ctx.run_cmd([str(binary), "-v"], user=ctx.build_user)
+    probe.raise_for_returncode()
+    output = probe.get_error_str() + "\n" + probe.get_output_str()
+    product = "nginx" if ctx.core.flavor == "vanilla" else "(?:ngx_)?openresty"
+    match = re.search(rf"^(?:nginx|openresty) version: {product}/(\S+)", output, re.MULTILINE)
+    if match is None:
+        raise WorkspaceError(f"Cannot identify the staged binary as a {ctx.core.flavor} build")
+    requested = ctx.core.nginx_version.strip()
+    if requested in ("stable", "mainline", "latest"):
+        releases = await ctx.core.get_versions(ctx.client)
+        requested = str(releases.get_matching_version(requested))
+    _check_version_compatibility(requested, None, match[1])
+    ctx.resolved_version = _normalize_version_str(match[1])
+    _inspect_staged_runtime(ctx, inventory)
 
 
 async def main(argv: Sequence[str] | None = None) -> int:
@@ -461,7 +495,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
     # Validate declarative configuration BEFORE touching any workspace or elevating.
     try:
-        config = _load_and_validate_config(config_path)
+        raw_config = _read_config(config_path)
+        if os.geteuid() == 0 and has_enabled_external_plugin(raw_config):
+            return await _run_as_plugin_user(sys.argv[1:] if argv is None else argv, args.user)
+        config = Config.model_validate(raw_config)
     except Exception as exc:
         err_msg = f"Invalid configuration in {config_path}: {redact_text(str(exc))}\n"
         sys.stderr.write(err_msg)
@@ -478,6 +515,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     active_gen: Generation | None = None
     reused_prepared_gen = False
     legacy_nginx_src: Path | None = None
+    prebuilt_meta: dict[str, Any] | None = None
     retained_temp_ws: Path | None = None
     ctx_log_dir: Path | None = None
     explicit_build_dir = Path(args.build_dir).resolve() if args.build_dir else None
@@ -532,6 +570,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             ctx_log_dir = scratch / "logs"
             if explicit_build_dir is not None and is_managed_workspace(explicit_build_dir):
                 workspace = Workspace.open_or_create(explicit_build_dir, allow_create=False)
+                op_lock = workspace.acquire_operation_lock()
                 active_gen = workspace.get_current_generation()
                 ctx_build_dir = active_gen.root if active_gen is not None else workspace.root
                 ctx_workspace_root = workspace.root
@@ -542,8 +581,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             assert explicit_build_dir is not None
             if is_managed_workspace(explicit_build_dir):
                 workspace = Workspace.open_or_create(explicit_build_dir, allow_create=False)
-                if not args.keep_build:
-                    op_lock = workspace.acquire_operation_lock()
+                op_lock = workspace.acquire_operation_lock()
                 active_gen = workspace.get_current_generation()
                 if active_gen is None:
                     raise WorkspaceError(
@@ -560,6 +598,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if not isinstance(staged_files, dict):
                     raise WorkspaceError("Workspace generation is missing staged_files inventory")
                 verify_staged_inventory(active_gen.stage_dir, staged_files)
+                prebuilt_meta = meta
                 ctx_build_dir = active_gen.root
                 ctx_workspace_root = workspace.root
             else:
@@ -610,6 +649,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
 
             ctx_build_dir = active_gen.root
             ctx_workspace_root = workspace.root
+
+        ctx = Context(
+            config, ctx_build_dir, args.dry, args.verbose, args.quiet, build_user,
+            workspace_root=ctx_workspace_root, log_dir=ctx_log_dir,
+        )
     except Exception as exc:
         if op_lock is not None:
             op_lock.release()
@@ -620,32 +664,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"An error occurred: {redact_text(str(exc))}\n")
         return 1
 
-    ctx = Context(
-        config,
-        ctx_build_dir,
-        args.dry,
-        args.verbose,
-        args.quiet,
-        build_user,
-        workspace_root=ctx_workspace_root,
-        log_dir=ctx_log_dir,
-    )
     ctx.active_owners = ["core", *enabled_installer_names]
     ctx.workspace_lock = op_lock
-
-    if active_gen is not None and action == "install" and args.no_build and not args.dry:
-        gen_meta = active_gen.load_meta()
-        ctx.staged_inventory = gen_meta.get("staged_files")
-        ctx.needs_ldconfig = bool(gen_meta.get("needs_ldconfig", False))
-        ctx.resolved_version = gen_meta.get("resolved_version")
-        ctx.required_shared_libs = list(gen_meta.get("required_shared_libs") or [])
-        ctx.runtime_packages = list(gen_meta.get("runtime_packages") or [])
 
     logger = ctx.logger
     logger.debug("All extra installers in config: %s", all_installer_names)
     logger.info("Enabled extra installers: %s", enabled_installer_names)
 
     try:
+        if prebuilt_meta is not None:
+            ctx.needs_ldconfig = bool(prebuilt_meta.get("needs_ldconfig", False))
+            ctx.resolved_version = prebuilt_meta.get("resolved_version")
+            # Package selection belongs to the target host. A transferred manifest is build input.
+            _inspect_staged_runtime(ctx, prebuilt_meta["staged_files"])
+
         if action == "clean":
             config.core.apply_flavor_constraints(ctx)
             active_extras = [i for i in config.installers if i.enabled]
@@ -691,23 +723,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
             await asyncio.gather(*(i.build(ctx) for i in active_extras))
             if active_gen is not None and not args.dry:
                 inventory = collect_staged_inventory(active_gen.stage_dir)
-                rt_reqs = collect_runtime_requirements(
-                    active_gen.stage_dir,
-                    inventory,
-                    sbin_path=str(config.core.sbin_path),
-                    modules_path=str(config.core.modules_path),
-                    config_prefix=str(config.core.config_prefix),
-                )
-                ctx.staged_inventory = inventory
-                ctx.required_shared_libs = rt_reqs["shared_libraries"]
-                ctx.runtime_packages = rt_reqs["runtime_packages"]
+                _inspect_staged_runtime(ctx, inventory)
                 built_meta = active_gen.load_meta()
                 built_meta["state"] = "built"
                 built_meta["resolved_version"] = ctx.resolved_version
                 built_meta["needs_ldconfig"] = ctx.needs_ldconfig
                 built_meta["staged_files"] = inventory
-                built_meta["required_shared_libs"] = rt_reqs["shared_libraries"]
-                built_meta["runtime_packages"] = rt_reqs["runtime_packages"]
+                built_meta["required_shared_libs"] = ctx.required_shared_libs
+                built_meta["runtime_packages"] = ctx.runtime_packages
                 active_gen.save_meta(built_meta)
                 if workspace is not None:
                     workspace.publish_generation(active_gen.gen_id, prune_previous=True)
@@ -717,9 +740,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
             active_extras = [i for i in config.installers if i.enabled]
             ctx.active_owners = ["core", *(i.classname for i in active_extras)]
             if legacy_nginx_src is not None and not args.dry:
-                ctx.staged_inventory = await _stage_legacy_tree(ctx, legacy_nginx_src)
-                if ctx.stage_dir_override is not None:
-                    ephemeral_dirs.append(ctx.stage_dir_override)
+                ctx.stage_dir_override = Path(tempfile.mkdtemp(prefix="nginx_install-legacy-stage-"))
+                ephemeral_dirs.append(ctx.stage_dir_override)
+                await _stage_legacy_tree(ctx, legacy_nginx_src)
 
             await config.core.install(ctx)
             await asyncio.gather(*(i.install(ctx) for i in active_extras))
@@ -810,21 +833,23 @@ async def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     finally:
-        await ctx.aclose()
-        if op_lock is not None:
-            op_lock.release()
-        kept_ws = explicit_build_dir or retained_temp_ws
-        if (
-            kept_ws is not None
-            and kept_ws.exists()
-            and not args.dry
-            and is_managed_workspace(kept_ws)
-            and os.geteuid() == 0
-            and build_user != "root"
-        ):
-            _chown_tree_to_user(kept_ws, build_user)
-        for d in ephemeral_dirs:
-            shutil.rmtree(d, ignore_errors=True)
+        try:
+            await ctx.aclose()
+            kept_ws = explicit_build_dir or retained_temp_ws
+            if (
+                kept_ws is not None
+                and kept_ws.exists()
+                and not args.dry
+                and is_managed_workspace(kept_ws)
+                and os.geteuid() == 0
+                and build_user != "root"
+            ):
+                _chown_tree_to_user(kept_ws, build_user)
+            for d in ephemeral_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+        finally:
+            if op_lock is not None:
+                op_lock.release()
 
     return 0
 
