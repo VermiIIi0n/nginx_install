@@ -1,17 +1,24 @@
-from .base import BaseInstaller, BuiltinInstaller, from_dict
-from .core import NginxInstaller
-from .openssl import OpenSSLInstaller
-from .zlib_cf import ZlibCFInstaller
-from .headers_more import HeadersMoreInstaller
-from .fancyindex import FancyIndexInstaller
-from .http_tls_dyn_size import DynamicResizeTLSInstaller
-from .brotli import BrotliInstaller
-from .geoip2 import GeoIP2Installer
-from .general_git import GeneralGitInstaller
-from .subfilter import SubFilterInstaller
-from .ndk import NginxDevKitInstaller
+from __future__ import annotations
 
-_non_core_installer_types: list[type] = [
+from .base import (
+    BaseInstaller,
+    BuiltinInstaller,
+    DisabledPluginInstaller,
+    from_dict,
+)
+from .brotli import BrotliInstaller
+from .core import NginxInstaller
+from .fancyindex import FancyIndexInstaller
+from .general_git import GeneralGitInstaller
+from .geoip2 import GeoIP2Installer
+from .headers_more import HeadersMoreInstaller
+from .http_tls_dyn_size import DynamicResizeTLSInstaller
+from .ndk import NginxDevKitInstaller
+from .openssl import OpenSSLInstaller
+from .subfilter import SubFilterInstaller
+from .zlib_cf import ZlibCFInstaller
+
+_non_core_installer_types: list[type[BaseInstaller]] = [
     OpenSSLInstaller,
     HeadersMoreInstaller,
     FancyIndexInstaller,
@@ -27,6 +34,7 @@ _non_core_installer_types: list[type] = [
 __all__ = [
     "BaseInstaller",
     "BuiltinInstaller",
+    "DisabledPluginInstaller",
     "NginxInstaller",
     "OpenSSLInstaller",
     "ZlibCFInstaller",

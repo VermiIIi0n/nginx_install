@@ -1,63 +1,122 @@
+from __future__ import annotations
+
+import hashlib
 from os.path import relpath
-from pydantic import Field
 from pathlib import Path
-from urllib.parse import urlparse, quote
+import re
+from urllib.parse import urlparse
+
+from pydantic import Field, field_validator, model_validator
+
+from ..context import Context
+from ..sources import normalize_git_url, validate_git_ref, validate_git_url
 from .base import BuiltinInstaller
+
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SLUG_STRIP_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class GeneralGitInstaller(BuiltinInstaller):
     """
     # GeneralGitInstaller
-    Many modules simply require a git clone and
-     add `--add-module` to the `configure` options.
+    Many modules simply require a git clone and adding `--add-module`
+    (or `--add-dynamic-module`) to the `configure` options.
 
-    This class is a general installer for such modules.
+    By default, pulls the newest non-prerelease release tag when available or
+    falls back to the remote default branch (`main`/`master`/`HEAD`), unless
+    `ref` is explicitly configured.
 
     ## Key fields
-    - `name`: The name of the module, used for git destination, optional.
+    - `name`: Optional safe single directory name under the workspace modules dir.
     - `url`: The git URL to clone.
-    - `post_cmds`: Optional, list of commands to run after `git clone`
-      inside the module directory.
-    - `ngx_modulenames`: Optional, dynamic *.so names, may be used for testing.
+    - `ref`: Optional tag, branch, or commit SHA to check out.
+    - `prefer_release_tag`: When `ref` is unset, prefer newest release tag before default branch.
+    - `post_cmds`: Optional list of shell hook commands to run after checkout.
+    - `ngx_modulenames`: Optional dynamic `*.so` module names.
     """
+
     enabled: bool = False
     dynamic: bool = False
-    name: str = ''
-    url: str = ''
+    name: str = ""
+    url: str = ""
+    ref: str | None = None
+    prefer_release_tag: bool = True
     post_cmds: list[str] = Field(default_factory=list)
     ngx_modulenames: list[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def validate_module_name(cls, v: str) -> str:
+        if v == "":
+            return ""
+        if not _SAFE_NAME_RE.match(v) or ".." in v:
+            raise ValueError(
+                f"Invalid module directory name {v!r}: must be a single safe path segment"
+            )
+        return v
+
+    @field_validator("ref")
+    @classmethod
+    def validate_optional_ref(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return validate_git_ref(v)
+
+    @model_validator(mode="after")
+    def validate_when_enabled(self) -> GeneralGitInstaller:
+        if self.enabled:
+            validate_git_url(self.url)
+        return self
 
     @property
     def git_dest(self) -> Path:
         if self.name:
-            return Path(quote(self.name))
-        return Path(quote(urlparse(self.url).netloc))
+            return Path(self.name)
+        normalized = normalize_git_url(self.url)
+        parsed = urlparse(normalized)
+        path_tail = Path(parsed.path.rstrip("/")).name if parsed.path else ""
+        slug = _SLUG_STRIP_RE.sub("-", path_tail).strip("-.") or "git-module"
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:10]
+        return Path(f"{slug}-{digest}")
 
-    async def prepare(self, ctx):
+    @property
+    def module_dest(self) -> Path:
+        return self.git_dest
+
+    async def prepare(self, ctx: Context) -> None:
         logger = ctx.logger
-        if not self.url.strip():
-            raise ValueError(f"{self}: url is empty")
+        clean_url = validate_git_url(self.url)
 
         task = ctx.progress.add_task(
             f"Prepare {self.git_dest}",
-            total=1+len(self.post_cmds),
+            total=1 + len(self.post_cmds),
         )
-        logger.debug("%s: Preparing git for %s", self, self.git_dest)
+        logger.debug("%s: Preparing git module %s", self, self.git_dest)
 
-        path = ctx.build_dir / self.git_dest
-        logger.debug("%s: Cloning FancyIndex into %s", self, path)
+        modules_root = ctx.modules_dir.resolve()
+        path = (modules_root / self.git_dest).resolve()
+        if path == modules_root or not path.is_relative_to(modules_root):
+            raise ValueError(
+                f"{self}: module destination {self.git_dest!r} escapes {modules_root}"
+            )
 
         await ctx.git_clone(
-            self.url,
-            path.resolve(),
+            clean_url,
+            path,
+            ref=self.ref,
+            prefer_release_tag=self.prefer_release_tag,
         )
 
         for cmd in self.post_cmds:
-            logger.debug("%s: Running post command: %s", self, cmd)
-            await ctx.run_cmd(
+            logger.debug("%s: Running post command", self)
+            rs = await ctx.run_cmd(
                 cmd,
-                cwd=path.resolve(),
+                cwd=path,
+                shell=True,
+                user=ctx.build_user,
             )
+            rs.raise_for_returncode()
             ctx.progress.update(task, advance=1)
 
         ctx.core.configure_opts.append(
@@ -67,14 +126,14 @@ class GeneralGitInstaller(BuiltinInstaller):
 
         ctx.progress.update(task, advance=1)
 
-    async def build(self, ctx):
-        ...
+    async def build(self, ctx: Context) -> None:
+        return None
 
-    async def install(self, ctx):
-        ...
+    async def install(self, ctx: Context) -> None:
+        return None
 
-    async def uninstall(self, ctx):
-        ...
+    async def uninstall(self, ctx: Context) -> None:
+        return None
 
-    async def clean(self, ctx):
-        ...
+    async def clean(self, ctx: Context) -> None:
+        return None

@@ -1,6 +1,6 @@
 # Auto Nginx Installation Script
 
-This script is designed to install Nginx on modern Ubuntu, other Debian-based systems might also work.
+This script is designed to install Nginx on modern Ubuntu; other Debian-based systems might also work.
 
 ## Supported Modules
 
@@ -39,10 +39,10 @@ poetry install
 
 ## Quick Start
 
-Create a `config.yaml`, use any `action` as the first argument, it won't actually run if `config.yaml` is not found.
+Create a `config.yaml` by running any action when `config.yaml` does not yet exist:
 
 ```bash
-nginx-install uninstall --dry ## creates a config.yaml file and quits
+nginx-install uninstall --dry  # creates a config.yaml file and quits
 ```
 
 Edit your `config.yaml` and run the following command to install Nginx:
@@ -51,7 +51,7 @@ Edit your `config.yaml` and run the following command to install Nginx:
 nginx-install install
 ```
 
-To uninstall Nginx, use the following command:
+To uninstall Nginx and restore any previously displaced files and service state:
 
 ```bash
 nginx-install uninstall
@@ -65,84 +65,74 @@ nginx-install uninstall
 nginx-install { prepare | build | install | uninstall | clean } [build_dir]
 ```
 
-When you first run the script, you will be asked to create a `config.yaml` under the current directory. You may not want to run as root when creating the `config.yaml` file.
-You can also specify the file using the `-c`/`--config` option.
+When you first run the script, you will be asked to create a `config.yaml` under the current directory. You can also specify the file using the `-c`/`--config` option.
 
 The first positional argument is the action to be performed.
 
-The second positional argument is optional and is used to specify the build directory. If not specified, the default build directory is used.
+The second positional argument is optional and is used to specify the managed workspace directory. If not specified, an ephemeral temporary workspace is used.
 
-When running the script for real business, you will be prompted to run as root, because the script needs to install packages and create directories.
+Sources are downloaded, verified, and compiled under an unprivileged build user. NGINX, OpenResty, and OpenSSL follow future upstream releases dynamically (`stable`, `mainline`, `latest`, `lts`, or semantic version ranges) and verify every archive via its official detached `.tar.gz.asc` PGP signature against bundled vendor keyrings (`nginx.asc`, `openresty.asc`, `openssl.asc`) without hardcoded SHA-256 digests (optional `sha256` overrides are also supported). Only upstream artifacts that do not publish PGP signatures (`libmaxminddb` and `geoipupdate`) use pinned SHA-256 digests. Root privileges are requested only for package installation and isolated host deployment/uninstallation.
 
-To just build the Nginx binary, use the following command:
-
-```bash
-nginx-install build ./build  # Or any other build directory
-```
-
-To just install without building, use the following command:
+To just build the Nginx binary:
 
 ```bash
-nginx-install install --no-build ./build  # Or any other build directory
+nginx-install build ./build
 ```
 
-To build and install Nginx, use the following command:
+To install from a previously built workspace without rebuilding or fetching build dependencies:
 
 ```bash
-nginx-install install  # Here the build directory is in a tmp dir
+nginx-install install --no-build ./build
 ```
 
-**`build` and plain `install` both delete the previous build directory and create a new one.**
+To build and install Nginx in one step:
 
-Currently only partial support for cross-compiling. If your target system is the same as the build system, you can copy the build directory to the target system and run `install --no-build` there.
+```bash
+nginx-install install
+```
 
-**Change `-march` in `config.yaml` if your are installing on systems with different CPU**
+**Workspace safety:** Configuration is validated before any workspace changes occur. Managed workspaces publish new build generations atomically on success and clean only recorded generations; unrelated directories or existing files outside managed generations are never erased. Use `--keep-build` to preserve the managed workspace after `install` or `uninstall`.
 
-By default, `core` installer will use `-march=native` flag, this may cause problems on other systems.
+Currently only partial support for cross-compiling. If your target system matches the build system, you can copy the managed build workspace to the target system and run `install --no-build` there.
 
-Check your `-march` by running `gcc -march=native -Q --help=target | grep march` on your target system and change `-march` in `config.yaml` accordingly.
+**Change `-march` in `config.yaml` if you are installing on systems with different CPUs**
+
+By default, the `core` installer uses `-march=native`, which may cause problems on other systems. Check your `-march` by running `gcc -march=native -Q --help=target | grep march` on your target system and adjust `core.cc_opts` in `config.yaml` accordingly.
 
 ### Installed by `git clone`
 
-If you cloned the repository, use the following command to run the script:
+If you cloned the repository, run:
 
 ```bash
-poetry run `which python` nginx_install <...>
+poetry run python -m nginx_install <...>
 ```
 
 ## Dry Run
 
-Use `--dry` to run the script in dry-run mode. In this mode, the script will not change anything outside of `build_dir` but will print the commands to be executed.
+Use `--dry` to run the script in dry-run mode. Dry runs execute strictly as the invoking user (never requesting root), use a private temporary scratch directory, do not modify `build_dir` or any host files, and print the planned actions.
 
 ```bash
 nginx-install --dry build
 ```
 
-**no root should be required if you have access to the build directory.**
-
 ## Configuration
 
-The `config.yaml` file is used to specify the version of Nginx to be installed, the modules to be included, and the build options.
+The `config.yaml` file specifies the version of Nginx to install, the enabled modules, and the build options.
 
-Use `-c`/`--config` to specify the path of the `config.yaml` file. By default, it is `config.yaml` under the current directory.
-
-If not specified, the script will search for the `./config.yaml` file, and if not found, it will ask you to create one.
-
-If `-q`/`--quiet` is specified, the script will not ask you to create one and will exit with an error if not found.
+Use `-c`/`--config` to specify the path of the `config.yaml` file (defaults to `./config.yaml`). If `-q`/`--quiet` is specified and the file does not exist, the script exits with status 1 without prompting.
 
 Useful options in `config.yaml`:
 
-- `version`: The version of Nginx to be installed. Can be `stable`, `mainline`, `latest`, or a simple spec version (e.g. `1.21.3`, `^1.24.0`, `<=1.26.0`).
-- `core.flavor`: Can be vanilla and openresty
-- `pymodule_paths`: A list of paths to Python modules. Convenient for adding custom `Installer` classes.
+- `core.nginx_version`: The version of Nginx (or OpenResty) to install. Can be `stable`, `mainline`, `latest`, an exact version (e.g. `1.30.9`), or a semantic version range (e.g. `^1.28.0`, `<=1.30.9`). Tracks future upstream releases automatically and verifies `.tar.gz.asc` PGP signatures against the bundled vendor keyring.
+- `core.flavor`: `vanilla` or `openresty`.
+- `core.cc_opts` / `core.ld_opts`: Compiler and linker flags passed as single `--with-cc-opt` and `--with-ld-opt` arguments.
+- `OpenSSLInstaller.version`: `lts` (default), `latest`, an exact version (e.g. `3.5.10`), or a semantic version range; verified via `.tar.gz.asc` against the bundled OpenSSL PGP keyring.
+- Git module `url` / `ref`: Built-in Git modules automatically fetch their newest non-prerelease tag (or default branch for untagged/branch-maintained modules). Set `url` and/or `ref` (tag, branch, or commit SHA) in `config.yaml` to override the source.
+- `pymodule_paths`: A list of paths to Python modules for adding custom `Installer` classes (only loaded when a custom plugin is enabled).
 
 ## Customization
 
-You can easily add your own modules to modify the installation of Nginx (e.g. add custom modules, change build options, etc.).
-
-All `Installer` classes are descendants of the `BaseInstaller` class.
-
-Every `Installer` class has 5 `async` methods corresponding to the 5 stages of the installation process:
+You can add your own modules by subclassing `BaseInstaller`. Every `Installer` class implements 5 `async` methods corresponding to the 5 stages:
 
 - `prepare`
 - `build`
@@ -150,27 +140,22 @@ Every `Installer` class has 5 `async` methods corresponding to the 5 stages of t
 - `uninstall`
 - `clean`
 
-They all accept a special [`context`](#context) parameter, which contains useful information about the installation process. You must override these methods in inherited classes.
-
-During installation running, installers go through `prepare`, `build`, `install` and `clean` stages. During uninstallation running, installers go through `uninstall` and `clean` stages.
-
-A special `Installer` called `core` represents the core binary installer of Nginx. In every stage, the core installer methods are called first, and then the methods of other installers are called. The order of the other installers is random. This is done to reduce build time.
-
-You can access `core` through the `context` parameter. Parameters like Nginx `configure options` are stored in `core` and can be modified.
+Disabled external plugins in `config.yaml` are never imported.
 
 ### Context
 
-The `context` parameter is a dictionary containing the following attributes:
+The `ctx` (`Context`) argument exposes:
 
-- `build_dir`: The build directory.
-- `cfg`: The `Config` object from the `config.yaml` file.
+- `build_dir`: The active generation directory inside the workspace.
+- `workspace_root`: The managed workspace root directory.
+- `cfg`: The validated `Config` object.
 - `core`: The `NginxInstaller` object.
-- `verbose`: A boolean value indicating whether to print verbose information.
-- `quiet`: A boolean value indicating whether to print nothing unless an error occurs.
-- `dry_run`: A boolean value indicating whether to run the script in dry-run mode. You should respect this value in your custom installers. Don't actually change anything if `dry_run` is `True`.
-- `user`: The user who started the script.
-- `client`: A `httpx.AsyncClient` object. You can use it to download files from the internet.
-- `logger`: You can use it to log information.
-- `progress`: A `rich.progress.Progress` object. You can use it to show a progress bar.
-- `run_cmd`: An `async` function to run shell commands. You should use it to run shell commands in your custom installers. When `dry_run` is `True`, it will only print the command to be executed.
-- `download`: An `async` function to download files from the internet. You should use it to download files in your custom installers. It automatically shows a progress bar when downloading files.
+- `verbose`, `quiet`, `dry_run`: CLI flags. Always respect `dry_run` in custom installers.
+- `user`: The unprivileged build user.
+- `client`: An `httpx.AsyncClient` instance.
+- `logger`: Standard Python `logging.Logger`.
+- `progress`: A `rich.progress.Progress` instance.
+- `run_cmd`: `async` command runner defaulting to `shell=False` with argument vectors (`list[str]`); pass `shell=True` explicitly for trusted shell scripts.
+- `download`: `async` file downloader with progress bar, URL credential redaction, and optional SHA-256 verification.
+- `git_clone`: `async` Git checkout helper that resolves the newest non-prerelease tag or remote default branch (or an explicit `ref` / custom `url` from config) and verifies reused checkouts for origin, target revision, and clean worktree status.
+- `run_host_action`: Privileged host deployment helper executing in isolated mode (`python3 -I -S`).

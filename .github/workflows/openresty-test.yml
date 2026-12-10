@@ -7,6 +7,8 @@ on:
       - dev
     paths:
       - nginx_install/**
+      - tests/**
+      - scripts/**
       - poetry.lock
       - pyproject.toml
       - .github/workflows/openresty-test.yml
@@ -14,6 +16,8 @@ on:
     branches: [master]
     paths:
       - nginx_install/**
+      - tests/**
+      - scripts/**
       - poetry.lock
       - pyproject.toml
       - .github/workflows/openresty-test.yml
@@ -37,9 +41,9 @@ jobs:
             dynamic: "true"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
@@ -49,7 +53,7 @@ jobs:
           poetry install
       - name: Run test suite
         run: |
-          poetry run py.test -v --cov=nginx_install
+          poetry run pytest -v --cov=nginx_install
         if: matrix.python-version != 'pypy3.10'
       - name: Perform type check
         run: |
@@ -76,25 +80,12 @@ jobs:
           nginx_install uninstall --dry --verbose
       - name: Wet test - separate
         run: |
-          poetry build
-          pip install ./
-          sudo -E `which python` -m nginx_install prepare ./build
-          sudo -E `which python` -m nginx_install build ./build
-          sudo -E `which python` -m nginx_install install ./build --no-build
-          sudo -E `which python` -m nginx_install uninstall ./build
-          sudo -E `which python` -m nginx_install clean ./build
+          python -m nginx_install prepare ./build
+          python -m nginx_install build ./build
+          python -m nginx_install install ./build --no-build
+          python -m nginx_install uninstall ./build
+          python -m nginx_install clean ./build
       - name: Wet test - combined
         run: |
-          sudo -E `which python` -m nginx_install install
-          sudo -E `which python` -m nginx_install uninstall
-        # env:
-        #   MAXMIND_ID: ${{ secrets.MAXMIND_ID }}
-        #   MAXMIND_KEY: ${{ secrets.MAXMIND_KEY }}
-    # - name: Upload coverage result
-    #   env:
-    #     COVERALLS_REPO_TOKEN: ${{ secrets.COVERALLS_REPO_TOKEN }}
-    #   run: |
-    #      if [ -n "${COVERALLS_REPO_TOKEN}" ]; then
-    #         poetry run coveralls
-    #      fi
-    #   if: ${{ matrix.os == 'ubuntu-latest' && contains(matrix.python-version, '3.12') }}
+          python -m nginx_install install
+          python -m nginx_install uninstall

@@ -1,17 +1,163 @@
-import httpx
-import bs4
-import re
+from __future__ import annotations
+
+import asyncio
+from html.parser import HTMLParser
 import multiprocessing as mp
-from typing import Literal
-from semantic_version import Version, SimpleSpec
-from pydantic import Field
+import os
 from pathlib import Path
-from vermils.io import aio
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Literal
+
+import httpx
+from pydantic import Field, field_validator
+from semantic_version import SimpleSpec, Version
+
+from ..context import Context
+from ..sources import (
+    get_vendor_keyring_bytes,
+    normalize_sha256,
+    verify_pgp_signature,
+)
+from ..workspace import Workspace
 from .base import BuiltinInstaller
-from ..context import Context, Result
 
 
-ver_re = re.compile(r".*?\-(\d+\.\d+\.\d+)(\.\d+)?(?:\.tar\.gz)?$")
+_NGINX_TAR_RE = re.compile(r"(?:^|/)nginx-(\d+\.\d+\.\d+)\.tar\.gz$")
+_OPENRESTY_TAR_RE = re.compile(r"(?:^|/)(?:ngx_)?openresty-(\d+\.\d+\.\d+)\.(\d+)\.tar\.gz$")
+_EXACT_VANILLA_RE = re.compile(r"^(\d+\.\d+\.\d+)$")
+_EXACT_OPENRESTY_DOT_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
+_EXACT_OPENRESTY_DASH_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)$")
+_POSIX_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_.-]*[$]?$")
+
+BUILD_APT_PACKAGES: tuple[str, ...] = (
+    "build-essential",
+    "ca-certificates",
+    "curl",
+    "libpcre3",
+    "libpcre3-dev",
+    "autoconf",
+    "unzip",
+    "automake",
+    "libtool",
+    "tar",
+    "git",
+    "libssl-dev",
+    "zlib1g-dev",
+    "uuid-dev",
+    "lsb-release",
+    "libgeoip-dev",
+    "cmake",
+    "libperl-dev",
+    "patch",
+    "gnupg",
+)
+
+RUNTIME_APT_PACKAGES: tuple[str, ...] = (
+    "ca-certificates",
+    "zlib1g",
+)
+
+
+class _NginxDownloadParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_heading = False
+        self._heading_buf: list[str] = []
+        self._section: str | None = None
+        self.mainline: list[Version] = []
+        self.stable: list[Version] = []
+        self.legacies: list[Version] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        if tag_l in ("h1", "h2", "h3", "h4"):
+            self._in_heading = True
+            self._heading_buf = []
+        elif tag_l == "a" and self._section is not None:
+            attr_map = dict(attrs)
+            href = attr_map.get("href") or ""
+            m = _NGINX_TAR_RE.search(href)
+            if m:
+                ver = Version(m.group(1))
+                if self._section == "mainline":
+                    self.mainline.append(ver)
+                elif self._section == "stable":
+                    self.stable.append(ver)
+                elif self._section == "legacy":
+                    self.legacies.append(ver)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in ("h1", "h2", "h3", "h4") and self._in_heading:
+            self._in_heading = False
+            heading = "".join(self._heading_buf).strip().lower()
+            if heading == "mainline version":
+                self._section = "mainline"
+            elif heading == "stable version":
+                self._section = "stable"
+            elif heading == "legacy versions":
+                self._section = "legacy"
+            else:
+                self._section = None
+
+    def handle_data(self, data: str) -> None:
+        if self._in_heading:
+            self._heading_buf.append(data)
+
+
+class _OpenRestyDownloadParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._section: str | None = None
+        self.latest: list[Version] = []
+        self.legacies: list[Version] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = dict(attrs)
+        elem_id = (attr_map.get("id") or "").strip().lower()
+        if elem_id in ("latest-release", "lastest-release"):
+            self._section = "latest"
+        elif elem_id == "legacy-releases":
+            self._section = "legacy"
+        elif elem_id and tag_l in ("h1", "h2", "h3", "a") and self._section is not None:
+            if elem_id not in ("latest-release", "lastest-release", "legacy-releases"):
+                # Another top-level section anchor ends legacy list
+                if tag_l in ("h1", "h2") or "header-anchor" in (attr_map.get("class") or ""):
+                    self._section = None
+
+        if tag_l == "a" and self._section is not None:
+            href = attr_map.get("href") or ""
+            m = _OPENRESTY_TAR_RE.search(href)
+            if m:
+                ver = Version(f"{m.group(1)}-{m.group(2)}")
+                if self._section == "latest":
+                    self.latest.append(ver)
+                elif self._section == "legacy":
+                    self.legacies.append(ver)
+
+
+def parse_vanilla_download_html(html: str) -> VersionSheet:
+    parser = _NginxDownloadParser()
+    parser.feed(html)
+    parser.close()
+    if not parser.mainline:
+        raise ValueError("Failed to parse NGINX mainline version from download page")
+    if not parser.stable:
+        raise ValueError("Failed to parse NGINX stable version from download page")
+    return VersionSheet(parser.mainline[0], parser.stable[0], parser.legacies)
+
+
+def parse_openresty_download_html(html: str) -> VersionSheet:
+    parser = _OpenRestyDownloadParser()
+    parser.feed(html)
+    parser.close()
+    if not parser.latest:
+        raise ValueError("Failed to parse OpenResty latest release from download page")
+    latest = parser.latest[0]
+    return VersionSheet(latest, latest, parser.legacies)
 
 
 class VersionSheet:
@@ -31,20 +177,78 @@ class VersionSheet:
     def get_latest_matching(self, spec: SimpleSpec | None = None) -> Version:
         if spec is None:
             return max(self.all)
-        return max(filter(spec.search, self.all))
+        selected = spec.select(self.all)
+        if selected is None:
+            raise ValueError(
+                f"No available version matches specification {str(spec)!r}"
+            )
+        return selected
 
     def get_matching_version(self, v_spec_str: str) -> Version:
-        v_sheet = self
-        match v_spec_str.strip():
-            case "latest":
-                return v_sheet.latest
-            case "mainline":
-                return v_sheet.mainline
-            case "stable":
-                return v_sheet.stable
-            case _:
-                v_spec = SimpleSpec(v_spec_str)
-                return v_sheet.get_latest_matching(v_spec)
+        cleaned = v_spec_str.strip()
+        if not cleaned:
+            raise ValueError("Version specification must not be empty")
+        if cleaned == "latest":
+            return self.latest
+        if cleaned == "mainline":
+            return self.mainline
+        if cleaned == "stable":
+            return self.stable
+
+        # Normalize 4-part OpenResty versions like 1.27.1.2 -> 1.27.1-2
+        m_or = _EXACT_OPENRESTY_DOT_RE.match(cleaned)
+        if m_or:
+            cleaned = f"{m_or.group(1)}-{m_or.group(2)}"
+
+        v_spec = SimpleSpec(cleaned)
+        return self.get_latest_matching(v_spec)
+
+
+def _systemd_quote(value: str) -> str:
+    if any(ch in value for ch in (" ", "\t", '"', "'", "\\")):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
+
+
+def _query_perl_install_dirs() -> tuple[list[str], list[str]]:
+    perl_bin = shutil.which("perl")
+    if not perl_bin:
+        return [], []
+    try:
+        proc = subprocess.run(
+            [
+                perl_bin,
+                "-MConfig",
+                "-e",
+                (
+                    "for my $k (qw(installsitearch installarchlib installsitelib installprivlib)) "
+                    "{ print \"LIB:$Config{$k}\\n\" if defined $Config{$k} && length $Config{$k}; } "
+                    "for my $k (qw(installsiteman3dir installman3dir)) "
+                    "{ print \"MAN:$Config{$k}\\n\" if defined $Config{$k} && length $Config{$k}; }"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+    except OSError:
+        return [], []
+    if proc.returncode != 0:
+        return [], []
+    lib_dirs: list[str] = []
+    man_dirs: list[str] = []
+    for line in proc.stdout.splitlines():
+        if line.startswith("LIB:"):
+            val = line.removeprefix("LIB:").strip()
+            if val.startswith("/") and val not in lib_dirs:
+                lib_dirs.append(os.path.normpath(val))
+        elif line.startswith("MAN:"):
+            val = line.removeprefix("MAN:").strip()
+            if val.startswith("/") and val not in man_dirs:
+                man_dirs.append(os.path.normpath(val))
+    return lib_dirs, man_dirs
 
 
 class NginxInstaller(BuiltinInstaller):
@@ -52,6 +256,7 @@ class NginxInstaller(BuiltinInstaller):
 
     nginx_version: Literal["stable", "mainline", "latest"] | str = "stable"
     flavor: Literal["vanilla", "openresty"] = "vanilla"
+    sha256: str | None = None
     config_prefix: Path = Path("/etc/nginx")
     config_name: str = "nginx.conf"
     sbin_path: Path = Path("/usr/sbin/nginx")
@@ -64,18 +269,15 @@ class NginxInstaller(BuiltinInstaller):
     user: str = "www-data"
     group: str = "www-data"
     configure_opts: list[str] = Field(
-        default_factory=lambda:
-        [
+        default_factory=lambda: [
             "--http-client-body-temp-path=/var/cache/nginx/client_temp",
             "--http-proxy-temp-path=/var/cache/nginx/proxy_temp",
             "--http-fastcgi-temp-path=/var/cache/nginx/fastcgi_temp",
             "--http-scgi-temp-path=/var/cache/nginx/scgi_temp",
             "--http-uwsgi-temp-path=/var/cache/nginx/uwsgi_temp",
-
             "--with-pcre-jit",
             "--with-threads",
             "--with-file-aio",
-
             "--with-http_ssl_module",
             "--with-http_v2_module",
             "--with-http_v3_module",
@@ -93,33 +295,68 @@ class NginxInstaller(BuiltinInstaller):
             "--with-http_gzip_static_module",
             "--with-http_perl_module",
             "--with-http_geoip_module",
-
             "--with-stream",
             "--with-stream_ssl_module",
             "--with-stream_realip_module",
-
             "--with-mail=dynamic",
             "--with-mail_ssl_module",
         ]
     )
     cc_opts: list[str] = Field(
-        default_factory=lambda:
-        [
+        default_factory=lambda: [
             "-Wno-deprecated-declarations",
             "-Wno-ignore-qualifiers",
-            # "-g",
             "-O3",
             "-march=native",
             "-fPIC",
             "-Wdate-time",
             "-D_FORTIFY_SOURCE=2",
-            # "-flto",
             "-funroll-loops",
             "-ffunction-sections",
             "-fdata-sections",
-            "-Wl,--gc-sections"
         ]
     )
+    ld_opts: list[str] = Field(default_factory=lambda: ["-Wl,--gc-sections"])
+
+    @field_validator("user", "group")
+    @classmethod
+    def validate_account_name(cls, v: str) -> str:
+        if not _POSIX_ACCOUNT_RE.match(v):
+            raise ValueError(f"Invalid POSIX account or group name: {v!r}")
+        return v
+
+    @field_validator("config_name")
+    @classmethod
+    def validate_config_name(cls, v: str) -> str:
+        if not v or "/" in v or "\\" in v or ".." in v or any(c in v for c in ("\n", "\r", "\x00")):
+            raise ValueError(f"Invalid config_name: {v!r}")
+        return v
+
+    @field_validator(
+        "config_prefix",
+        "sbin_path",
+        "modules_path",
+        "error_log_path",
+        "http_log_path",
+        "pid_path",
+        "lock_path",
+        "cache_path",
+    )
+    @classmethod
+    def validate_abs_path(cls, v: Path) -> Path:
+        raw = str(v)
+        if not raw.startswith("/") or any(c in raw for c in ("\n", "\r", "\x00")):
+            raise ValueError(f"Path must be a clean absolute path: {raw!r}")
+        if ".." in v.parts:
+            raise ValueError(f"Path must not contain '..': {raw!r}")
+        return v
+
+    @field_validator("sha256")
+    @classmethod
+    def validate_optional_sha256(cls, v: str | None) -> str | None:
+        if v is None or v == "":
+            return None
+        return normalize_sha256(v)
 
     @property
     def config_path(self) -> Path:
@@ -127,9 +364,36 @@ class NginxInstaller(BuiltinInstaller):
 
     @property
     def build_options(self) -> list[str]:
-        ret = self.configure_opts.copy()
+        ret: list[str] = []
+        cc_parts: list[str] = []
+        ld_parts: list[str] = []
+
+        for opt in self.configure_opts:
+            if opt.startswith("--with-cc-opt="):
+                val = opt.removeprefix("--with-cc-opt=").strip()
+                if val:
+                    cc_parts.append(val)
+            elif opt.startswith("--with-ld-opt="):
+                val = opt.removeprefix("--with-ld-opt=").strip()
+                if val:
+                    ld_parts.append(val)
+            else:
+                ret.append(opt)
+
         for copt in self.cc_opts:
-            ret.append(f"--with-cc-opt={copt}")
+            cleaned = copt.strip()
+            if cleaned:
+                cc_parts.append(cleaned)
+        for lopt in self.ld_opts:
+            cleaned = lopt.strip()
+            if cleaned:
+                ld_parts.append(cleaned)
+
+        if cc_parts:
+            ret.append(f"--with-cc-opt={' '.join(cc_parts)}")
+        if ld_parts:
+            ret.append(f"--with-ld-opt={' '.join(ld_parts)}")
+
         ret.append(f"--prefix={self.config_prefix}")
         ret.append(f"--sbin-path={self.sbin_path}")
         ret.append(f"--conf-path={self.config_path}")
@@ -142,324 +406,434 @@ class NginxInstaller(BuiltinInstaller):
         ret.append(f"--group={self.group}")
         return ret
 
-    async def get_versions(self, client: httpx.AsyncClient | None = None):
-        match self.flavor:
-            case "vanilla":
-                return await self.get_vanilla_versions(client)
-            case "openresty":
-                return await self.get_openresty_versions(client)
-
+    async def get_versions(self, client: httpx.AsyncClient | None = None) -> VersionSheet:
+        if self.flavor == "vanilla":
+            return await self.get_vanilla_versions(client)
+        if self.flavor == "openresty":
+            return await self.get_openresty_versions(client)
         raise ValueError(f"Unknown nginx flavor: {self.flavor}")
 
     @staticmethod
-    async def get_openresty_versions(client: httpx.AsyncClient | None = None):
+    async def get_openresty_versions(
+        client: httpx.AsyncClient | None = None,
+    ) -> VersionSheet:
         openresty_release_page = "https://openresty.org/en/download.html"
+        owns_client = client is None
         if client is None:
             client = httpx.AsyncClient()
-        r = await client.get(openresty_release_page, follow_redirects=True)
-        r.raise_for_status()
-
-        soup = bs4.BeautifulSoup(r.text, "lxml")
-        # typo in openresty.org
-        latest_header = soup.find(id="lastest-release")
-        if latest_header is None:
-            latest_header = soup.find(
-                id="latest-release")  # in case they fix it
-        latest_version_str = latest_header.find_next('a').text.strip()
-        latest_version = ver_re.match(latest_version_str)
-        if latest_version is None:
-            raise ValueError(
-                f"Failed to parse version from {latest_version_str}")
-        latest_version_str = f"{latest_version.group(1)}-{latest_version.group(2)[1:]}"
-        # Convert openresty version to semantic version
-        latest_version = Version(latest_version_str)
-
-        legacy_header = soup.find(id="legacy-releases")
-        ul = legacy_header.find_next("ul")
-        legacy_versions = list[Version]()
-        for li in ul.find_all("li"):
-            ver = ver_re.match(li.a.text.strip())
-            if ver is None:
-                continue
-            ver_str = f"{ver.group(1)}-{ver.group(2)[1:]}"
-            legacy_versions.append(Version(ver_str))
-
-        return VersionSheet(latest_version, latest_version, legacy_versions)
+        try:
+            r = await client.get(openresty_release_page, follow_redirects=True)
+            r.raise_for_status()
+            return parse_openresty_download_html(r.text)
+        finally:
+            if owns_client:
+                await client.aclose()
 
     @staticmethod
-    async def get_vanilla_versions(client: httpx.AsyncClient | None = None):
+    async def get_vanilla_versions(
+        client: httpx.AsyncClient | None = None,
+    ) -> VersionSheet:
         nginx_release_page = "https://nginx.org/en/download.html"
+        owns_client = client is None
         if client is None:
             client = httpx.AsyncClient()
-        r = await client.get(nginx_release_page, follow_redirects=True)
-        r.raise_for_status()
-
-        soup = bs4.BeautifulSoup(r.text, "lxml")
-
-        mainline_header = soup.find(string="Mainline version")
-        mainline_table = mainline_header.find_next("table")
-        mainline_version_a = mainline_table.find_all('a')
-        for v in mainline_version_a:
-            ver = ver_re.search(v.string)
-            if ver is None:
-                continue
-            mainline_version = Version(ver.group(1))
-            break
-
-        stable_header = soup.find(string="Stable version")
-        stable_table = stable_header.find_next("table")
-        stable_version_a = stable_table.find_all('a')
-        for v in stable_version_a:
-            ver = ver_re.search(v.string)
-            if ver is None:
-                continue
-            stable_version = Version(ver.group(1))
-            break
-
-        legacy_header = soup.find(string="Legacy versions")
-        legacy_tables = legacy_header.find_all_next("table")
-        legacy_versions = list[Version]()
-        for tab in legacy_tables:
-            legacy_version_a = tab.find_all('a')
-            for v in legacy_version_a:
-                ver = ver_re.search(v.string)
-                if ver is None:
-                    continue
-                legacy_versions.append(Version(ver.group(1)))
-
-        return VersionSheet(mainline_version, stable_version, legacy_versions)
+        try:
+            r = await client.get(nginx_release_page, follow_redirects=True)
+            r.raise_for_status()
+            return parse_vanilla_download_html(r.text)
+        finally:
+            if owns_client:
+                await client.aclose()
 
     def get_init_script(self) -> str:
-        return f"""
-[Unit]
-Description=The NGINX HTTP and reverse proxy server
-After=syslog.target network-online.target remote-fs.target nss-lookup.target
-Wants=network-online.target
+        sbin_q = _systemd_quote(str(self.sbin_path))
+        conf_q = _systemd_quote(str(self.config_path))
+        return (
+            "[Unit]\n"
+            "Description=The NGINX HTTP and reverse proxy server\n"
+            "After=syslog.target network-online.target remote-fs.target nss-lookup.target\n"
+            "Wants=network-online.target\n"
+            "\n"
+            "[Service]\n"
+            "Type=forking\n"
+            f"PIDFile={self.pid_path}\n"
+            f"ExecStartPre={sbin_q} -t -c {conf_q}\n"
+            f"ExecStart={sbin_q} -c {conf_q}\n"
+            f"ExecReload={sbin_q} -s reload -c {conf_q}\n"
+            "ExecStop=/bin/kill -s QUIT $MAINPID\n"
+            "TimeoutStopSec=15\n"
+            "PrivateTmp=true\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=multi-user.target\n"
+        )
 
-[Service]
-Type=forking
-PIDFile={self.pid_path}
-ExecStartPre={self.sbin_path} -t
-ExecStart={self.sbin_path}
-ExecReload={self.sbin_path} -s reload
-ExecStop=/bin/kill -s QUIT $MAINPID
-TimeoutStopSec=15
-PrivateTmp=true
+    def apply_flavor_constraints(self, ctx: Context) -> None:
+        if self.flavor != "openresty":
+            return
+        forbidden = {
+            "NginxDevKitInstaller": "OpenResty already includes ngx_devel_kit",
+            "HeadersMoreInstaller": "OpenResty already includes headers-more-nginx-module",
+        }
+        kept = []
+        for mod in ctx.cfg.installers:
+            if mod.enabled and mod.classname in forbidden:
+                ctx.logger.warning(
+                    "%s: %s is disabled because %s",
+                    self,
+                    mod.classname,
+                    forbidden[mod.classname],
+                )
+                mod.enabled = False
+                continue
+            kept.append(mod)
+        ctx.cfg.installers[:] = kept
 
-[Install]
-WantedBy=multi-user.target
-"""
-
-    async def prepare(self, ctx: Context):
-        ctx.logger.info("Start preparing nginx")
-        task = ctx.progress.add_task(
-            f"Prepare {self.flavor} core", total=3)
-
-        if self.flavor == "openresty":
-            self._forbid_ndk(ctx, "OpenResty already has one")
-            self._forbid_headers_more(ctx, "OpenResty already has one")
-
-        v_sheet = await self.get_versions(ctx.client)
-        ctx.logger.debug(
-            "Versions: %s (mainline), %s (stable), %s (legacies)",
-            v_sheet.mainline, v_sheet.stable, v_sheet.legacies)
-
-        semversion = v_sheet.get_matching_version(self.nginx_version)
-        ctx.logger.info("%s: Downloading nginx version %s", self, semversion)
+    async def resolve_release(
+        self, ctx: Context
+    ) -> tuple[str, str, str, str | None, str]:
+        """Dynamically resolve release URL and verification metadata (PGP by default)."""
+        spec_str = self.nginx_version.strip()
 
         if self.flavor == "vanilla":
-            download_url = f"https://nginx.org/download/nginx-{semversion}.tar.gz"
-            nginx_version = f"nginx-{semversion}"
-        elif self.flavor == "openresty":
-            ver_str = str(semversion).replace("-", ".")
-            if semversion <= Version("1.9.7-2"):
-                nginx_version = f"ngx_openresty-{ver_str}"
+            m_exact = _EXACT_VANILLA_RE.match(spec_str)
+            if m_exact:
+                ver_str = m_exact.group(1)
             else:
-                nginx_version = f"openresty-{ver_str}"
-            download_url = f"https://openresty.org/download/{nginx_version}.tar.gz"
-        else:
-            raise ValueError(f"Unknown nginx flavor: {self.flavor}")
-        ctx.logger.info("%s: Downloading nginx source from %s",
-                        self, download_url)
+                v_sheet = await self.get_versions(ctx.client)
+                ver_str = str(v_sheet.get_matching_version(spec_str))
 
-        tar_path = ctx.build_dir / f"{nginx_version}.tar.gz"
+            url = f"https://nginx.org/download/nginx-{ver_str}.tar.gz"
+            return (ver_str, f"nginx-{ver_str}", url, self.sha256, f"{url}.asc")
 
+        if self.flavor == "openresty":
+            normalized_dot = spec_str
+            m_dash = _EXACT_OPENRESTY_DASH_RE.match(spec_str)
+            if m_dash:
+                normalized_dot = f"{m_dash.group(1)}.{m_dash.group(2)}"
+
+            m_dot = _EXACT_OPENRESTY_DOT_RE.match(normalized_dot)
+            if m_dot:
+                semversion = Version(f"{m_dot.group(1)}-{m_dot.group(2)}")
+            else:
+                v_sheet = await self.get_versions(ctx.client)
+                semversion = v_sheet.get_matching_version(spec_str)
+
+            ver_dot = str(semversion).replace("-", ".")
+            if semversion <= Version("1.9.7-2"):
+                archive_name = f"ngx_openresty-{ver_dot}"
+            else:
+                archive_name = f"openresty-{ver_dot}"
+            url = f"https://openresty.org/download/{archive_name}.tar.gz"
+            return (str(semversion), archive_name, url, self.sha256, f"{url}.asc")
+
+        raise ValueError(f"Unknown nginx flavor: {self.flavor}")
+
+    async def prepare(self, ctx: Context) -> None:
+        ctx.logger.info("Start preparing nginx")
+        task = ctx.progress.add_task(f"Prepare {self.flavor} core", total=3)
+
+        self.apply_flavor_constraints(ctx)
+
+        if ctx.dry_run:
+            ctx.print(
+                f"[dry-run] Would resolve {self.flavor} version {self.nginx_version!r} "
+                "from upstream release page and verify "
+                + ("SHA-256 digest" if self.sha256 else "PGP signature against bundled vendor keyring")
+            )
+            ctx.progress.update(task, advance=1)
+            await ctx.run_host_action(
+                "install_packages", {"packages": list(BUILD_APT_PACKAGES)}
+            )
+            ctx.progress.update(task, advance=2)
+            ctx.logger.info("Nginx dry-run preparation completed")
+            return
+
+        semver_str, archive_name, download_url, expected_sha256, sig_url = (
+            await self.resolve_release(ctx)
+        )
+        ctx.resolved_version = semver_str
+        ctx.logger.info(
+            "%s: Selected %s version %s (%s)",
+            self,
+            self.flavor,
+            semver_str,
+            download_url,
+        )
         ctx.progress.update(task, advance=1)
 
-        ctx.logger.debug("Checking for required packages")
-        rs = await ctx.run_cmd("apt-get update")
-        rs.raise_for_returncode()
-
-        packages = [
-            "build-essential", "ca-certificates", "wget", "curl", "libpcre3",
-            "libpcre3-dev", "autoconf", "unzip", "automake", "libtool", "tar",
-            "git", "libssl-dev", "zlib1g-dev", "uuid-dev", "lsb-release",
-            "libgeoip-dev", "cmake", "libperl-dev"
-        ]
-
-        ctx.logger.debug("%s: Installing packages: %s", self, packages)
-        rs = await ctx.run_cmd(f"apt-get install -y {' '.join(packages)}")
-
+        ctx.logger.debug("%s: Checking required build packages", self)
+        await ctx.run_host_action(
+            "install_packages", {"packages": list(BUILD_APT_PACKAGES)}
+        )
         ctx.progress.update(task, advance=1)
 
-        if await ctx.has_core_built():
-            ctx.logger.info(
-                "Nginx source has already been built, skipping download")
-        else:
-            ctx.logger.debug("%s: Removing directory %s",
-                             self, ctx.nginx_src_dir)
-            rs = await ctx.run_cmd(f"rm -rf {ctx.nginx_src_dir}")
-            rs.raise_for_returncode()
+        tar_path = ctx.build_dir / f"{archive_name}.tar.gz"
+        await ctx.download(
+            download_url,
+            tar_path,
+            title="Get nginx source",
+            expected_sha256=expected_sha256,
+        )
 
-            await ctx.download(download_url, tar_path, title="Get nginx source")
+        if expected_sha256 is None:
+            sig_path = ctx.build_dir / f"{archive_name}.tar.gz.asc"
+            await ctx.download(sig_url, sig_path, title="Get nginx signature")
+            keyring = get_vendor_keyring_bytes(self.flavor)
+            await asyncio.to_thread(verify_pgp_signature, tar_path, sig_path, keyring)
 
-            ctx.logger.debug(
-                "%s: Start decompressing nginx source %s", self, tar_path)
-            rs = await ctx.run_cmd(
-                f"tar -xzf {tar_path} -C {ctx.build_dir}")
-            rs.raise_for_returncode()
-            rs = await ctx.run_cmd(
-                f"mv {ctx.build_dir / nginx_version} {ctx.nginx_src_dir}")
-            rs.raise_for_returncode()
+        if ctx.nginx_src_dir.exists():
+            shutil.rmtree(ctx.nginx_src_dir)
+        ctx.ensure_build_dir_owned(ctx.build_dir)
+        extract_tmp = Path(
+            tempfile.mkdtemp(prefix="extract-", dir=str(ctx.build_dir))
+        )
+        try:
+            await ctx.extract_tar(tar_path, extract_tmp)
+            extracted_src = extract_tmp / archive_name
+            if not extracted_src.is_dir():
+                subdirs = [p for p in extract_tmp.iterdir() if p.is_dir()]
+                if len(subdirs) != 1:
+                    raise RuntimeError(
+                        f"Unexpected archive layout in {tar_path.name}"
+                    )
+                extracted_src = subdirs[0]
+            shutil.move(str(extracted_src), str(ctx.nginx_src_dir))
+        finally:
+            shutil.rmtree(extract_tmp, ignore_errors=True)
 
         ctx.logger.info("Nginx preparation completed")
         ctx.progress.update(task, advance=1)
 
-    async def build(self, ctx: Context):
+    async def build(self, ctx: Context) -> None:
         ctx.logger.info("Start building nginx")
-        task = ctx.progress.add_task("Build core", total=2)
+        task = ctx.progress.add_task("Build core", total=3)
+
         rs = await ctx.run_cmd(
-            f"./configure {' '.join(self.build_options)}",
-            cwd=str(ctx.nginx_src_dir)
+            ["./configure", *self.build_options],
+            cwd=ctx.nginx_src_dir,
+            user=ctx.build_user,
         )
-
         ctx.progress.update(task, advance=1)
-
         rs.raise_for_returncode()
-        rs = await ctx.run_cmd(f"make -j {mp.cpu_count()}", cwd=str(ctx.nginx_src_dir))
+
+        rs = await ctx.run_cmd(
+            ["make", "-j", str(mp.cpu_count())],
+            cwd=ctx.nginx_src_dir,
+            user=ctx.build_user,
+        )
+        ctx.progress.update(task, advance=1)
+        rs.raise_for_returncode()
+
+        if not ctx.dry_run:
+            ctx.ensure_build_dir_owned(ctx.stage_dir)
+        rs = await ctx.run_cmd(
+            ["make", f"DESTDIR={ctx.stage_dir}", "install"],
+            cwd=ctx.nginx_src_dir,
+            user=ctx.build_user,
+        )
         rs.raise_for_returncode()
 
         ctx.logger.info("Nginx build completed")
         ctx.progress.update(task, advance=1)
 
-    async def install(self, ctx: Context):
+    def build_staged_policy(self, ctx: Context) -> dict[str, Any]:
+        """Derive permitted staged host destinations independently of build artifacts."""
+        allow_libmaxminddb = False
+        libmaxminddb_prefix = "/usr/local"
+        for inst in ctx.cfg.installers:
+            if inst.enabled and inst.classname == "GeoIP2Installer":
+                allow_libmaxminddb = True
+                prefix_val = getattr(inst, "libmaxminddb_prefix", "/usr/local")
+                if isinstance(prefix_val, str) and prefix_val.startswith("/"):
+                    libmaxminddb_prefix = prefix_val
+                break
+
+        allow_perl_module = any(
+            opt in ("--with-http_perl_module", "--with-http_perl_module=dynamic")
+            for opt in self.configure_opts
+        )
+        perl_modules_path: str | None = None
+        for opt in self.configure_opts:
+            if opt.startswith("--with-perl_modules_path="):
+                val = opt.removeprefix("--with-perl_modules_path=").strip()
+                if val.startswith("/") and ".." not in Path(val).parts:
+                    perl_modules_path = os.path.normpath(val)
+
+        perl_dirs: list[str] = []
+        perl_man_dirs: list[str] = []
+        if allow_perl_module and not ctx.dry_run:
+            perl_dirs, perl_man_dirs = _query_perl_install_dirs()
+
+        return {
+            "sbin_path": os.path.normpath(str(self.sbin_path)),
+            "config_prefix": os.path.normpath(str(self.config_prefix)),
+            "modules_path": os.path.normpath(str(self.modules_path)),
+            "flavor": self.flavor,
+            "allow_libmaxminddb": allow_libmaxminddb,
+            "libmaxminddb_prefix": libmaxminddb_prefix,
+            "allow_perl_module": allow_perl_module,
+            "perl_modules_path": perl_modules_path,
+            "perl_dirs": perl_dirs,
+            "perl_man_dirs": perl_man_dirs,
+        }
+
+    def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
+        """Compute runtime Debian/Ubuntu packages needed by the configured/built NGINX."""
+        pkgs: list[str] = list(RUNTIME_APT_PACKAGES)
+        recorded = list(ctx.runtime_packages)
+        recorded_lower = {p.lower() for p in recorded}
+
+        has_pcre_disabled = any(
+            opt == "--without-pcre" or opt.startswith("--with-pcre=")
+            for opt in self.configure_opts
+        )
+        if not has_pcre_disabled and not any(
+            p.startswith("libpcre") for p in recorded_lower
+        ):
+            pkgs.append("libpcre3")
+
+        has_geoip = any(
+            opt in (
+                "--with-http_geoip_module",
+                "--with-http_geoip_module=dynamic",
+                "--with-stream_geoip_module",
+                "--with-stream_geoip_module=dynamic",
+            )
+            for opt in self.configure_opts
+        )
+        if has_geoip and not any(p.startswith("libgeoip") for p in recorded_lower):
+            pkgs.append("libgeoip1")
+
+        has_perl = any(
+            opt in ("--with-http_perl_module", "--with-http_perl_module=dynamic")
+            for opt in self.configure_opts
+        )
+        if has_perl and not any(p.startswith("libperl") for p in recorded_lower):
+            pkgs.append("perl")
+
+        pkgs.extend(recorded)
+        for inst in ctx.cfg.installers:
+            if inst.enabled:
+                pkgs.extend(inst.runtime_apt_packages(ctx))
+
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for pkg in pkgs:
+            clean = pkg.strip()
+            if clean and clean not in seen:
+                deduped.append(clean)
+                seen.add(clean)
+        return deduped
+
+    async def install(self, ctx: Context) -> None:
         ctx.logger.info("Start installing nginx")
         task = ctx.progress.add_task("Install core", total=3)
-        rs = await ctx.run_cmd("make install", cwd=str(ctx.nginx_src_dir))
-        rs.raise_for_returncode()
 
-        if not ctx.dry_run:
-            init_script_path = "/etc/systemd/system/nginx.service"
-            ctx.logger.debug("%s: Creating init script at %s",
-                             self, init_script_path)
-            init_script = self.get_init_script()
-            async with aio.open(init_script_path, "w") as f:
-                await f.write(init_script)
-
-            ctx.logger.debug(
-                "Creating modules directory at %s", self.modules_path)
-            self.modules_path.mkdir(parents=True, exist_ok=True)
-
-            ctx.logger.debug(
-                "%s: Creating cache directory at %s", self, self.cache_path)
-            self.cache_path.mkdir(parents=True, exist_ok=True)
-
-            sites_available = self.config_prefix / "sites-available"
-            sites_enabled = self.config_prefix / "sites-enabled"
-            ctx.logger.debug(
-                "Creating sites-available and sites-enabled directories")
-            sites_available.mkdir(exist_ok=True)
-            sites_enabled.mkdir(exist_ok=True)
-
-            confd = self.config_prefix / "conf.d"
-            ctx.logger.debug(
-                "%s: Creating conf.d directory at %s", self, confd)
-            confd.mkdir(exist_ok=True)
-
-        ctx.progress.update(task, advance=1)
-
-        if (await ctx.run_cmd(f"getent group {self.group}")).failed:
-            ctx.logger.debug("%s: Creating group %s", self, self.group)
-            rs = await ctx.run_cmd(f"addgroup {self.group}")
-            rs.raise_for_returncode()
-
-        if (await ctx.run_cmd(f"getent passwd {self.user}")).failed:
-            ctx.logger.debug("%s: Creating user %s", self, self.user)
-            rs = await ctx.run_cmd(f"adduser --system --no-create-home {self.user}")
-            rs.raise_for_returncode()
-
-        ctx.logger.debug("%s: Add group %s to user %s",
-                         self, self.group, self.user)
-        rs = await ctx.run_cmd(f"usermod -aG {self.group} {self.user}")
-        rs.raise_for_returncode()
-
-        ctx.progress.update(task, advance=1)
-
-        ctx.logger.debug("Enabling nginx service")
-        rs = await ctx.run_cmd("systemctl enable nginx")
-        rs.raise_for_returncode()
-
-        paths = (self.error_log_path, self.http_log_path)
-        for p in paths:
-            await aio.os.makedirs(p.parent, exist_ok=True)
-            if not p.exists():
-                ctx.logger.debug("%s: Creating log file %s", self, p)
-                async with aio.open(p, "w") as f:
-                    await f.write('')
-            ctx.logger.debug("%s: Chown %s to %s:%s",
-                             self, p, self.user, self.group)
-            rs = await ctx.run_cmd(f"chown {self.user}:{self.group} {p}")
-            rs.raise_for_returncode()
-
-        ctx.logger.info("Nginx installation completed")
-        ctx.progress.update(task, advance=1)
-
-    async def uninstall(self, ctx: Context):
-        ctx.logger.info("Start uninstalling nginx")
-        rs = list[Result]()
-        paths = (
-            self.sbin_path, self.modules_path, self.cache_path,
-            self.error_log_path, self.http_log_path,
+        runtime_pkgs = self.get_runtime_apt_packages(ctx)
+        await ctx.run_host_action(
+            "install_packages", {"packages": runtime_pkgs}
         )
-        task = ctx.progress.add_task("Uninstall core", total=len(paths))
-        for d in paths:
-            ctx.progress.update(task, advance=1)
-            if d.exists():
-                ctx.logger.debug("%s: Removing location %s", self, d)
-                rs.append(await ctx.run_cmd(f"rm -rf {d}"))
-                continue
-            ctx.logger.debug("%s: Location %s does not exist", self, d)
-
-        for r in rs:
-            r.raise_for_returncode()
-
-        ctx.logger.info("Nginx uninstallation completed")
-
-    async def clean(self, ctx: Context):
-        ctx.logger.info("Start cleaning nginx")
-        task = ctx.progress.add_task("Clean core", total=1)
-        if ctx.build_dir.exists():
-            ctx.logger.debug("%s: Removing directory %s", self, ctx.build_dir)
-            rs = await ctx.run_cmd(f"rm -rf {ctx.build_dir}")
-            rs.raise_for_returncode()
-
-        ctx.logger.info("Nginx cleaning completed")
         ctx.progress.update(task, advance=1)
 
-    def _forbid_ndk(self, ctx: Context, reason):
-        for i, mod in enumerate(ctx.cfg.installers.copy()):
-            if mod.enabled and mod.classname == "NginxDevKitInstaller":
-                ctx.logger.warning(
-                    "%s: NginxDevKitInstaller is disabled because %s", self, reason
-                )
-                mod.enabled = False
-                del ctx.cfg.installers[i]
+        staged_files = ctx.staged_inventory or {}
+        config_prefix_str = os.path.normpath(str(self.config_prefix))
+        preserve_existing = [
+            p
+            for p in staged_files
+            if (p == config_prefix_str or p.startswith(f"{config_prefix_str}/"))
+            and not p.endswith(".default")
+        ]
 
-    def _forbid_headers_more(self, ctx: Context, reason):
-        for i, mod in enumerate(ctx.cfg.installers.copy()):
-            if mod.enabled and mod.classname == "HeadersMoreInstaller":
+        ensure_dirs = [
+            str(self.modules_path),
+            str(self.cache_path),
+            str(self.config_prefix / "sites-available"),
+            str(self.config_prefix / "sites-enabled"),
+            str(self.config_prefix / "conf.d"),
+        ]
+
+        extra_files = [
+            {
+                "dest": "/etc/systemd/system/nginx.service",
+                "content": self.get_init_script(),
+                "mode": 0o644,
+                "owner": "root",
+                "group": "root",
+            }
+        ]
+
+        deploy_payload = {
+            "owner": "core",
+            "active_owners": list(ctx.active_owners),
+            "stage_dir": str(ctx.stage_dir),
+            "staged_files": staged_files,
+            "staged_policy": self.build_staged_policy(ctx),
+            "required_shared_libs": list(ctx.required_shared_libs),
+            "preserve_existing": preserve_existing,
+            "extra_files": extra_files,
+            "ensure_dirs": ensure_dirs,
+            "log_files": [str(self.error_log_path), str(self.http_log_path)],
+            "service_user": self.user,
+            "service_group": self.group,
+            "unit_name": "nginx.service",
+            "unit_path": "/etc/systemd/system/nginx.service",
+            "enable_service": True,
+            "run_ldconfig": ctx.needs_ldconfig,
+            "core_meta": {
+                "flavor": self.flavor,
+                "version": ctx.resolved_version or self.nginx_version,
+                "sbin_path": str(self.sbin_path),
+                "config_prefix": str(self.config_prefix),
+                "config_path": str(self.config_path),
+                "modules_path": str(self.modules_path),
+                "cache_path": str(self.cache_path),
+                "error_log_path": str(self.error_log_path),
+                "http_log_path": str(self.http_log_path),
+                "user": self.user,
+                "group": self.group,
+            },
+        }
+        ctx.progress.update(task, advance=1)
+
+        res = await ctx.run_host_action("deploy", deploy_payload)
+        ctx.logger.info("Nginx deployment result: %s", res.get("status"))
+        ctx.progress.update(task, advance=1)
+
+    async def uninstall(self, ctx: Context) -> None:
+        ctx.logger.info("Start uninstalling nginx")
+        task = ctx.progress.add_task("Uninstall core", total=1)
+
+        res = await ctx.run_host_action("uninstall", {})
+        if res.get("status") == "no_manifest":
+            ctx.logger.warning(
+                "No nginx_install installation manifest found; skipping host file deletion"
+            )
+            ctx.print(
+                "No nginx_install manifest found; no host files were removed."
+            )
+        else:
+            preserved = res.get("preserved_modified") or []
+            if preserved:
                 ctx.logger.warning(
-                    "%s: HeadersMoreInstaller is disabled because %s", self, reason
+                    "Preserved administrator-modified files during uninstall: %s",
+                    preserved,
                 )
-                mod.enabled = False
-                del ctx.cfg.installers[i]
+            ctx.logger.info(
+                "Uninstallation summary: removed=%d restored=%d preserved=%d",
+                len(res.get("removed") or []),
+                len(res.get("restored") or []),
+                len(preserved),
+            )
+
+        ctx.progress.update(task, advance=1)
+
+    async def clean(self, ctx: Context) -> None:
+        ctx.logger.info("Start cleaning nginx workspace")
+        task = ctx.progress.add_task("Clean core", total=1)
+        if ctx.dry_run:
+            ctx.print(f"[dry-run] Clean managed workspace {ctx.workspace_root}")
+        else:
+            Workspace.clean(ctx.workspace_root, lock_token=ctx.workspace_lock)
+        ctx.logger.info("Nginx workspace cleaning completed")
+        ctx.progress.update(task, advance=1)

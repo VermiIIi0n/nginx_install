@@ -5,6 +5,7 @@ workflow.*
 !vermils_config.yaml
 build/
 build.*
+/tmp/
 scripts/wrk/
 **/test.*
 

@@ -1,10 +1,13 @@
 [tool.poetry]
 name = "nginx_install"
-version = "0.1.12"
+version = "0.2.0"
 description = "Auto Nginx Installation"
 authors = ["VermiIIi0n <dungeon.behind0t@icloud.com>"]
 readme = "README.md"
 packages = [{ include = "nginx_install" }]
+include = [
+    { path = "nginx_install/keys/*.asc", format = ["sdist", "wheel"] },
+]
 license = "MIT"
 homepage = "https://github.com/VermiIIi0n/nginx_install"
 
@@ -32,32 +35,25 @@ classifiers = [
 
 [tool.poetry.dependencies]
 python = "^3.10"
-pyyaml = "^6.0.1"
-pydantic = "^2.6.3"
-httpx = "^0.27.0"
-rich = "^13.7.1"
-vermils = "^0.3.6"
+pyyaml = "^6.0.2"
+pydantic = "^2.10.0"
+httpx = ">=0.28.0,<1.0.0"
+httpcore = ">=1.0.9"
+h11 = ">=0.16.0"
+certifi = ">=2024.7.4"
+rich = ">=14.0.0,<16.0.0"
 semantic-version = "^2.10.0"
-beautifulsoup4 = "^4.12.3"
-lxml = "^5.1.0"
 
 [tool.poetry.extras]
 
 [tool.poetry.group.dev.dependencies]
-
-# coveralls = ">3.3.1"
-# sphinx-autoapi = "^2.1.0"
-# sphinx-autodoc-typehints = "^1.22"
-toml = "^0.10.2"
-pytest = "^8.0.0"
-pytest-asyncio = "^0.23.5"
-pytest-cov = "^4.1.0"
-coverage = { extras = ["toml"], version = "^7.4.1" }
-mypy = "^1.8.0"
-types-toml = "^0.10.8.7"
-autopep8 = "^2.0.4"
+pytest = ">=8.0.0,<10.0.0"
+pytest-asyncio = ">=0.24.0,<2.0.0"
+pytest-cov = ">=5.0.0,<8.0.0"
+coverage = { extras = ["toml"], version = "^7.6.0" }
+mypy = ">=1.11.0,<3.0.0"
 types-pyyaml = "^6.0.12.12"
-pytest-mypy = "^0.10.3"
+pytest-mypy = ">=0.10.3,<2.0.0"
 
 
 [tool.coverage.run]
@@ -69,7 +65,6 @@ exclude_lines = [
     "raise NotImplementedError.*",
     "return NotImplemented",
     "warnings\\.warn.*",
-    "def main()",
     "if __name__ == .__main__.:",
     "if TYPE_CHECKING:",
     "except ImportError",
@@ -80,7 +75,9 @@ include = ["nginx_install/*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-addopts = "--verbose --cov-append --cov-report term --cov nginx_install"
+asyncio_default_fixture_loop_scope = "function"
+asyncio_default_test_loop_scope = "function"
+addopts = "--verbose --cov-report term --cov nginx_install"
 
 [tool.mypy]
 enable_error_code = [
@@ -93,7 +90,6 @@ enable_error_code = [
     "var-annotated",
     "index",
     "assignment",
-    "var-annotated",
     "misc",
     "redundant-cast",
     "comparison-overlap",
@@ -123,9 +119,6 @@ color_output = true
 pretty = true
 
 [tool.pydantic-mypy]
-#init_forbid_extra = true
-#init_typed = true
-#warn_required_dynamic_aliases = true
 warn_untyped_fields = true
 
 [[tool.mypy.overrides]]
@@ -133,11 +126,6 @@ module = "tests.*"
 ignore_errors = true
 
 [tool.sphinx-autodoc]
-# Display the docstring of modules, classes, and functions
-# even if they don't have a docstring
-# Possible values: True, False (default: False)
-# Set to True to display the docstring even if it is empty
-# or if the module/class/function doesn't have a docstring.
 member-order = "bysource"
 show-inheritance = true
 undoc-members = true

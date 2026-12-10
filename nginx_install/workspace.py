@@ -1,0 +1,766 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import stat
+import subprocess
+import threading
+from typing import Any
+
+from .sources import parse_elf_needed_libraries, sha256_file
+
+
+WORKSPACE_MARKER = ".nginx_install_workspace.json"
+WORKSPACE_LOCK = ".nginx_install_workspace.lock"
+WORKSPACE_OP_LOCK = ".nginx_install_workspace.op.lock"
+GENERATIONS_DIR = "generations"
+META_FILENAME = "meta.json"
+FORMAT_VERSION = 1
+
+_LOCK_FILES = frozenset({WORKSPACE_LOCK, WORKSPACE_OP_LOCK})
+_VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1", "vdso64.so.1"})
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_OP_LOCKS_GUARD = threading.Lock()
+_ACTIVE_OP_LOCKS: set[Path] = set()
+
+
+class WorkspaceError(RuntimeError):
+    """Raised when a build directory fails ownership, integrity, or compatibility checks."""
+
+
+def _get_thread_lock(ws_root: Path) -> threading.RLock:
+    resolved = ws_root.resolve()
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[resolved] = lock
+        return lock
+
+
+def _open_lock_fd(lock_path: Path) -> int:
+    if lock_path.is_symlink():
+        raise WorkspaceError(f"Refusing to follow symlinked workspace lock file: {lock_path}")
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        return os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise WorkspaceError(f"Unable to open workspace lock file {lock_path}: {exc}") from exc
+
+
+@contextmanager
+def _workspace_marker_lock(ws_root: Path) -> Iterator[None]:
+    resolved = ws_root.resolve()
+    tlock = _get_thread_lock(resolved)
+    with tlock:
+        fd = _open_lock_fd(resolved / WORKSPACE_LOCK)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+class WorkspaceLock:
+    """Exclusive non-blocking operation lock for a managed workspace directory."""
+
+    def __init__(self, ws_root: Path, fd: int):
+        self.root = ws_root.resolve()
+        self._fd: int | None = fd
+
+    @classmethod
+    def acquire(cls, ws_root: Path) -> WorkspaceLock:
+        resolved = ws_root.resolve()
+        with _OP_LOCKS_GUARD:
+            if resolved in _ACTIVE_OP_LOCKS:
+                raise WorkspaceError(
+                    f"Workspace {resolved} is already in use by another nginx_install operation"
+                )
+            fd = _open_lock_fd(resolved / WORKSPACE_OP_LOCK)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                raise WorkspaceError(
+                    f"Workspace {resolved} is already in use by another nginx_install operation"
+                ) from exc
+            except Exception:
+                os.close(fd)
+                raise
+            _ACTIVE_OP_LOCKS.add(resolved)
+            return cls(resolved, fd)
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        finally:
+            with _OP_LOCKS_GUARD:
+                _ACTIVE_OP_LOCKS.discard(self.root)
+
+    def __enter__(self) -> WorkspaceLock:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) -> None:
+    if path.is_symlink():
+        raise WorkspaceError(f"Refusing to overwrite symlinked metadata file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_marker_json(root: Path) -> dict[str, Any]:
+    marker = root / WORKSPACE_MARKER
+    if marker.is_symlink():
+        raise WorkspaceError(f"Refusing to read symlinked workspace marker: {marker}")
+    if not marker.is_file():
+        raise WorkspaceError(f"Workspace marker missing at {marker}")
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorkspaceError(f"Invalid workspace marker at {marker}: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or data.get("owner") != "nginx_install"
+        or data.get("format_version") != FORMAT_VERSION
+        or not isinstance(data.get("generations"), list)
+    ):
+        raise WorkspaceError(f"Invalid workspace marker format at {marker}")
+    return data
+
+
+def is_managed_workspace(root: Path) -> bool:
+    marker = root / WORKSPACE_MARKER
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        _read_marker_json(root)
+    except WorkspaceError:
+        return False
+    return True
+
+
+def _validate_gen_id(gen_id: str) -> str:
+    if (
+        not gen_id
+        or "/" in gen_id
+        or "\\" in gen_id
+        or gen_id in (".", "..")
+        or ".." in gen_id
+    ):
+        raise WorkspaceError(f"Invalid generation identifier: {gen_id!r}")
+    return gen_id
+
+
+def _safe_generations_dir(workspace_root: Path) -> Path:
+    ws_root = workspace_root.resolve()
+    gens_dir = ws_root / GENERATIONS_DIR
+    if gens_dir.is_symlink():
+        raise WorkspaceError(
+            f"Refusing to traverse symlinked generations directory: {gens_dir}"
+        )
+    if gens_dir.exists():
+        if not gens_dir.is_dir():
+            raise WorkspaceError(
+                f"Managed generations path is not a directory: {gens_dir}"
+            )
+        resolved_gens = gens_dir.resolve()
+        if resolved_gens != gens_dir or not resolved_gens.is_relative_to(ws_root):
+            raise WorkspaceError(
+                f"Managed generations directory escapes workspace: {gens_dir}"
+            )
+    return gens_dir
+
+
+def _safe_generation_path(workspace_root: Path, gen_id: str) -> Path:
+    clean_id = _validate_gen_id(gen_id)
+    ws_root = workspace_root.resolve()
+    gens_dir = _safe_generations_dir(ws_root)
+    gen_dir = gens_dir / clean_id
+    if gen_dir.is_symlink():
+        raise WorkspaceError(
+            f"Refusing to traverse symlinked generation directory: {gen_dir}"
+        )
+    if gen_dir.exists():
+        if not gen_dir.is_dir():
+            raise WorkspaceError(f"Generation path is not a directory: {gen_dir}")
+        resolved_gen = gen_dir.resolve()
+        if (
+            resolved_gen != gen_dir
+            or resolved_gen.parent != gens_dir
+            or not resolved_gen.is_relative_to(ws_root)
+        ):
+            raise WorkspaceError(f"Generation path escapes workspace: {gen_dir}")
+    return gen_dir
+
+
+def _assert_no_symlink_components(base: Path, target: Path) -> None:
+    rel = target.relative_to(base)
+    cursor = base
+    for part in rel.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise WorkspaceError(f"Refusing to follow symlinked managed path: {cursor}")
+
+
+@dataclass
+class Generation:
+    workspace_root: Path
+    gen_id: str
+
+    @property
+    def root(self) -> Path:
+        return self.workspace_root / GENERATIONS_DIR / self.gen_id
+
+    @property
+    def nginx_src_dir(self) -> Path:
+        return self.root / "nginx"
+
+    @property
+    def modules_dir(self) -> Path:
+        return self.root / "modules"
+
+    @property
+    def deps_dir(self) -> Path:
+        return self.root / "deps"
+
+    @property
+    def stage_dir(self) -> Path:
+        return self.root / "stage"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.root / "logs"
+
+    @property
+    def meta_path(self) -> Path:
+        return self.root / META_FILENAME
+
+    def ensure_layout(self) -> None:
+        ws_root = self.workspace_root.resolve()
+        gens_dir = _safe_generations_dir(ws_root)
+        gens_dir.mkdir(exist_ok=True)
+        gen_dir = _safe_generation_path(ws_root, self.gen_id)
+        gen_dir.mkdir(exist_ok=True)
+        for sub in (self.modules_dir, self.deps_dir, self.stage_dir, self.logs_dir):
+            if sub.is_symlink():
+                raise WorkspaceError(f"Refusing to use symlinked directory: {sub}")
+            sub.mkdir(exist_ok=True)
+
+    def load_meta(self) -> dict[str, Any]:
+        if self.meta_path.is_symlink():
+            raise WorkspaceError(f"Refusing to read symlinked generation metadata: {self.meta_path}")
+        if not self.meta_path.is_file():
+            raise WorkspaceError(f"Generation metadata missing at {self.meta_path}")
+        try:
+            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise WorkspaceError(f"Invalid generation metadata at {self.meta_path}: {exc}") from exc
+        if not isinstance(data, dict):
+            raise WorkspaceError(f"Invalid generation metadata format at {self.meta_path}")
+        return data
+
+    def save_meta(self, meta: dict[str, Any]) -> None:
+        _atomic_write_json(self.meta_path, meta)
+
+
+def collect_staged_inventory(stage_dir: Path) -> dict[str, dict[str, Any]]:
+    """Walk a DESTDIR staging tree and compute SHA-256 and metadata for every entry."""
+    if stage_dir.is_symlink():
+        raise WorkspaceError(f"Refusing to collect inventory from symlinked stage_dir: {stage_dir}")
+    stage_root = stage_dir.resolve()
+    inventory: dict[str, dict[str, Any]] = {}
+    if not stage_root.exists():
+        return inventory
+
+    for dirpath, dirnames, filenames in os.walk(stage_root, followlinks=False):
+        current_dir = Path(dirpath)
+        for dname in sorted(dirnames):
+            sub_dir = current_dir / dname
+            if sub_dir.is_symlink():
+                raise WorkspaceError(f"Symlinked directory inside staging tree is not allowed: {sub_dir}")
+        for name in sorted(filenames):
+            full_path = current_dir / name
+            rel = full_path.relative_to(stage_root)
+            if ".." in rel.parts:
+                raise WorkspaceError(f"Unsafe staged path: {full_path}")
+            host_path = "/" + rel.as_posix()
+            st = os.lstat(full_path)
+            if stat.S_ISLNK(st.st_mode):
+                inventory[host_path] = {
+                    "kind": "symlink",
+                    "link_target": os.readlink(full_path),
+                }
+            elif stat.S_ISREG(st.st_mode):
+                inventory[host_path] = {
+                    "kind": "file",
+                    "sha256": sha256_file(full_path),
+                    "size": st.st_size,
+                }
+            else:
+                raise WorkspaceError(f"Unsupported staged entry type at {full_path}")
+    return inventory
+
+
+def verify_staged_inventory(stage_dir: Path, expected_inventory: dict[str, dict[str, Any]]) -> None:
+    """Verify every recorded staged file exists under stage_dir and matches its recorded hash."""
+    if stage_dir.is_symlink():
+        raise WorkspaceError(f"Refusing to verify symlinked stage_dir: {stage_dir}")
+    stage_root = stage_dir.resolve()
+    if not expected_inventory:
+        raise WorkspaceError("Staged build inventory is empty")
+
+    for host_path, entry in expected_inventory.items():
+        if not host_path.startswith("/") or ".." in Path(host_path).parts:
+            raise WorkspaceError(f"Invalid host path in staged inventory: {host_path!r}")
+        staged_path = stage_root / host_path.lstrip("/")
+        _assert_no_symlink_components(stage_root, staged_path.parent)
+        if not staged_path.parent.resolve().is_relative_to(stage_root):
+            raise WorkspaceError(f"Staged path escapes stage directory: {host_path!r}")
+
+        kind = entry.get("kind")
+        if kind == "symlink":
+            if not staged_path.is_symlink():
+                raise WorkspaceError(f"Expected staged symlink missing: {host_path}")
+            actual_target = os.readlink(staged_path)
+            if actual_target != entry.get("link_target"):
+                raise WorkspaceError(
+                    f"Staged symlink target mismatch for {host_path}: "
+                    f"expected {entry.get('link_target')!r}, got {actual_target!r}"
+                )
+        elif kind == "file":
+            if not staged_path.is_file() or staged_path.is_symlink():
+                raise WorkspaceError(f"Expected staged file missing: {host_path}")
+            actual_sha = sha256_file(staged_path)
+            if actual_sha != entry.get("sha256"):
+                raise WorkspaceError(
+                    f"Staged file digest mismatch for {host_path}: "
+                    f"expected {entry.get('sha256')}, got {actual_sha}"
+                )
+        else:
+            raise WorkspaceError(f"Unknown staged entry kind {kind!r} for {host_path}")
+
+
+def _resolve_soname_paths_via_ldconfig() -> dict[str, list[str]]:
+    ldconfig_bin = shutil.which("ldconfig")
+    if not ldconfig_bin:
+        return {}
+    proc = subprocess.run(
+        [ldconfig_bin, "-p"],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {}
+    mapping: dict[str, list[str]] = {}
+    for line in proc.stdout.splitlines():
+        if " => " not in line:
+            continue
+        left, right = line.split(" => ", 1)
+        soname = left.strip().split(" ", 1)[0].strip()
+        lib_path = right.strip()
+        if soname and lib_path:
+            mapping.setdefault(soname, []).append(lib_path)
+    return mapping
+
+
+def _resolve_dpkg_packages_for_libs(sonames: list[str]) -> list[str]:
+    dpkg_query = shutil.which("dpkg-query")
+    if not dpkg_query or not sonames:
+        return []
+    ld_map = _resolve_soname_paths_via_ldconfig()
+    packages: set[str] = set()
+    for soname in sonames:
+        candidates = ld_map.get(soname, [])
+        found_pkg: str | None = None
+        for lib_path in candidates:
+            probe_paths = [lib_path]
+            try:
+                real = str(Path(lib_path).resolve())
+                if real not in probe_paths:
+                    probe_paths.append(real)
+            except OSError:
+                pass
+            if lib_path.startswith("/lib/"):
+                probe_paths.append("/usr" + lib_path)
+            elif lib_path.startswith("/usr/lib/"):
+                probe_paths.append(lib_path.removeprefix("/usr"))
+
+            for p in probe_paths:
+                q = subprocess.run(
+                    [dpkg_query, "-S", p],
+                    capture_output=True,
+                    text=True,
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+                if q.returncode == 0 and ":" in q.stdout:
+                    pkg_raw = q.stdout.splitlines()[0].split(":", 1)[0].strip()
+                    if pkg_raw and "," not in pkg_raw:
+                        found_pkg = pkg_raw
+                        break
+            if found_pkg is not None:
+                break
+        if found_pkg is not None:
+            packages.add(found_pkg)
+    return sorted(packages)
+
+
+def collect_runtime_requirements(
+    stage_dir: Path,
+    staged_inventory: dict[str, dict[str, Any]],
+    *,
+    sbin_path: str,
+    modules_path: str,
+    config_prefix: str = "/etc/nginx",
+) -> dict[str, list[str]]:
+    """Inspect built ELF binaries and modules in stage_dir to record runtime library needs."""
+    stage_root = stage_dir.resolve()
+    norm_sbin = os.path.normpath(sbin_path)
+    norm_modules = os.path.normpath(modules_path)
+    norm_prefix = os.path.normpath(config_prefix)
+
+    provided_sonames: set[str] = {
+        os.path.basename(hp) for hp in staged_inventory
+    }
+
+    inspect_targets: list[Path] = []
+    for host_path, entry in sorted(staged_inventory.items()):
+        if entry.get("kind") != "file":
+            continue
+        norm_hp = os.path.normpath(host_path)
+        is_sbin = norm_hp == norm_sbin
+        is_mod = (
+            norm_hp.startswith(f"{norm_modules}/")
+            and (".so" in os.path.basename(norm_hp))
+        )
+        is_openresty_bin = norm_hp == f"{norm_prefix}/nginx/sbin/nginx"
+        is_perl_so = (
+            norm_hp.endswith("/auto/nginx/nginx.so")
+            or norm_hp.endswith("/nginx.so")
+        )
+        if is_sbin or is_mod or is_openresty_bin or is_perl_so:
+            inspect_targets.append(stage_root / norm_hp.lstrip("/"))
+
+    needed: set[str] = set()
+    for target in inspect_targets:
+        if not target.is_file() or target.is_symlink():
+            continue
+        libs, _ = parse_elf_needed_libraries(target)
+        for lib in libs:
+            if lib not in provided_sonames and lib not in _VDSO_NAMES:
+                needed.add(lib)
+
+    sorted_libs = sorted(needed)
+    runtime_packages = _resolve_dpkg_packages_for_libs(sorted_libs)
+    return {
+        "shared_libraries": sorted_libs,
+        "runtime_packages": runtime_packages,
+    }
+
+
+def find_built_nginx_binary(nginx_src_dir: Path, flavor: str) -> Path | None:
+    """Return the compiled nginx binary inside a source tree, or None if not genuinely built."""
+    if not nginx_src_dir.is_dir():
+        return None
+
+    if flavor == "vanilla":
+        candidate = nginx_src_dir / "objs" / "nginx"
+        if (
+            candidate.is_file()
+            and not candidate.is_symlink()
+            and candidate.stat().st_size > 0
+            and os.access(candidate, os.X_OK)
+        ):
+            return candidate
+        return None
+
+    if flavor == "openresty":
+        build_subdir = nginx_src_dir / "build"
+        if not build_subdir.is_dir():
+            return None
+        candidates = sorted(build_subdir.glob("nginx-*/objs/nginx"), reverse=True)
+        for candidate in candidates:
+            if (
+                candidate.is_file()
+                and not candidate.is_symlink()
+                and candidate.stat().st_size > 0
+                and os.access(candidate, os.X_OK)
+            ):
+                return candidate
+        return None
+
+    raise ValueError(f"Unknown nginx flavor: {flavor!r}")
+
+
+def validate_legacy_build_dir(build_dir: Path, flavor: str) -> Path:
+    """Validate an older pre-manifest source tree and return its nginx source directory."""
+    nginx_src = build_dir / "nginx"
+    if not nginx_src.is_dir():
+        raise WorkspaceError(
+            f"Prebuilt directory {build_dir} has no managed workspace or nginx source directory"
+        )
+    if not (nginx_src / "Makefile").is_file():
+        raise WorkspaceError(
+            f"Prebuilt source directory {nginx_src} is missing Makefile"
+        )
+    if flavor == "vanilla" and not (nginx_src / "objs" / "Makefile").is_file():
+        raise WorkspaceError(
+            f"Prebuilt vanilla source directory {nginx_src} is missing objs/Makefile"
+        )
+    binary = find_built_nginx_binary(nginx_src, flavor)
+    if binary is None:
+        raise WorkspaceError(
+            f"Prebuilt source directory {nginx_src} does not contain a compiled "
+            f"{flavor} nginx executable"
+        )
+    return nginx_src
+
+
+class Workspace:
+    """Manages an installer-owned workspace with atomic generations and safe cleanup."""
+
+    def __init__(self, root: Path, marker_data: dict[str, Any]):
+        self.root = root.resolve()
+        self._data = marker_data
+
+    @property
+    def marker_path(self) -> Path:
+        return self.root / WORKSPACE_MARKER
+
+    @property
+    def generations_dir(self) -> Path:
+        return self.root / GENERATIONS_DIR
+
+    @property
+    def current_id(self) -> str | None:
+        val = self._data.get("current")
+        return str(val) if val is not None else None
+
+    @property
+    def generation_ids(self) -> list[str]:
+        return [str(g) for g in self._data.get("generations", [])]
+
+    def _reload_marker_locked(self) -> None:
+        self._data = _read_marker_json(self.root)
+
+    def _save_marker_locked(self) -> None:
+        _atomic_write_json(self.marker_path, self._data)
+
+    def reload(self) -> None:
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+
+    def acquire_operation_lock(self) -> WorkspaceLock:
+        return WorkspaceLock.acquire(self.root)
+
+    @classmethod
+    def open_or_create(cls, root: Path, *, allow_create: bool = True) -> Workspace:
+        resolved = root.resolve()
+        if resolved.exists():
+            if not resolved.is_dir():
+                raise WorkspaceError(f"Build path {resolved} exists and is not a directory")
+            marker = resolved / WORKSPACE_MARKER
+            if marker.is_symlink():
+                raise WorkspaceError(f"Refusing to read symlinked workspace marker: {marker}")
+            if not is_managed_workspace(resolved):
+                if any(resolved.iterdir()):
+                    raise WorkspaceError(
+                        f"Directory {resolved} already exists and is not an nginx_install workspace; "
+                        "refusing to erase existing files"
+                    )
+                if not allow_create:
+                    raise WorkspaceError(f"Directory {resolved} is not an initialized workspace")
+        else:
+            if not allow_create:
+                raise WorkspaceError(f"Workspace {resolved} does not exist")
+            resolved.mkdir(parents=True, exist_ok=True)
+
+        with _workspace_marker_lock(resolved):
+            if is_managed_workspace(resolved):
+                data = _read_marker_json(resolved)
+                return cls(resolved, data)
+
+            non_lock_entries = [
+                p for p in resolved.iterdir() if p.name not in _LOCK_FILES
+            ]
+            if non_lock_entries:
+                raise WorkspaceError(
+                    f"Directory {resolved} already exists and is not an nginx_install workspace; "
+                    "refusing to erase existing files"
+                )
+            if not allow_create:
+                raise WorkspaceError(f"Directory {resolved} is not an initialized workspace")
+
+            data = {
+                "owner": "nginx_install",
+                "format_version": FORMAT_VERSION,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "current": None,
+                "generations": [],
+            }
+            ws = cls(resolved, data)
+            ws._save_marker_locked()
+            return ws
+
+    def create_generation(self, initial_meta: dict[str, Any] | None = None) -> Generation:
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            gen_id = f"gen-{stamp}-{secrets.token_hex(4)}"
+            gen = Generation(self.root, gen_id)
+            gen.ensure_layout()
+            gens = self.generation_ids
+            if gen_id not in gens:
+                gens.append(gen_id)
+            self._data["generations"] = gens
+            self._save_marker_locked()
+
+            meta = {
+                "gen_id": gen_id,
+                "state": "preparing",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if initial_meta:
+                meta.update(initial_meta)
+            gen.save_meta(meta)
+            return gen
+
+    def get_current_generation(self) -> Generation | None:
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+            cid = self.current_id
+            if cid is None:
+                return None
+            _validate_gen_id(cid)
+            if cid not in self.generation_ids:
+                raise WorkspaceError(
+                    f"Workspace current generation {cid!r} is not in recorded generations"
+                )
+            gen_dir = _safe_generation_path(self.root, cid)
+            if not gen_dir.is_dir():
+                return None
+            return Generation(self.root, cid)
+
+    def publish_generation(self, gen_id: str, *, prune_previous: bool = True) -> None:
+        _validate_gen_id(gen_id)
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+            if gen_id not in self.generation_ids:
+                raise WorkspaceError(f"Cannot publish unrecorded generation {gen_id!r}")
+            target_dir = _safe_generation_path(self.root, gen_id)
+            if not target_dir.is_dir():
+                raise WorkspaceError(f"Cannot publish missing generation directory {target_dir}")
+
+            previous = [g for g in self.generation_ids if g != gen_id]
+            self._data["current"] = gen_id
+            self._save_marker_locked()
+
+            if prune_previous and previous:
+                validated_old: list[Path] = []
+                for old_id in previous:
+                    validated_old.append(_safe_generation_path(self.root, old_id))
+                for old_dir in validated_old:
+                    if old_dir.exists():
+                        shutil.rmtree(old_dir)
+                self._data["generations"] = [gen_id]
+                self._save_marker_locked()
+
+    def remove_generation(self, gen_id: str) -> None:
+        _validate_gen_id(gen_id)
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+            if gen_id == self.current_id:
+                return
+            target = _safe_generation_path(self.root, gen_id)
+            if target.exists():
+                shutil.rmtree(target)
+            self._data["generations"] = [g for g in self.generation_ids if g != gen_id]
+            self._save_marker_locked()
+
+    @classmethod
+    def clean(cls, root: Path, *, lock_token: WorkspaceLock | None = None) -> bool:
+        """Remove recorded generations and workspace marker without touching unowned files."""
+        resolved = root.resolve()
+        if not resolved.exists():
+            return False
+        if not is_managed_workspace(resolved):
+            raise WorkspaceError(
+                f"Refusing to delete {resolved}: not a managed nginx_install workspace"
+            )
+
+        owns_op_lock = lock_token is None or lock_token.root != resolved
+        op_lock = WorkspaceLock.acquire(resolved) if owns_op_lock else lock_token
+        assert op_lock is not None
+        try:
+            with _workspace_marker_lock(resolved):
+                data = _read_marker_json(resolved)
+                gens_dir = _safe_generations_dir(resolved)
+                validated_dirs: list[Path] = []
+                for raw_id in data.get("generations", []):
+                    validated_dirs.append(_safe_generation_path(resolved, str(raw_id)))
+
+                for gen_dir in validated_dirs:
+                    if gen_dir.exists():
+                        shutil.rmtree(gen_dir)
+
+                if gens_dir.exists() and gens_dir.is_dir() and not gens_dir.is_symlink():
+                    try:
+                        gens_dir.rmdir()
+                    except OSError:
+                        pass
+
+                marker = resolved / WORKSPACE_MARKER
+                marker.unlink(missing_ok=True)
+        finally:
+            op_lock.release()
+
+        for lock_name in _LOCK_FILES:
+            lp = resolved / lock_name
+            if not lp.is_symlink():
+                lp.unlink(missing_ok=True)
+
+        try:
+            resolved.rmdir()
+        except OSError:
+            # Preserve any unrelated user files inside root
+            pass
+        return True

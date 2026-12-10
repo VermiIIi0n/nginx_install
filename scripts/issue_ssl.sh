@@ -1,46 +1,75 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# Function to display error messages and exit
-error_exit() {
-    echo "Error: $1" >&2
-    rm *.key *.pem *.srl *.csr 2>/dev/null
-    exit 1
+TLS_DIR="${TLS_DIR:-/usr/local/tls}"
+CERT_DAYS="${CERT_DAYS:-1}"
+DHPARAM_BITS="${DHPARAM_BITS:-2048}"
+
+WORK_DIR="$(mktemp -d)"
+chmod 700 "$WORK_DIR"
+cleanup() {
+    rm -rf "$WORK_DIR"
 }
+trap cleanup EXIT
 
-# Generate a CA certificate
-openssl genrsa -out sample_ca.key 4096 || error_exit "Failed to generate CA private key"
+# Generate an ephemeral CA private key kept strictly inside WORK_DIR and destroyed on exit.
+openssl genrsa -out "$WORK_DIR/sample_ca.key" 4096
+chmod 600 "$WORK_DIR/sample_ca.key"
 openssl req \
     -new -x509 \
-    -days 365 \
+    -days "$CERT_DAYS" \
     -subj "/C=US/ST=Denial/L=Springfield/O=Dis/CN=ca.sample.com" \
-    -key sample_ca.key \
-    -out sample_ca.pem || error_exit "Failed to generate CA certificate"
+    -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -key "$WORK_DIR/sample_ca.key" \
+    -out "$WORK_DIR/sample_ca.pem"
 
-# Generate a TLS certificate signing request (CSR) with wildcard domain
-openssl genrsa -out sample.key 4096 || error_exit "Failed to generate TLS private key"
+# Generate short-lived server key and CSR.
+openssl genrsa -out "$WORK_DIR/sample.key" 4096
+chmod 600 "$WORK_DIR/sample.key"
 openssl req -new \
-    -keyout sample.key -out sample.csr \
-    -subj "/C=US/ST=Denial/L=Springfield/O=Dis/CN=sample.com" \
-    -reqexts SAN \
-    -nodes \
-    -config <(cat /etc/ssl/openssl.cnf \
-        <(printf "\n[SAN]\nsubjectAltName=DNS:sample.com,DNS:*.sample.com")) ||
-    error_exit "Failed to generate TLS CSR"
+    -key "$WORK_DIR/sample.key" \
+    -out "$WORK_DIR/sample.csr" \
+    -subj "/C=US/ST=Denial/L=Springfield/O=Dis/CN=sample.com"
 
-# Sign the TLS certificate with the CA
-openssl x509 -req -in sample.csr -CA sample_ca.pem -CAkey sample_ca.key -CAcreateserial -out sample.pem -days 365 || error_exit "Failed to sign TLS certificate"
+cat > "$WORK_DIR/server_ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:sample.com,DNS:*.sample.com
+EOF
 
-# Generate a Diffie-Hellman key
-openssl dhparam -out dhparam.pem 2048 || error_exit "Failed to generate Diffie-Hellman key"
+openssl x509 -req \
+    -in "$WORK_DIR/sample.csr" \
+    -CA "$WORK_DIR/sample_ca.pem" \
+    -CAkey "$WORK_DIR/sample_ca.key" \
+    -CAcreateserial \
+    -out "$WORK_DIR/sample.pem" \
+    -days "$CERT_DAYS" \
+    -extfile "$WORK_DIR/server_ext.cnf"
 
-# Add the CA to Ubuntu trusted CAs
-sudo cp -f sample_ca.pem /usr/local/share/ca-certificates/sample_ca.crt || error_exit "Failed to copy CA certificate to trusted CAs"
-sudo update-ca-certificates --fresh || error_exit "Failed to update trusted CAs"
+# Generate Diffie-Hellman parameters (unless explicitly skipped for fast fixture checks).
+if [ "${SKIP_DHPARAM:-0}" != "1" ]; then
+    openssl dhparam -out "$WORK_DIR/dhparam.pem" "$DHPARAM_BITS"
+fi
 
-# # Copy TLS certificate and keys to designated directory
-sudo mkdir -p /usr/local/tls || error_exit "Failed to create directory for TLS certificates"
-sudo chmod 660 *.key *pem || error_exit "Failed to change permissions of TLS certificate and keys"
-sudo chown www-data:www-data *.key *pem || error_exit "Failed to change ownership of TLS certificate and keys"
-sudo cp -f *.key *.pem /usr/local/tls/ || error_exit "Failed to copy TLS certificate and keys"
+# Deploy ONLY server credentials and the public CA certificate (never the CA private key,
+# and never modifying the host system trust store).
+mkdir -p "$TLS_DIR"
+if [ "$(id -u)" -eq 0 ]; then
+    install -m 0600 -o root -g root "$WORK_DIR/sample.key" "$TLS_DIR/sample.key"
+    install -m 0644 -o root -g root "$WORK_DIR/sample.pem" "$TLS_DIR/sample.pem"
+    install -m 0644 -o root -g root "$WORK_DIR/sample_ca.pem" "$TLS_DIR/sample_ca.pem"
+    if [ "${SKIP_DHPARAM:-0}" != "1" ]; then
+        install -m 0644 -o root -g root "$WORK_DIR/dhparam.pem" "$TLS_DIR/dhparam.pem"
+    fi
+else
+    install -m 0600 "$WORK_DIR/sample.key" "$TLS_DIR/sample.key"
+    install -m 0644 "$WORK_DIR/sample.pem" "$TLS_DIR/sample.pem"
+    install -m 0644 "$WORK_DIR/sample_ca.pem" "$TLS_DIR/sample_ca.pem"
+    if [ "${SKIP_DHPARAM:-0}" != "1" ]; then
+        install -m 0644 "$WORK_DIR/dhparam.pem" "$TLS_DIR/dhparam.pem"
+    fi
+fi
 
 echo "TLS certificate issued successfully!"

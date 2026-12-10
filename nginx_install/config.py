@@ -1,11 +1,27 @@
+from __future__ import annotations
+
+from pathlib import Path
 import sys
 from typing import Any
-from pydantic import BaseModel, Field, field_validator, ConfigDict
-from pydantic import field_serializer, SerializationInfo
-from pathlib import Path
 from warnings import warn
-from .installers import BaseInstaller, NginxInstaller
-from .installers import _non_core_installer_types, from_dict
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializationInfo,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
+
+from .installers import (
+    BaseInstaller,
+    NginxInstaller,
+    _non_core_installer_types,
+    from_dict,
+)
+from .installers.base import is_builtin_module, parse_enabled_flag
 
 
 class BaseConfig(BaseModel):
@@ -20,35 +36,87 @@ class Config(BaseConfig):
 
     class NetworkConfig(BaseConfig):
         proxy: str | None = None
-        user_agent: str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        user_agent: str = (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        )
         extra: dict[str, Any] = Field(default_factory=dict)
 
-    version: str = "0.0.1"
+    version: str = "0.2.0"
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
-    pymodule_paths: list[Path] = []
+    pymodule_paths: list[Path] = Field(default_factory=list)
     core: NginxInstaller = Field(default_factory=NginxInstaller)
     installers: list[BaseInstaller] = Field(
-        default_factory=lambda: [t() for t in _non_core_installer_types])
+        default_factory=lambda: [t() for t in _non_core_installer_types]
+    )
 
-    @field_validator("pymodule_paths", mode="after")
-    def add_pymodule_paths(cls, v: list[Path]):
-        for path in v:
-            path = path.resolve()
+    @model_validator(mode="before")
+    @classmethod
+    def prepare_plugin_paths_for_enabled_plugins(cls, data: Any) -> Any:
+        """Only append pymodule_paths to sys.path when an enabled external plugin is present."""
+        if not isinstance(data, dict):
+            return data
+
+        raw_installers = data.get("installers")
+        raw_paths = data.get("pymodule_paths")
+        if not isinstance(raw_installers, list) or not isinstance(raw_paths, list):
+            return data
+
+        has_enabled_external = any(
+            isinstance(item, dict)
+            and parse_enabled_flag(item)
+            and not is_builtin_module(item.get("modulename"))
+            for item in raw_installers
+        )
+        if not has_enabled_external:
+            return data
+
+        for raw_path in raw_paths:
+            path = Path(raw_path).resolve()
             if not path.exists():
-                warn(f"Path {path} may not exist", UserWarning)
-            sys.path.append(str(path))
-        return v
+                warn(f"Path {path} may not exist", UserWarning, stacklevel=2)
+            path_str = str(path)
+            if path_str not in sys.path:
+                sys.path.append(path_str)
+        return data
 
     @field_validator("installers", mode="before")
-    def check_installers(cls, v):
-        for index, i in enumerate(v):
-            if isinstance(i, dict):
-                v[index] = from_dict(i)
-        return v
+    @classmethod
+    def check_installers(cls, v: Any) -> Any:
+        if not isinstance(v, list):
+            return v
+        out: list[Any] = []
+        for item in v:
+            if isinstance(item, dict):
+                out.append(from_dict(item))
+            else:
+                out.append(item)
+        return out
+
+    @model_validator(mode="after")
+    def validate_enabled_module_destinations(self) -> Config:
+        seen: dict[str, str] = {}
+        for installer in self.installers:
+            if not installer.enabled:
+                continue
+            dest_attr = getattr(installer, "module_dest", None)
+            if dest_attr is None:
+                dest_attr = getattr(installer, "git_dest", None)
+            if dest_attr is None:
+                continue
+            dest_key = Path(dest_attr).as_posix()
+            if dest_key in seen:
+                raise ValueError(
+                    f"Duplicate module directory {dest_key!r} claimed by both "
+                    f"{seen[dest_key]} and {installer.classname}"
+                )
+            seen[dest_key] = installer.classname
+        return self
 
     @field_serializer("installers", when_used="always")
     @staticmethod
     def serialize_installers(
-            v: list[BaseInstaller], info: SerializationInfo):
+        v: list[BaseInstaller], info: SerializationInfo
+    ) -> list[dict[str, Any]]:
         return [i.model_dump(mode=info.mode) for i in v]
