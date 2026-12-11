@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 import io
 import json
 import logging
@@ -13,10 +14,11 @@ import pwd
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from urllib.request import getproxies
 
 import httpx
@@ -44,6 +46,272 @@ if TYPE_CHECKING:
 
 HOST_SCRIPT_PATH = Path(__file__).resolve().with_name("host.py")
 SOURCES_SCRIPT_PATH = Path(__file__).resolve().with_name("sources.py")
+DEFAULT_TRUSTED_HOST_HELPER_PATH = Path("/usr/local/libexec/nginx_install/host.py")
+FALLBACK_TRUSTED_HOST_HELPER_PATH = Path("/usr/lib/nginx_install/host.py")
+TRUSTED_HOST_HELPER_PATHS: tuple[Path, ...] = (
+    DEFAULT_TRUSTED_HOST_HELPER_PATH,
+    Path("/usr/libexec/nginx_install/host.py"),
+    FALLBACK_TRUSTED_HOST_HELPER_PATH,
+)
+
+_T = TypeVar("_T")
+
+
+def _is_root_protected_stat(st: os.stat_result) -> bool:
+    if st.st_uid != 0:
+        return False
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o002:
+        return False
+    if (mode & 0o020) and st.st_gid != 0:
+        return False
+    return True
+
+
+def _is_root_protected_dir(path: Path) -> bool:
+    """Return True if path and every ancestor directory up to '/' is a non-symlink
+    directory owned by root and not writable by non-root accounts."""
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    cur = Path("/")
+    try:
+        st_root = os.lstat(cur)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        return False
+    if not _is_root_protected_stat(st_root):
+        return False
+    for part in path.parts[1:]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            return False
+        if not _is_root_protected_stat(st):
+            return False
+    return True
+
+
+def _is_root_protected_path(path: Path) -> bool:
+    """Return True if path is a non-symlink regular file owned by root inside
+    strictly root-protected, non-symlink parent directories up to '/'."""
+    if not path.is_absolute() or ".." in path.parts or path == Path("/"):
+        return False
+    if not _is_root_protected_dir(path.parent):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    return _is_root_protected_stat(st)
+
+
+def resolve_privileged_host_helper(
+    *,
+    trusted_paths: Sequence[Path] | None = None,
+    package_helper: Path | None = None,
+) -> Path:
+    """Locate a root-protected host.py suitable for privileged execution via sudo.
+
+    Refuses to run a user-writable checkout or virtualenv copy of host.py.
+    """
+    candidates = tuple(trusted_paths) if trusted_paths is not None else TRUSTED_HOST_HELPER_PATHS
+    for cand in candidates:
+        if _is_root_protected_path(cand):
+            return cand
+
+    pkg_path = package_helper if package_helper is not None else HOST_SCRIPT_PATH
+    if _is_root_protected_path(pkg_path):
+        return pkg_path
+
+    raise PermissionError(
+        f"Refusing to execute privileged host helper from non-root-protected path "
+        f"{pkg_path}. Install the helper into a root-owned location first with: "
+        f"sudo nginx-install install-helper"
+    )
+
+
+def install_trusted_host_helper(
+    dest: Path | None = None,
+    *,
+    root_dir: Path = Path("/"),
+    source_path: Path | None = None,
+) -> Path:
+    """Atomically install host.py into a root-protected directory (0755 dirs, 0644 file)."""
+    resolved_root = root_dir.resolve()
+    is_live_root = resolved_root == Path("/")
+    if is_live_root and os.geteuid() != 0:
+        raise PermissionError(
+            "Installing the privileged host helper requires root privileges "
+            "(run with: sudo nginx-install install-helper)"
+        )
+
+    if dest is None:
+        if is_live_root and Path("/usr/local").exists() and not _is_root_protected_dir(Path("/usr/local")):
+            dest = FALLBACK_TRUSTED_HOST_HELPER_PATH
+        else:
+            dest = DEFAULT_TRUSTED_HOST_HELPER_PATH
+
+    if not dest.is_absolute() or ".." in dest.parts or dest == Path("/"):
+        raise ValueError(f"Invalid helper destination path: {dest!r}")
+
+    src = source_path if source_path is not None else HOST_SCRIPT_PATH
+    if not src.is_file():
+        raise FileNotFoundError(f"Host helper source file not found: {src}")
+    data = src.read_bytes()
+
+    norm_dest = os.path.normpath(str(dest))
+    norm_parent = os.path.dirname(norm_dest)
+
+    # On live '/', verify existing ancestor chain is already root-protected before creating subdirs.
+    if is_live_root:
+        existing_anc = Path(norm_parent)
+        while not existing_anc.exists() and existing_anc != Path("/"):
+            existing_anc = existing_anc.parent
+        if not _is_root_protected_dir(existing_anc):
+            raise PermissionError(
+                f"Refusing to install privileged host helper under non-root-protected "
+                f"directory {existing_anc}"
+            )
+
+    parent_fd, newly_created = host._open_dest_dir_fd(
+        resolved_root,
+        norm_parent,
+        create_missing=True,
+        final_dest=norm_dest,
+    )
+    try:
+        if is_live_root and os.geteuid() == 0:
+            for created_dir in newly_created:
+                os.lchown(created_dir, 0, 0)
+                os.chmod(created_dir, 0o755)
+        uid = 0 if (is_live_root and os.geteuid() == 0) else None
+        gid = 0 if (is_live_root and os.geteuid() == 0) else None
+        host._write_file_atomic_in_dir_fd(
+            parent_fd,
+            os.path.basename(norm_dest),
+            data,
+            0o644,
+            uid=uid,
+            gid=gid,
+        )
+    finally:
+        os.close(parent_fd)
+
+    installed_path = (
+        Path(norm_dest) if is_live_root else host._resolve_on_root(resolved_root, norm_dest)
+    )
+    if is_live_root and not _is_root_protected_path(installed_path):
+        raise PermissionError(
+            f"Installed helper at {installed_path} failed root-protection verification"
+        )
+    return installed_path
+
+
+class _ScopedCoreProxy:
+    """Per-installer view over ctx.core during parallel prepare to keep option ordering deterministic."""
+
+    def __init__(self, core: Any):
+        object.__setattr__(self, "_core", core)
+        base_conf = list(core.configure_opts)
+        base_cc = list(core.cc_opts)
+        base_ld = list(core.ld_opts)
+        object.__setattr__(self, "_base_configure_opts", base_conf)
+        object.__setattr__(self, "_base_cc_opts", base_cc)
+        object.__setattr__(self, "_base_ld_opts", base_ld)
+        object.__setattr__(self, "configure_opts", list(base_conf))
+        object.__setattr__(self, "cc_opts", list(base_cc))
+        object.__setattr__(self, "ld_opts", list(base_ld))
+
+    @staticmethod
+    def _diff_added(base: list[str], current: list[str]) -> list[str]:
+        if len(current) >= len(base) and current[: len(base)] == base:
+            return list(current[len(base) :])
+        remaining = list(base)
+        added: list[str] = []
+        for item in current:
+            if item in remaining:
+                remaining.remove(item)
+            else:
+                added.append(item)
+        return added
+
+    @property
+    def added_configure_opts(self) -> list[str]:
+        return self._diff_added(
+            object.__getattribute__(self, "_base_configure_opts"),
+            list(object.__getattribute__(self, "configure_opts")),
+        )
+
+    @property
+    def added_cc_opts(self) -> list[str]:
+        return self._diff_added(
+            object.__getattribute__(self, "_base_cc_opts"),
+            list(object.__getattribute__(self, "cc_opts")),
+        )
+
+    @property
+    def added_ld_opts(self) -> list[str]:
+        return self._diff_added(
+            object.__getattribute__(self, "_base_ld_opts"),
+            list(object.__getattribute__(self, "ld_opts")),
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_core"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in ("configure_opts", "cc_opts", "ld_opts"):
+            object.__setattr__(self, name, list(value))
+            return
+        setattr(object.__getattribute__(self, "_core"), name, value)
+
+
+class _ScopedPrepareContext:
+    """Per-installer Context proxy capturing prepare option mutations in isolation."""
+
+    def __init__(self, ctx: Context):
+        object.__setattr__(self, "_ctx", ctx)
+        object.__setattr__(self, "core_proxy", _ScopedCoreProxy(ctx.core))
+        object.__setattr__(self, "set_needs_ldconfig", False)
+
+    @property
+    def core(self) -> _ScopedCoreProxy:
+        return object.__getattribute__(self, "core_proxy")
+
+    @property
+    def needs_ldconfig(self) -> bool:
+        return bool(
+            object.__getattribute__(self, "set_needs_ldconfig")
+            or object.__getattribute__(self, "_ctx").needs_ldconfig
+        )
+
+    @needs_ldconfig.setter
+    def needs_ldconfig(self, value: bool) -> None:
+        if value:
+            object.__setattr__(self, "set_needs_ldconfig", True)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_ctx"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "needs_ldconfig":
+            if value:
+                object.__setattr__(self, "set_needs_ldconfig", True)
+            return
+        setattr(object.__getattribute__(self, "_ctx"), name, value)
+
+
+def _safe_getgrouplist(username: str, gid: int) -> list[int]:
+    try:
+        return os.getgrouplist(username, gid)
+    except (OverflowError, OSError):
+        return [gid]
 
 
 def _system_python_executable() -> str:
@@ -130,6 +398,10 @@ class Context:
         root_dir: Path | None = None,
         systemctl_bin: str | None = None,
         ldconfig_bin: str | None = None,
+        apt_get_bin: str | None = None,
+        dpkg_query_bin: str | None = None,
+        dpkg_bin: str | None = None,
+        reload_bin: str | None = None,
         log_dir: Path | None = None,
     ):
         self.cfg = cfg
@@ -145,6 +417,10 @@ class Context:
         self.root_dir = (root_dir or Path("/")).resolve()
         self.systemctl_bin = systemctl_bin
         self.ldconfig_bin = ldconfig_bin
+        self.apt_get_bin = apt_get_bin
+        self.dpkg_query_bin = dpkg_query_bin
+        self.dpkg_bin = dpkg_bin
+        self.reload_bin = reload_bin
         self._log_dir_override = log_dir.resolve() if log_dir is not None else None
 
         self.resolved_version: str | None = None
@@ -308,6 +584,16 @@ class Context:
         if not self.quiet:
             print(*args, **kw)
 
+    async def run_in_thread(
+        self,
+        func: Callable[..., _T],
+        *args: Any,
+        **kwargs: Any,
+    ) -> _T:
+        """Run blocking work on this Context's dedicated executor so shutdown can join it."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._executor, partial(func, *args, **kwargs))
+
     def terminate_active_processes(self) -> None:
         with self._procs_lock:
             procs = list(self._active_procs)
@@ -450,7 +736,7 @@ class Context:
                     raise PermissionError(
                         f"Refusing to execute build command as root account {effective_user!r}"
                     )
-                extra_groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+                extra_groups = _safe_getgrouplist(pw.pw_name, pw.pw_gid)
                 popen_kw["user"] = pw.pw_uid
                 popen_kw["group"] = pw.pw_gid
                 popen_kw["extra_groups"] = extra_groups
@@ -476,7 +762,7 @@ class Context:
         elif effective_user is not None and effective_user != current_user:
             if current_euid == 0:
                 pw = pwd.getpwnam(effective_user)
-                extra_groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+                extra_groups = _safe_getgrouplist(pw.pw_name, pw.pw_gid)
                 popen_kw["user"] = pw.pw_uid
                 popen_kw["group"] = pw.pw_gid
                 popen_kw["extra_groups"] = extra_groups
@@ -573,13 +859,13 @@ class Context:
 
         self.ensure_build_dir_owned(dest_dir)
         if os.geteuid() != 0:
-            return await asyncio.to_thread(safe_extract_tar, archive_path, dest_dir)
+            return await self.run_in_thread(safe_extract_tar, archive_path, dest_dir)
 
         if archive_path.resolve().is_relative_to(self.workspace_root):
             self._chown_to_build_user_if_root(archive_path)
 
         sys_python = _system_python_executable()
-        script_bytes = await asyncio.to_thread(SOURCES_SCRIPT_PATH.read_bytes)
+        script_bytes = await self.run_in_thread(SOURCES_SCRIPT_PATH.read_bytes)
         rs = await self.run_cmd(
             [sys_python, "-I", "-S", "-", "extract", str(archive_path), str(dest_dir)],
             user=self.build_user,
@@ -635,7 +921,7 @@ class Context:
 
                     with tmp_path.open("wb") as f:
                         async for chunk in r.aiter_bytes():
-                            await asyncio.to_thread(f.write, chunk)
+                            await self.run_in_thread(f.write, chunk)
                             self.progress.update(task, advance=len(chunk))
             except httpx.HTTPError as exc:
                 self.logger.error(
@@ -646,7 +932,7 @@ class Context:
                 ) from None
 
             if expected_sha256 is not None:
-                await asyncio.to_thread(verify_sha256, tmp_path, expected_sha256)
+                await self.run_in_thread(verify_sha256, tmp_path, expected_sha256)
 
             os.replace(tmp_path, dest)
             if dest.resolve().is_relative_to(self.workspace_root):
@@ -909,6 +1195,14 @@ class Context:
             req.setdefault("systemctl_bin", self.systemctl_bin)
         if self.ldconfig_bin is not None:
             req.setdefault("ldconfig_bin", self.ldconfig_bin)
+        if self.apt_get_bin is not None:
+            req.setdefault("apt_get_bin", self.apt_get_bin)
+        if self.dpkg_query_bin is not None:
+            req.setdefault("dpkg_query_bin", self.dpkg_query_bin)
+        if self.dpkg_bin is not None:
+            req.setdefault("dpkg_bin", self.dpkg_bin)
+        if self.reload_bin is not None:
+            req.setdefault("reload_bin", self.reload_bin)
 
         if self.dry_run:
             self.print(f"[dry-run] Host action: {action}")
@@ -916,11 +1210,12 @@ class Context:
             return {"status": "dry_run", "action": action}
 
         if os.geteuid() == 0 or self.root_dir != Path("/"):
-            return await asyncio.to_thread(host.handle_request, action, req)
+            return await self.run_in_thread(host.handle_request, action, req)
 
+        helper_path = resolve_privileged_host_helper()
         sys_python = _system_python_executable()
         rs = await self.run_cmd(
-            [sys_python, "-I", "-S", str(HOST_SCRIPT_PATH), action],
+            [sys_python, "-I", "-S", str(helper_path), action],
             user="root",
             allow_root=True,
             stdin_data=json.dumps(req),
@@ -935,6 +1230,6 @@ class Context:
         return parsed
 
     async def has_core_built(self) -> bool:
-        return await asyncio.to_thread(
+        return await self.run_in_thread(
             lambda: find_built_nginx_binary(self.nginx_src_dir, self.core.flavor) is not None
         )

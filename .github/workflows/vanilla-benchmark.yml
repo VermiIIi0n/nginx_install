@@ -47,24 +47,29 @@ jobs:
           python -m pip install -U pip
           pip install -U poetry
           poetry install
-      - name: pip install
+      - name: Build and install release wheel in clean environment
         run: |
-          poetry build
-          pip install ./
+          rm -rf dist /tmp/nginx-install-wheel-env
+          poetry build --format wheel
+          python -m venv /tmp/nginx-install-wheel-env
+          /tmp/nginx-install-wheel-env/bin/python -m pip install -U pip
+          /tmp/nginx-install-wheel-env/bin/pip install dist/nginx_install-*.whl
+          sudo /tmp/nginx-install-wheel-env/bin/nginx-install install-helper
       - name: Generate config
         run: |
-          python ./scripts/congen.py config.yaml ${{ matrix.config }} -v ${{ matrix.nginx_version }}
+          /tmp/nginx-install-wheel-env/bin/python ./scripts/congen.py config.yaml ${{ matrix.config }} -v ${{ matrix.nginx_version }}
       - name: Generate config - dynamic
         run: |
-          python ./scripts/congen.py config.yaml ${{ matrix.config }} --dynamic -v ${{ matrix.nginx_version }}
+          /tmp/nginx-install-wheel-env/bin/python ./scripts/congen.py config.yaml ${{ matrix.config }} --dynamic -v ${{ matrix.nginx_version }}
         if: matrix.dynamic == 'true'
       - name: Copy geoip2 database
         run: |
           sudo tar -xvf ./scripts/GeoIP.tar.gz -C /usr/local/share/
           sudo tar -xvf ./scripts/city.tar.gz -C /usr/local/share/GeoIP/
       - name: Build and install
+        working-directory: /tmp
         run: |
-          python -m nginx_install install
+          /tmp/nginx-install-wheel-env/bin/nginx-install install -c "$GITHUB_WORKSPACE/config.yaml"
       - name: Benchmark Preparation
         run: |
           cd ./scripts/
@@ -76,7 +81,7 @@ jobs:
           sudo tar -xzf ./sample.tar.gz -C /var/www/
           sudo chown -R www-data:www-data /var/www/sample
 
-          python ngx_congen.py | sudo tee /etc/nginx/nginx.conf
+          /tmp/nginx-install-wheel-env/bin/python ngx_congen.py | sudo tee /etc/nginx/nginx.conf
 
           sudo nginx -t
           sudo systemctl start nginx || sudo systemctl status nginx

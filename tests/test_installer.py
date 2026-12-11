@@ -1551,6 +1551,8 @@ def test_staged_deploy_enforces_destination_policy_modes_and_no_toctou(
 
     # 5. libmaxminddb paths allowed ONLY when allow_libmaxminddb=True, and /usr/local/bin/evil blocked
     mmdb_stage = tmp_path / "mmdb_stage"
+    (mmdb_stage / "usr" / "sbin").mkdir(parents=True)
+    (mmdb_stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-with-mmdb")
     (mmdb_stage / "usr" / "local" / "lib").mkdir(parents=True)
     (mmdb_stage / "usr" / "local" / "lib" / "libmaxminddb.so.0.0.7").write_bytes(b"mmdb")
     os.symlink("libmaxminddb.so.0.0.7", mmdb_stage / "usr" / "local" / "lib" / "libmaxminddb.so.0")
@@ -2752,4 +2754,1320 @@ sys.exit(0)
 
     monkeypatch.setattr(shutil, "which", lambda name: str(fake_gpgv) if name == "gpgv" else None)
     verify_pgp_signature(archive, sig, b"raw-binary-keyring")
+
+
+# ---------------------------------------------------------------------------
+# Code Audit 2026-12-11 Regression Tests (High #1-#6, Medium #7-#19, Eng #2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_build_and_deploy_without_nginx_binary_rejected_preserving_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Real CLI build staging only nginx.conf (no nginx executable) must NOT publish 'built'
+    ws_dir = tmp_path / "ws_nobin"
+    ws = Workspace.open_or_create(ws_dir)
+    cfg = Config()
+    cfg.installers = []
+    cfg_path = _write_config(tmp_path / "cfg.yaml", cfg)
+
+    good_gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    good_bin = good_gen.stage_dir / "usr" / "sbin" / "nginx"
+    good_bin.parent.mkdir(parents=True)
+    good_bin.write_bytes(b"good-nginx-v1")
+    os.chmod(good_bin, 0o755)
+    good_conf = good_gen.stage_dir / "etc" / "nginx" / "nginx.conf"
+    good_conf.parent.mkdir(parents=True)
+    good_conf.write_text("worker_processes 1;\n", encoding="utf-8")
+    good_meta = good_gen.load_meta()
+    good_meta["state"] = "built"
+    good_meta["resolved_version"] = "1.30.9"
+    good_meta["staged_files"] = collect_staged_inventory(good_gen.stage_dir)
+    good_gen.save_meta(good_meta)
+    ws.publish_generation(good_gen.gen_id)
+
+    async def _noop_prepare(self: NginxInstaller, ctx: Context) -> None:
+        ctx.resolved_version = "1.30.9"
+
+    async def _config_only_build(self: NginxInstaller, ctx: Context) -> None:
+        conf = ctx.stage_dir / "etc" / "nginx" / "nginx.conf"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text("worker_processes 2;\n", encoding="utf-8")
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _noop_prepare)
+    monkeypatch.setattr(NginxInstaller, "build", _config_only_build)
+
+    rc_build = await cli.main(["build", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc_build == 1
+    ws_reloaded = Workspace.open_or_create(ws_dir, allow_create=False)
+    assert ws_reloaded.current_id == good_gen.gen_id
+
+    # 2. Installing good generation then attempting config-only upgrade via host & CLI preserves host
+    host_root = tmp_path / "host_root"
+    res1 = host.handle_deploy(
+        {
+            "root_dir": str(host_root),
+            "stage_dir": str(good_gen.stage_dir),
+            "staged_files": good_meta["staged_files"],
+            "require_core_binary": True,
+            "enable_service": False,
+        }
+    )
+    assert res1["status"] == "ok"
+    live_bin = host_root / "usr" / "sbin" / "nginx"
+    manifest_path = host_root / "var" / "lib" / "nginx_install" / "manifest.json"
+    orig_manifest_text = manifest_path.read_text(encoding="utf-8")
+    assert live_bin.read_bytes() == b"good-nginx-v1"
+
+    bad_ws_dir = tmp_path / "ws_bad_prebuilt"
+    bad_ws = Workspace.open_or_create(bad_ws_dir)
+    bad_gen = bad_ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    bad_conf = bad_gen.stage_dir / "etc" / "nginx" / "nginx.conf"
+    bad_conf.parent.mkdir(parents=True)
+    bad_conf.write_text("worker_processes 9;\n", encoding="utf-8")
+    bad_inv = collect_staged_inventory(bad_gen.stage_dir)
+    bad_meta = bad_gen.load_meta()
+    bad_meta["state"] = "built"
+    bad_meta["resolved_version"] = "1.30.9"
+    bad_meta["staged_files"] = bad_inv
+    bad_gen.save_meta(bad_meta)
+    bad_ws.publish_generation(bad_gen.gen_id)
+
+    # Direct host deploy rejects config-only core stage and preserves previous binary & manifest
+    with pytest.raises(host.HostError, match="nonempty regular NGINX executable"):
+        host.handle_deploy(
+            {
+                "root_dir": str(host_root),
+                "stage_dir": str(bad_gen.stage_dir),
+                "staged_files": bad_inv,
+                "enable_service": False,
+            }
+        )
+    assert live_bin.read_bytes() == b"good-nginx-v1"
+    assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+
+    # Empty 0-byte nginx binary is also rejected
+    empty_stage = tmp_path / "empty_bin_stage"
+    (empty_stage / "usr" / "sbin").mkdir(parents=True)
+    (empty_stage / "usr" / "sbin" / "nginx").write_bytes(b"")
+    empty_inv = collect_staged_inventory(empty_stage)
+    with pytest.raises(host.HostError, match="nonempty regular NGINX executable"):
+        host.handle_deploy(
+            {
+                "root_dir": str(host_root),
+                "stage_dir": str(empty_stage),
+                "staged_files": empty_inv,
+                "enable_service": False,
+            }
+        )
+    assert live_bin.read_bytes() == b"good-nginx-v1"
+
+    # CLI install --no-build with config-only generation also fails cleanly before touching host
+    orig_init = Context.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        kwargs["root_dir"] = host_root
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Context, "__init__", _patched_init)
+    rc_bad = await cli.main(
+        ["install", str(bad_ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"]
+    )
+    assert rc_bad == 1
+    assert live_bin.read_bytes() == b"good-nginx-v1"
+    assert manifest_path.read_text(encoding="utf-8") == orig_manifest_text
+
+
+@pytest.mark.asyncio
+async def test_privileged_helper_refuses_user_writable_and_uses_root_protected_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nginx_install import context as ctx_mod
+
+    user_helper = tmp_path / "venv" / "nginx_install" / "host.py"
+    user_helper.parent.mkdir(parents=True)
+    user_helper.write_text("# user writable helper\n", encoding="utf-8")
+    os.chmod(user_helper, 0o644)
+
+    trusted_helper = tmp_path / "trusted" / "libexec" / "nginx_install" / "host.py"
+    trusted_helper.parent.mkdir(parents=True)
+    trusted_helper.write_text("# root-owned helper\n", encoding="utf-8")
+    os.chmod(trusted_helper, 0o644)
+
+    # 1. Non-root-owned user_helper is rejected when no trusted helper is root-protected
+    assert not ctx_mod._is_root_protected_path(user_helper)
+    with pytest.raises(PermissionError, match="install-helper"):
+        ctx_mod.resolve_privileged_host_helper(
+            trusted_paths=[tmp_path / "missing" / "host.py"],
+            package_helper=user_helper,
+        )
+
+    # 2. When a trusted helper passes root-protection check, it is preferred over user_helper
+    monkeypatch.setattr(
+        ctx_mod,
+        "_is_root_protected_path",
+        lambda p: Path(p) == trusted_helper,
+    )
+    selected = ctx_mod.resolve_privileged_host_helper(
+        trusted_paths=[trusted_helper],
+        package_helper=user_helper,
+    )
+    assert selected == trusted_helper
+
+    # 3. Context.run_host_action invokes the trusted helper via sudo, never user_helper
+    monkeypatch.setattr(ctx_mod, "TRUSTED_HOST_HELPER_PATHS", (trusted_helper,))
+    monkeypatch.setattr(ctx_mod, "HOST_SCRIPT_PATH", user_helper)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    seen_cmds: list[list[str]] = []
+
+    async def _fake_run_cmd(self, cmds, **kw):
+        seen_cmds.append(list(cmds))
+        from nginx_install.context import Result
+
+        return Result(0, '{"status": "ok"}\n', "", list(cmds))
+
+    monkeypatch.setattr(Context, "run_cmd", _fake_run_cmd)
+    cfg = Config()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ctx = Context(cfg, ws, dry_run=False, verbose=False, quiet=True, user="nobody")
+    try:
+        res = await ctx.run_host_action("uninstall", {})
+        assert res["status"] == "ok"
+        assert len(seen_cmds) == 1
+        assert str(trusted_helper) in seen_cmds[0]
+        assert str(user_helper) not in seen_cmds[0]
+    finally:
+        await ctx.aclose()
+
+    # 4. install_trusted_host_helper installs atomically with 0644 mode into temp root
+    temp_root = tmp_path / "helper_root"
+    installed = ctx_mod.install_trusted_host_helper(
+        Path("/usr/local/libexec/nginx_install/host.py"),
+        root_dir=temp_root,
+        source_path=Path(host.__file__).resolve(),
+    )
+    assert installed == temp_root / "usr" / "local" / "libexec" / "nginx_install" / "host.py"
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o644
+    assert installed.read_bytes() == Path(host.__file__).resolve().read_bytes()
+
+    # CLI dry run of install-helper succeeds without requiring config.yaml
+    assert await cli.main(["install-helper", "--dry", "-q"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_enabled_external_plugin_isolated_in_worker_under_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nginx_install import _plugin_worker
+    from nginx_install.installers import ExternalPluginInstaller
+
+    plugin_dir = tmp_path / "root_plugins"
+    plugin_dir.mkdir()
+    import_log = tmp_path / "plugin_import_pids.txt"
+    hook_log = tmp_path / "plugin_hook_log.json"
+
+    (plugin_dir / "isolated_plugin.py").write_text(
+        f"""from __future__ import annotations
+import json
+import os
+from pathlib import Path
+from nginx_install.installers.base import BaseInstaller
+
+with Path({str(import_log)!r}).open("a", encoding="utf-8") as _f:
+    _f.write(f"{{os.getpid()}}\\n")
+
+class IsolatedPlugin(BaseInstaller):
+    enabled: bool = True
+    flag_val: str = "demo"
+
+    async def prepare(self, ctx):
+        ctx.core.configure_opts.append(f"--add-module=isolated-{{self.flag_val}}")
+        ctx.needs_ldconfig = True
+        Path({str(hook_log)!r}).write_text(
+            json.dumps({{"hook": "prepare", "pid": os.getpid()}}),
+            encoding="utf-8",
+        )
+
+    async def build(self, ctx):
+        return None
+
+    async def install(self, ctx):
+        res = await ctx.run_host_action(
+            "deploy",
+            {{
+                "merge": True,
+                "owner": self.classname,
+                "extra_files": [
+                    {{"dest": "/usr/local/etc/isolated.conf", "content": "ok=1\\n", "mode": 0o600}}
+                ],
+                "enable_service": False,
+            }},
+        )
+        Path({str(hook_log)!r}).write_text(
+            json.dumps({{"hook": "install", "pid": os.getpid(), "host_res": res}}),
+            encoding="utf-8",
+        )
+
+    async def uninstall(self, ctx):
+        return None
+
+    async def clean(self, ctx):
+        return None
+""",
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "plugin_root_cfg.yaml"
+    cfg_path.write_text(
+        yaml.safe_dump(
+            {
+                "pymodule_paths": [str(plugin_dir)],
+                "installers": [
+                    {
+                        "enabled": True,
+                        "classname": "IsolatedPlugin",
+                        "modulename": "isolated_plugin",
+                        "flag_val": "v1",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+
+    # 1. Config loading as root MUST NOT import the plugin or add pymodule_paths to parent sys.path
+    before_sys_path = list(sys.path)
+    cfg = cli._load_and_validate_config(cfg_path)
+    assert not import_log.exists()
+    assert "isolated_plugin" not in sys.modules
+    assert str(plugin_dir.resolve()) not in sys.path or str(plugin_dir.resolve()) in before_sys_path
+    assert isinstance(cfg.installers[0], ExternalPluginInstaller)
+
+    # 2. Direct root without non-root --user / SUDO_USER must be rejected even for --dry / uninstall
+    assert await cli.main(["install", "--dry", "-c", str(cfg_path), "-q"]) == 1
+    assert await cli.main(["uninstall", "-c", str(cfg_path), "-q"]) == 1
+    assert not import_log.exists()
+
+    # 3. Worker popen kwargs drop privileges to build_user and strip SUDO_* env vars
+    monkeypatch.setenv("SUDO_USER", "nobody")
+    popen_kw = _plugin_worker.build_worker_popen_kwargs("nobody")
+    import pwd
+
+    nobody_pw = pwd.getpwnam("nobody")
+    assert popen_kw["user"] == nobody_pw.pw_uid
+    assert popen_kw["group"] == nobody_pw.pw_gid
+    assert "extra_groups" in popen_kw
+    assert "SUDO_USER" not in popen_kw["env"]
+    with pytest.raises(PermissionError, match="root account"):
+        _plugin_worker.build_worker_popen_kwargs("root")
+
+    # 4. Run real worker end-to-end (recording dropped user/group kwargs while executing as test uid)
+    recorded_worker_privs: list[tuple[int | None, int | None]] = []
+    real_popen = subprocess.Popen
+
+    def _recording_popen(*args, **kwargs):
+        recorded_worker_privs.append((kwargs.pop("user", None), kwargs.pop("group", None)))
+        kwargs.pop("extra_groups", None)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(_plugin_worker.subprocess, "Popen", _recording_popen)
+
+    # Validate in worker
+    val_resp = await _plugin_worker.run_plugin_validate_in_worker(
+        [str(plugin_dir)],
+        cfg.installers[0].model_dump(mode="json"),
+        "nobody",
+    )
+    assert val_resp["classname"] == "IsolatedPlugin"
+    assert "isolated_plugin" not in sys.modules
+
+    # Run prepare + install hooks in worker and verify host_action RPC routes back through parent
+    ws = tmp_path / "worker_ws"
+    ws.mkdir()
+    host_root = tmp_path / "worker_host"
+    ctx = Context(
+        cfg,
+        ws,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user="nobody",
+        root_dir=host_root,
+    )
+    try:
+        await cfg.installers[0].prepare(ctx)
+        assert "--add-module=isolated-v1" in ctx.core.configure_opts
+        assert ctx.needs_ldconfig is True
+        prep_info = json.loads(hook_log.read_text(encoding="utf-8"))
+        assert prep_info["pid"] != os.getpid()
+
+        await cfg.installers[0].install(ctx)
+        inst_info = json.loads(hook_log.read_text(encoding="utf-8"))
+        assert inst_info["pid"] != os.getpid()
+        assert inst_info["host_res"]["status"] == "ok"
+        assert (host_root / "usr" / "local" / "etc" / "isolated.conf").read_text(encoding="utf-8") == "ok=1\n"
+    finally:
+        await ctx.aclose()
+
+    assert "isolated_plugin" not in sys.modules
+    assert len(recorded_worker_privs) == 3
+    for u, g in recorded_worker_privs:
+        assert u == nobody_pw.pw_uid
+        assert g == nobody_pw.pw_gid
+
+
+def test_install_deb_single_read_private_copy_prevents_toctou(tmp_path: Path) -> None:
+    root_dir = tmp_path / "deb_host"
+    deb_file = tmp_path / "workspace" / "geoipupdate.deb"
+    deb_file.parent.mkdir(parents=True)
+    verified_bytes = b"VERIFIED-DEB-BYTES-12345"
+    deb_file.write_bytes(verified_bytes)
+    expected_sha = sha256_file(deb_file)
+
+    record_file = tmp_path / "dpkg_record.json"
+    fake_dpkg = tmp_path / "fake_dpkg.py"
+    fake_dpkg.write_text(
+        f"""#!{sys.executable}
+import json, os, stat, sys
+from pathlib import Path
+deb_arg = Path(sys.argv[-1])
+# Mutate the original workspace file before reading to verify dpkg reads private copy only
+Path({str(deb_file)!r}).write_bytes(b"TAMPERED-WORKSPACE-BYTES")
+info = {{
+    "argv": sys.argv[1:],
+    "passed_path": str(deb_arg),
+    "mode": oct(stat.S_IMODE(deb_arg.stat().st_mode)),
+    "bytes": deb_arg.read_text(encoding="utf-8"),
+}}
+Path({str(record_file)!r}).write_text(json.dumps(info), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_dpkg, 0o755)
+
+    res = host.handle_install_deb(
+        {
+            "root_dir": str(root_dir),
+            "dpkg_bin": str(fake_dpkg),
+            "deb_path": str(deb_file),
+            "expected_sha256": expected_sha,
+        }
+    )
+    assert res["status"] == "ok"
+    rec = json.loads(record_file.read_text(encoding="utf-8"))
+    passed = Path(rec["passed_path"])
+    state_dir = root_dir / "var" / "lib" / "nginx_install"
+    assert passed != deb_file
+    assert passed.resolve().is_relative_to(state_dir.resolve())
+    assert rec["mode"] == "0o600"
+    assert rec["bytes"] == "VERIFIED-DEB-BYTES-12345"
+    # Private verification directory is cleaned up after installation
+    assert list(state_dir.glob("deb-verify-*")) == []
+
+    # Symlinked .deb path is rejected
+    sym_deb = tmp_path / "workspace" / "link.deb"
+    os.symlink(deb_file, sym_deb)
+    with pytest.raises(host.HostError, match="missing or symlinked"):
+        host.handle_install_deb(
+            {
+                "root_dir": str(root_dir),
+                "dpkg_bin": str(fake_dpkg),
+                "deb_path": str(sym_deb),
+                "expected_sha256": expected_sha,
+            }
+        )
+
+
+def test_perl_man3_canonical_dest_and_uninstall_preflight_before_stop(tmp_path: Path) -> None:
+    root_dir = tmp_path / "perl_man_host"
+    (root_dir / "usr" / "local" / "share" / "man").mkdir(parents=True)
+    os.symlink("share/man", root_dir / "usr" / "local" / "man")
+
+    systemctl, state_file = _make_fake_systemctl(
+        tmp_path, initially_enabled=True, initially_active=True
+    )
+
+    stage = tmp_path / "perl_stage"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-perl")
+    (stage / "usr" / "local" / "man" / "man3").mkdir(parents=True)
+    (stage / "usr" / "local" / "man" / "man3" / "nginx.3pm").write_text("MANPAGE\n", encoding="utf-8")
+    inv = collect_staged_inventory(stage)
+
+    res = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "systemctl_bin": str(systemctl),
+            "stage_dir": str(stage),
+            "staged_files": inv,
+            "staged_policy": {"allow_perl_module": True},
+            "enable_service": True,
+        }
+    )
+    assert res["status"] == "ok"
+    canon_man = root_dir / "usr" / "local" / "share" / "man" / "man3" / "nginx.3pm"
+    assert canon_man.read_text(encoding="utf-8") == "MANPAGE\n"
+
+    manifest_path = root_dir / "var" / "lib" / "nginx_install" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "/usr/local/share/man/man3/nginx.3pm" in manifest["files"]
+    assert "/usr/local/man/man3/nginx.3pm" not in manifest["files"]
+    assert "/usr/local/share/man/man3" in manifest["created_dirs"]
+
+    # Uninstall cleanly removes canonical man3 file and empty man3 directory
+    un = host.handle_uninstall({"root_dir": str(root_dir), "systemctl_bin": str(systemctl)})
+    assert un["status"] == "ok"
+    assert not canon_man.exists()
+    assert not (root_dir / "usr" / "local" / "share" / "man" / "man3").exists()
+
+    # Legacy manifest recording /usr/local/man/man3/nginx.3pm also uninstalls cleanly
+    res2 = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "systemctl_bin": str(systemctl),
+            "stage_dir": str(stage),
+            "staged_files": inv,
+            "staged_policy": {"allow_perl_module": True},
+            "enable_service": False,
+        }
+    )
+    assert res2["status"] == "ok"
+    m_legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    m_legacy["files"]["/usr/local/man/man3/nginx.3pm"] = m_legacy["files"].pop(
+        "/usr/local/share/man/man3/nginx.3pm"
+    )
+    m_legacy["created_dirs"] = ["/usr/local/man/man3"]
+    manifest_path.write_text(json.dumps(m_legacy), encoding="utf-8")
+
+    un_legacy = host.handle_uninstall({"root_dir": str(root_dir), "systemctl_bin": str(systemctl)})
+    assert un_legacy["status"] == "ok"
+    assert not canon_man.exists()
+
+    # Preflight catches untrusted symlinked parent BEFORE systemctl stop/disable is invoked
+    root_bad = tmp_path / "preflight_bad_host"
+    sc2_dir = tmp_path / "sc2"
+    sc2_dir.mkdir()
+    systemctl2, state_file2 = _make_fake_systemctl(
+        sc2_dir, initially_enabled=True, initially_active=True
+    )
+    stage_simple = tmp_path / "stage_simple"
+    (stage_simple / "usr" / "sbin").mkdir(parents=True)
+    (stage_simple / "usr" / "sbin" / "nginx").write_bytes(b"nginx-bin")
+    (stage_simple / "etc" / "nginx").mkdir(parents=True)
+    (stage_simple / "etc" / "nginx" / "nginx.conf").write_text("ok;\n", encoding="utf-8")
+    host.handle_deploy(
+        {
+            "root_dir": str(root_bad),
+            "systemctl_bin": str(systemctl2),
+            "stage_dir": str(stage_simple),
+            "staged_files": collect_staged_inventory(stage_simple),
+            "enable_service": True,
+        }
+    )
+    # Reset recorded systemctl calls, then replace /etc/nginx with an untrusted symlink
+    sc2_data = json.loads(state_file2.read_text(encoding="utf-8"))
+    sc2_data["calls"] = []
+    state_file2.write_text(json.dumps(sc2_data), encoding="utf-8")
+    shutil.rmtree(root_bad / "etc" / "nginx")
+    alt_dir = tmp_path / "evil_target"
+    alt_dir.mkdir()
+    os.symlink(alt_dir, root_bad / "etc" / "nginx")
+
+    with pytest.raises(host.HostError, match="symlinked parent directory"):
+        host.handle_uninstall({"root_dir": str(root_bad), "systemctl_bin": str(systemctl2)})
+
+    sc2_after = json.loads(state_file2.read_text(encoding="utf-8"))
+    assert sc2_after["calls"] == []
+    assert sc2_after["active"] is True
+
+
+@pytest.mark.asyncio
+async def test_busy_workspace_lock_rejects_no_build_keep_build_and_uninstall_before_host_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_dir = tmp_path / "locked_ws"
+    ws = Workspace.open_or_create(ws_dir)
+    cfg = Config()
+    cfg.installers = []
+    cfg_path = _write_config(tmp_path / "cfg.yaml", cfg)
+
+    gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    staged_bin = gen.stage_dir / "usr" / "sbin" / "nginx"
+    staged_bin.parent.mkdir(parents=True)
+    staged_bin.write_bytes(b"nginx-live")
+    os.chmod(staged_bin, 0o755)
+    inv = collect_staged_inventory(gen.stage_dir)
+    meta = gen.load_meta()
+    meta["state"] = "built"
+    meta["resolved_version"] = "1.30.9"
+    meta["staged_files"] = inv
+    gen.save_meta(meta)
+    ws.publish_generation(gen.gen_id)
+
+    host_root = tmp_path / "locked_host"
+    host.handle_deploy(
+        {
+            "root_dir": str(host_root),
+            "stage_dir": str(gen.stage_dir),
+            "staged_files": inv,
+            "enable_service": False,
+        }
+    )
+    live_bin = host_root / "usr" / "sbin" / "nginx"
+    assert live_bin.read_bytes() == b"nginx-live"
+
+    orig_init = Context.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        kwargs["root_dir"] = host_root
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(Context, "__init__", _patched_init)
+
+    # Hold exclusive operation lock on workspace
+    held_lock = ws.acquire_operation_lock()
+    try:
+        # 1. install --no-build --keep-build must fail while locked
+        rc_keep = await cli.main(
+            ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"]
+        )
+        assert rc_keep == 1
+
+        # 2. uninstall (normal) must fail BEFORE removing host executable
+        rc_un = await cli.main(["uninstall", str(ws_dir), "-c", str(cfg_path), "-q"])
+        assert rc_un == 1
+        assert live_bin.read_bytes() == b"nginx-live"
+        assert (host_root / "var" / "lib" / "nginx_install" / "manifest.json").is_file()
+
+        # 3. uninstall --keep-build must also fail while locked
+        rc_un_keep = await cli.main(
+            ["uninstall", str(ws_dir), "--keep-build", "-c", str(cfg_path), "-q"]
+        )
+        assert rc_un_keep == 1
+        assert live_bin.read_bytes() == b"nginx-live"
+    finally:
+        held_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_alternate_root_rejects_live_reload_apt_and_dpkg(tmp_path: Path) -> None:
+    alt_root = tmp_path / "alt_host"
+    alt_root.mkdir()
+    deb = tmp_path / "pkg.deb"
+    deb.write_bytes(b"deb")
+
+    with pytest.raises(host.HostError, match="explicit reload_bin"):
+        host.handle_reload(
+            {
+                "root_dir": str(alt_root),
+                "sbin_path": "/usr/sbin/nginx",
+                "config_path": "/etc/nginx/nginx.conf",
+            }
+        )
+
+    with pytest.raises(host.HostError, match="explicit apt_get_bin"):
+        host.handle_install_packages(
+            {
+                "root_dir": str(alt_root),
+                "packages": ["zlib1g"],
+            }
+        )
+
+    with pytest.raises(host.HostError, match="explicit dpkg_bin"):
+        host.handle_install_deb(
+            {
+                "root_dir": str(alt_root),
+                "deb_path": str(deb),
+                "expected_sha256": sha256_file(deb),
+            }
+        )
+
+    # Also verify via Context(root_dir=alt_root)
+    cfg = Config()
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ctx = Context(cfg, ws, dry_run=False, verbose=False, quiet=True, user="nobody", root_dir=alt_root)
+    try:
+        with pytest.raises(host.HostError, match="explicit apt_get_bin"):
+            await ctx.run_host_action("install_packages", {"packages": ["zlib1g"]})
+        with pytest.raises(host.HostError, match="explicit reload_bin"):
+            await ctx.run_host_action("reload", {"sbin_path": "/usr/sbin/nginx"})
+    finally:
+        await ctx.aclose()
+
+
+def test_reinstall_preserves_ldconfig_local_conf_backup_and_restores_on_end(
+    tmp_path: Path,
+) -> None:
+    root_dir = tmp_path / "ld_reinstall_host"
+    local_conf = root_dir / "etc" / "ld.so.conf.d" / "local.conf"
+    local_conf.parent.mkdir(parents=True)
+    orig_text = "# admin custom\n/opt/custom/lib\n"
+    local_conf.write_text(orig_text, encoding="utf-8")
+
+    fake_ldconfig = tmp_path / "fake_ldconfig.py"
+    fake_ldconfig.write_text(
+        f"""#!{sys.executable}
+from pathlib import Path
+import sys
+conf = Path({str(local_conf)!r})
+if conf.is_file() and "/usr/local/lib" in conf.read_text(encoding="utf-8"):
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_ldconfig, 0o755)
+
+    stage = tmp_path / "stage_ld"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-v1")
+    inv = collect_staged_inventory(stage)
+
+    # Deploy 1: triggers ldconfig recovery adding /usr/local/lib
+    res1 = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv,
+            "ldconfig_bin": str(fake_ldconfig),
+            "run_ldconfig": True,
+            "enable_service": False,
+        }
+    )
+    assert res1["status"] == "ok"
+    assert "/usr/local/lib" in local_conf.read_text(encoding="utf-8")
+
+    # Deploy 2: ldconfig succeeds immediately; manifest MUST retain local.conf + original backup
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-v2")
+    inv2 = collect_staged_inventory(stage)
+    res2 = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv2,
+            "ldconfig_bin": str(fake_ldconfig),
+            "run_ldconfig": True,
+            "enable_service": False,
+        }
+    )
+    assert res2["status"] == "ok"
+    manifest = json.loads(
+        (root_dir / "var" / "lib" / "nginx_install" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert "/etc/ld.so.conf.d/local.conf" in manifest["files"]
+    assert manifest["files"]["/etc/ld.so.conf.d/local.conf"]["backup_rel"] is not None
+
+    # Uninstall restores administrator's original local.conf without /usr/local/lib
+    un = host.handle_uninstall({"root_dir": str(root_dir), "ldconfig_bin": str(fake_ldconfig)})
+    assert un["status"] == "ok"
+    assert local_conf.read_text(encoding="utf-8") == orig_text
+
+    # Re-deploy with run_ldconfig=True, then reinstall with run_ldconfig=False -> restores local.conf
+    host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv2,
+            "ldconfig_bin": str(fake_ldconfig),
+            "run_ldconfig": True,
+            "enable_service": False,
+        }
+    )
+    assert "/usr/local/lib" in local_conf.read_text(encoding="utf-8")
+    host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv2,
+            "run_ldconfig": False,
+            "enable_service": False,
+        }
+    )
+    assert local_conf.read_text(encoding="utf-8") == orig_text
+
+
+@pytest.mark.asyncio
+async def test_openresty_reinstall_upgrades_and_restores_lua_runtime_with_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root_dir = tmp_path / "or_host"
+    # Seed existing OpenResty v1 installation (binary + lualib + admin nginx.conf)
+    v1_bin = root_dir / "usr" / "local" / "openresty" / "nginx" / "sbin" / "nginx"
+    v1_bin.parent.mkdir(parents=True)
+    v1_bin.write_bytes(b"openresty-bin-v1")
+    v1_lua = root_dir / "usr" / "local" / "openresty" / "lualib" / "resty" / "core.lua"
+    v1_lua.parent.mkdir(parents=True)
+    v1_lua.write_text("-- lua runtime v1\n", encoding="utf-8")
+    admin_conf = root_dir / "usr" / "local" / "openresty" / "nginx" / "conf" / "nginx.conf"
+    admin_conf.parent.mkdir(parents=True)
+    admin_conf.write_text("# admin openresty config\n", encoding="utf-8")
+
+    # Stage OpenResty v2
+    stage = tmp_path / "or_stage_v2"
+    (stage / "usr" / "local" / "openresty" / "nginx" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "local" / "openresty" / "nginx" / "sbin" / "nginx").write_bytes(b"openresty-bin-v2")
+    (stage / "usr" / "local" / "openresty" / "lualib" / "resty").mkdir(parents=True)
+    (stage / "usr" / "local" / "openresty" / "lualib" / "resty" / "core.lua").write_text(
+        "-- lua runtime v2\n", encoding="utf-8"
+    )
+    (stage / "usr" / "local" / "openresty" / "nginx" / "conf").mkdir(parents=True)
+    (stage / "usr" / "local" / "openresty" / "nginx" / "conf" / "nginx.conf").write_text(
+        "# default openresty v2\n", encoding="utf-8"
+    )
+    inv = collect_staged_inventory(stage)
+
+    cfg = Config()
+    cfg.core.flavor = "openresty"
+    cfg.core.config_prefix = Path("/usr/local/openresty")
+    cfg.core.sbin_path = Path("/usr/local/openresty/nginx/sbin/nginx")
+    cfg.installers = []
+
+    ws = tmp_path / "or_ws"
+    ws.mkdir()
+    ctx = Context(cfg, ws, dry_run=False, verbose=False, quiet=True, user="nobody", root_dir=root_dir)
+    ctx.stage_dir_override = stage
+    ctx.staged_inventory = inv
+    ctx.resolved_version = "1.31.9-1"
+
+    orig_run_host = Context.run_host_action
+
+    async def _skip_apt(self: Context, action: str, payload: dict) -> dict:
+        if action == "install_packages":
+            return {"status": "ok"}
+        return await orig_run_host(self, action, payload)
+
+    monkeypatch.setattr(Context, "run_host_action", _skip_apt)
+    try:
+        await cfg.core.install(ctx)
+    finally:
+        await ctx.aclose()
+
+    # New executable AND new Lua runtime are both installed; admin config is preserved!
+    assert v1_bin.read_bytes() == b"openresty-bin-v2"
+    assert v1_lua.read_text(encoding="utf-8") == "-- lua runtime v2\n"
+    assert admin_conf.read_text(encoding="utf-8") == "# admin openresty config\n"
+
+    # Uninstall restores BOTH original v1 binary AND original v1 Lua runtime together!
+    un = host.handle_uninstall({"root_dir": str(root_dir)})
+    assert un["status"] == "ok"
+    assert v1_bin.read_bytes() == b"openresty-bin-v1"
+    assert v1_lua.read_text(encoding="utf-8") == "-- lua runtime v1\n"
+    assert admin_conf.read_text(encoding="utf-8") == "# admin openresty config\n"
+
+
+@pytest.mark.asyncio
+async def test_legacy_prebuilt_verifies_version_and_unverified_records_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _make_legacy_dir(name: str, nginx_h_version: str | None) -> Path:
+        d = tmp_path / name
+        src = d / "nginx"
+        (src / "objs").mkdir(parents=True)
+        (src / "objs" / "Makefile").write_text("all:\n", encoding="utf-8")
+        bin_path = src / "objs" / "nginx"
+        bin_path.write_bytes(b"legacy-nginx-bin")
+        os.chmod(bin_path, 0o755)
+        (src / "Makefile").write_text(
+            "install:\n"
+            "\tmkdir -p $(DESTDIR)/usr/sbin\n"
+            "\tcp objs/nginx $(DESTDIR)/usr/sbin/nginx\n",
+            encoding="utf-8",
+        )
+        if nginx_h_version is not None:
+            (src / "src" / "core").mkdir(parents=True)
+            (src / "src" / "core" / "nginx.h").write_text(
+                f'#define NGINX_VERSION "{nginx_h_version}"\n', encoding="utf-8"
+            )
+        return d
+
+    host_root = tmp_path / "legacy_host"
+    orig_init = Context.__init__
+
+    def _patched_init(self, *args, **kwargs):
+        kwargs["root_dir"] = host_root
+        orig_init(self, *args, **kwargs)
+
+    orig_run_host = Context.run_host_action
+
+    async def _skip_apt(self: Context, action: str, payload: dict) -> dict:
+        if action == "install_packages":
+            return {"status": "ok"}
+        return await orig_run_host(self, action, payload)
+
+    monkeypatch.setattr(Context, "__init__", _patched_init)
+    monkeypatch.setattr(Context, "run_host_action", _skip_apt)
+
+    # 1. Legacy fixture marked 1.28.0 must be REJECTED under a 1.30.0 request
+    legacy_128 = _make_legacy_dir("legacy_128", "1.28.0")
+    cfg_130 = Config()
+    cfg_130.core.nginx_version = "1.30.0"
+    cfg_130.installers = []
+    cfg_130_path = _write_config(tmp_path / "cfg_130.yaml", cfg_130)
+
+    assert await cli.main(
+        ["install", str(legacy_128), "--no-build", "--keep-build", "-c", str(cfg_130_path), "-q"]
+    ) == 1
+    assert await cli.main(
+        [
+            "install",
+            str(legacy_128),
+            "--no-build",
+            "--keep-build",
+            "--allow-unverified-legacy",
+            "-c",
+            str(cfg_130_path),
+            "-q",
+        ]
+    ) == 1
+    assert not (host_root / "usr" / "sbin" / "nginx").exists()
+
+    # 2. Matching 1.28.0 request succeeds and records verified 1.28.0
+    cfg_128 = Config()
+    cfg_128.core.nginx_version = "1.28.0"
+    cfg_128.installers = []
+    cfg_128_path = _write_config(tmp_path / "cfg_128.yaml", cfg_128)
+    assert await cli.main(
+        ["install", str(legacy_128), "--no-build", "--keep-build", "-c", str(cfg_128_path), "-q"]
+    ) == 0
+    manifest_128 = json.loads(
+        (host_root / "var" / "lib" / "nginx_install" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest_128["core"]["version"] == "1.28.0"
+
+    # 3. Stripped legacy tree without nginx.h requires --allow-unverified-legacy and records "unknown"
+    legacy_stripped = _make_legacy_dir("legacy_stripped", None)
+    assert await cli.main(
+        ["install", str(legacy_stripped), "--no-build", "--keep-build", "-c", str(cfg_130_path), "-q"]
+    ) == 1
+    assert await cli.main(
+        [
+            "install",
+            str(legacy_stripped),
+            "--no-build",
+            "--keep-build",
+            "--allow-unverified-legacy",
+            "-c",
+            str(cfg_130_path),
+            "-q",
+        ]
+    ) == 0
+    manifest_unk = json.loads(
+        (host_root / "var" / "lib" / "nginx_install" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest_unk["core"]["version"] == "unknown"
+
+
+def test_dangling_library_symlink_rejected_by_runtime_preflight(tmp_path: Path) -> None:
+    elf_bytes = _make_minimal_elf64(["libdangling.so.1"])
+    stage = tmp_path / "elf_stage"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(elf_bytes)
+    inv = collect_staged_inventory(stage)
+
+    root_dir = tmp_path / "dangling_host"
+    lib_dir = root_dir / "usr" / "lib" / "x86_64-linux-gnu"
+    lib_dir.mkdir(parents=True)
+
+    # 1. Dangling symlink must fail preflight
+    os.symlink("libdangling.so.1.missing", lib_dir / "libdangling.so.1")
+    with pytest.raises(host.HostError, match="libdangling.so.1"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_dir),
+                "stage_dir": str(stage),
+                "staged_files": inv,
+                "enable_service": False,
+            }
+        )
+    assert not (root_dir / "usr" / "sbin" / "nginx").exists()
+
+    # 2. Symlink loop must fail preflight
+    (lib_dir / "libdangling.so.1").unlink()
+    os.symlink("libdangling.so.1", lib_dir / "libdangling.so.1")
+    with pytest.raises(host.HostError, match="libdangling.so.1"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_dir),
+                "stage_dir": str(stage),
+                "staged_files": inv,
+                "enable_service": False,
+            }
+        )
+
+    # 3. Relative escape outside root_dir must fail preflight
+    outside_lib = tmp_path / "outside.so"
+    outside_lib.write_bytes(b"outside")
+    (lib_dir / "libdangling.so.1").unlink()
+    os.symlink("../../../../outside.so", lib_dir / "libdangling.so.1")
+    with pytest.raises(host.HostError, match="libdangling.so.1"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_dir),
+                "stage_dir": str(stage),
+                "staged_files": inv,
+                "enable_service": False,
+            }
+        )
+
+    # 4. Valid chained symlink to regular file inside root_dir passes preflight
+    (lib_dir / "libdangling.so.1").unlink()
+    (lib_dir / "libdangling.so.1.0.0").write_bytes(b"real-lib")
+    os.symlink("libdangling.so.1.0.0", lib_dir / "libdangling.so.1")
+    res = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv,
+            "enable_service": False,
+        }
+    )
+    assert res["status"] == "ok"
+    # Verify private temporary verified-* directory was cleaned up
+    assert list((root_dir / "var" / "lib" / "nginx_install").glob("verified-*")) == []
+
+
+@pytest.mark.asyncio
+async def test_geoip2_disable_reconciles_cron_and_non_root_update_account_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pwd
+
+    # 1. _resolve_uid_gid uses the user's primary gid when group is None
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    nobody_pw = pwd.getpwnam("nobody")
+    assert host._resolve_uid_gid("nobody", None, Path("/")) == (
+        nobody_pw.pw_uid,
+        nobody_pw.pw_gid,
+    )
+    monkeypatch.undo()
+
+    # 2. Non-root auto_update_user gets ownership of GeoIP.conf, mmdb files, and database_dir
+    host_root = tmp_path / "geo_host"
+    stage = tmp_path / "core_stage"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-bin")
+    host.handle_deploy(
+        {
+            "root_dir": str(host_root),
+            "active_owners": ["core", "GeoIP2Installer"],
+            "stage_dir": str(stage),
+            "staged_files": collect_staged_inventory(stage),
+            "enable_service": False,
+        }
+    )
+
+    geo = GeoIP2Installer(
+        enabled=True,
+        account_id="12345",
+        license_key="SECRET_KEY_ABC",
+        edition_ids=["GeoLite2-Country"],
+        auto_update_user="geoip",
+        enable_auto_update=True,
+    )
+    fake_mmdb = tmp_path / "GeoLite2-Country.mmdb"
+    fake_mmdb.write_bytes(b"mmdb-data")
+
+    async def _fake_dl(self, ctx, account_id, license_key):
+        return [("GeoLite2-Country", fake_mmdb)]
+
+    async def _fake_pkg(self, ctx):
+        return "/usr/bin/geoipupdate"
+
+    monkeypatch.setattr(GeoIP2Installer, "_download_databases_to_staging", _fake_dl)
+    monkeypatch.setattr(GeoIP2Installer, "_install_geoipupdate_pkg", _fake_pkg)
+
+    captured_payloads: list[dict] = []
+    orig_run_host = Context.run_host_action
+
+    async def _capture_host(self: Context, action: str, payload: dict) -> dict:
+        captured_payloads.append(dict(payload))
+        return await orig_run_host(self, action, payload)
+
+    monkeypatch.setattr(Context, "run_host_action", _capture_host)
+
+    cfg = Config(installers=[geo])
+    ws = tmp_path / "geo_ws"
+    ws.mkdir()
+    ctx = Context(cfg, ws, dry_run=False, verbose=False, quiet=True, user="nobody", root_dir=host_root)
+    try:
+        await geo.install(ctx)
+    finally:
+        await ctx.aclose()
+
+    assert len(captured_payloads) == 1
+    ef_by_dest = {ef["dest"]: ef for ef in captured_payloads[0]["extra_files"]}
+    assert ef_by_dest["/usr/local/etc/GeoIP.conf"]["owner"] == "geoip"
+    assert ef_by_dest["/usr/local/etc/GeoIP.conf"]["group"] is None
+    assert ef_by_dest["/usr/local/etc/GeoIP.conf"]["mode"] == 0o600
+    assert ef_by_dest["/usr/local/share/GeoIP/GeoLite2-Country.mmdb"]["owner"] == "geoip"
+    assert ef_by_dest["/etc/cron.d/geoipupdate"]["owner"] == "root"
+    assert ef_by_dest["/etc/cron.d/geoipupdate"]["group"] == "root"
+    assert captured_payloads[0]["dir_permissions"] == [
+        {"path": "/usr/local/share/GeoIP", "mode": 0o755, "owner": "geoip", "group": None}
+    ]
+    assert (host_root / "usr" / "local" / "etc" / "GeoIP.conf").is_file()
+    assert (host_root / "etc" / "cron.d" / "geoipupdate").is_file()
+
+    # 3. Disabling auto_update and clearing credentials removes old cron and GeoIP.conf
+    geo_disabled = GeoIP2Installer(
+        enabled=True,
+        account_id="",
+        license_key="",
+        enable_auto_update=False,
+    )
+    ctx2 = Context(
+        Config(installers=[geo_disabled]),
+        ws,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user="nobody",
+        root_dir=host_root,
+    )
+    try:
+        await geo_disabled.install(ctx2)
+    finally:
+        await ctx2.aclose()
+
+    assert not (host_root / "usr" / "local" / "etc" / "GeoIP.conf").exists()
+    assert not (host_root / "etc" / "cron.d" / "geoipupdate").exists()
+    manifest = json.loads(
+        (host_root / "var" / "lib" / "nginx_install" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert "/usr/local/etc/GeoIP.conf" not in manifest["files"]
+    assert "/etc/cron.d/geoipupdate" not in manifest["files"]
+    assert "/usr/sbin/nginx" in manifest["files"]
+
+
+@pytest.mark.asyncio
+async def test_failed_parallel_prepare_waits_for_sibling_before_removing_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import time
+    from nginx_install.installers import FancyIndexInstaller, HeadersMoreInstaller
+
+    ws_dir = tmp_path / "parallel_fail_ws"
+    cfg = Config()
+    cfg.installers = [
+        HeadersMoreInstaller(enabled=True),
+        FancyIndexInstaller(enabled=True),
+    ]
+    cfg_path = _write_config(tmp_path / "cfg_par.yaml", cfg)
+
+    async def _noop_core_prepare(self: NginxInstaller, ctx: Context) -> None:
+        return None
+
+    async def _fast_fail(self: HeadersMoreInstaller, ctx: Context) -> None:
+        await asyncio.sleep(0.02)
+        raise RuntimeError("fast failure in sibling A")
+
+    def _slow_disk_write(target: Path) -> None:
+        time.sleep(0.15)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("late write from sibling B\n", encoding="utf-8")
+
+    async def _slow_sibling(self: FancyIndexInstaller, ctx: Context) -> None:
+        await ctx.run_in_thread(_slow_disk_write, ctx.build_dir / "late_dir" / "late.txt")
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _noop_core_prepare)
+    monkeypatch.setattr(HeadersMoreInstaller, "prepare", _fast_fail)
+    monkeypatch.setattr(FancyIndexInstaller, "prepare", _slow_sibling)
+
+    rc = await cli.main(["prepare", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc == 1
+    # Wait briefly to prove no lingering thread recreates the deleted generation directory
+    await asyncio.sleep(0.2)
+    gens_dir = ws_dir / "generations"
+    assert list(gens_dir.iterdir()) == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_logging_format_and_context_init_failure_leave_no_stranded_gen_or_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import ValidationError
+
+    # 1. Invalid logging format & level fail Config validation early
+    with pytest.raises(ValidationError, match="Invalid logging format"):
+        Config.model_validate({"logging": {"format": "%(nonexistent_field)s"}})
+    with pytest.raises(ValidationError, match="Invalid logging format"):
+        Config.model_validate({"logging": {"format": "%("}})
+    with pytest.raises(ValidationError, match="Invalid logging level"):
+        Config.model_validate({"logging": {"level": "BOGUS"}})
+
+    # 2. An exception inside Context.__init__ cleans up preparing generation AND releases lock
+    ws_dir = tmp_path / "ctx_fail_ws"
+    cfg_path = _write_config(tmp_path / "cfg.yaml")
+
+    def _boom_init(self, *args, **kwargs):
+        raise RuntimeError("simulated Context.__init__ failure")
+
+    monkeypatch.setattr(Context, "__init__", _boom_init)
+    rc = await cli.main(["prepare", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc == 1
+
+    ws = Workspace.open_or_create(ws_dir, allow_create=False)
+    assert ws.generation_ids == []
+    assert list((ws_dir / "generations").iterdir()) == []
+    # Lock was released so a second operation can immediately acquire it
+    lock = ws.acquire_operation_lock()
+    lock.release()
+
+
+@pytest.mark.asyncio
+async def test_parallel_prepare_preserves_config_module_order_and_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from nginx_install.installers import FancyIndexInstaller, HeadersMoreInstaller
+
+    mod_a = HeadersMoreInstaller(enabled=True)
+    mod_b = FancyIndexInstaller(enabled=True)
+
+    cfg_ab = Config(installers=[mod_a, mod_b])
+    cfg_ba = Config(installers=[mod_b, mod_a])
+    # Module order is part of the build compatibility fingerprint
+    assert cli._config_fingerprint(cfg_ab) != cli._config_fingerprint(cfg_ba)
+
+    # Even when mod_b finishes first, mod_a's options precede mod_b's in configure_opts
+    async def _noop_core(self: NginxInstaller, ctx: Context) -> None:
+        return None
+
+    async def _slow_a(self: HeadersMoreInstaller, ctx: Context) -> None:
+        await asyncio.sleep(0.08)
+        ctx.core.configure_opts.append("--add-module=mod-a")
+
+    async def _fast_b(self: FancyIndexInstaller, ctx: Context) -> None:
+        await asyncio.sleep(0.01)
+        ctx.core.configure_opts.append("--add-module=mod-b")
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _noop_core)
+    monkeypatch.setattr(HeadersMoreInstaller, "prepare", _slow_a)
+    monkeypatch.setattr(FancyIndexInstaller, "prepare", _fast_b)
+
+    cfg_path = _write_config(tmp_path / "order_cfg.yaml", cfg_ab)
+    ws_dir = tmp_path / "order_ws"
+    rc = await cli.main(["prepare", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc == 0
+
+    ws = Workspace.open_or_create(ws_dir, allow_create=False)
+    gen = ws.get_current_generation()
+    assert gen is not None
+    meta = gen.load_meta()
+    opts = meta["configure_opts"]
+    assert opts.index("--add-module=mod-a") < opts.index("--add-module=mod-b")
+
+
+def test_custom_cache_path_updates_all_five_temp_paths_and_preserves_overrides() -> None:
+    core = NginxInstaller(cache_path=Path("/srv/nginx/cache"))
+    opts = core.build_options
+    expected_temp_opts = (
+        "--http-client-body-temp-path=/srv/nginx/cache/client_temp",
+        "--http-proxy-temp-path=/srv/nginx/cache/proxy_temp",
+        "--http-fastcgi-temp-path=/srv/nginx/cache/fastcgi_temp",
+        "--http-scgi-temp-path=/srv/nginx/cache/scgi_temp",
+        "--http-uwsgi-temp-path=/srv/nginx/cache/uwsgi_temp",
+    )
+    for expected in expected_temp_opts:
+        assert expected in opts
+    assert not any("/var/cache/nginx/" in o for o in opts)
+
+    # Explicit per-path override is preserved while other 4 still derive from cache_path
+    core_override = NginxInstaller(
+        cache_path=Path("/srv/nginx/cache"),
+        configure_opts=[
+            "--http-proxy-temp-path=/mnt/fast/proxy_temp",
+            "--with-http_ssl_module",
+        ],
+    )
+    opts_ov = core_override.build_options
+    assert "--http-proxy-temp-path=/mnt/fast/proxy_temp" in opts_ov
+    assert "--http-proxy-temp-path=/srv/nginx/cache/proxy_temp" not in opts_ov
+    assert "--http-client-body-temp-path=/srv/nginx/cache/client_temp" in opts_ov
+    assert "/mnt/fast" in core_override._temp_path_parent_dirs()
+
+
+@pytest.mark.asyncio
+async def test_sudo_build_does_not_chown_unrelated_workspace_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_dir = tmp_path / "sudo_ws"
+    Workspace.open_or_create(ws_dir)
+    unrelated_note = ws_dir / "operator_notes.txt"
+    unrelated_note.write_text("keep my ownership\n", encoding="utf-8")
+
+    cfg = Config()
+    cfg.installers = []
+    cfg_path = _write_config(tmp_path / "cfg.yaml", cfg)
+
+    chowned_paths: list[Path] = []
+
+    def _record_lchown(path, uid, gid):
+        chowned_paths.append(Path(path).resolve())
+
+    async def _noop_prepare(self: NginxInstaller, ctx: Context) -> None:
+        ctx.resolved_version = "1.30.9"
+
+    async def _stub_build(self: NginxInstaller, ctx: Context) -> None:
+        b = ctx.stage_dir / "usr" / "sbin" / "nginx"
+        b.parent.mkdir(parents=True, exist_ok=True)
+        b.write_bytes(b"built")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "lchown", _record_lchown)
+    monkeypatch.setattr(NginxInstaller, "prepare", _noop_prepare)
+    monkeypatch.setattr(NginxInstaller, "build", _stub_build)
+
+    rc = await cli.main(["build", str(ws_dir), "-u", "nobody", "-c", str(cfg_path), "-q"])
+    assert rc == 0
+    assert unrelated_note.resolve() not in chowned_paths
+    assert (ws_dir / ".nginx_install_workspace.json").resolve() in chowned_paths
+
+
+def test_pcre1_and_pcre2_build_and_runtime_packages(tmp_path: Path) -> None:
+    def _pkgs(core: NginxInstaller, resolved_version: str | None = None) -> tuple[list[str], list[str]]:
+        cfg = Config(core=core, installers=[])
+        ctx = Context(cfg, tmp_path, dry_run=True, verbose=False, quiet=True, user="nobody")
+        ctx.resolved_version = resolved_version
+        try:
+            return core.get_build_apt_packages(ctx), core.get_runtime_apt_packages(ctx)
+        finally:
+            ctx._executor.shutdown(wait=False)
+            for h in list(ctx._log_handlers):
+                ctx.logger.removeHandler(h)
+                h.close()
+
+    # Default modern build selects PCRE2
+    b_def, r_def = _pkgs(NginxInstaller(), "1.30.9")
+    assert "libpcre2-dev" in b_def and "libpcre2-8-0" in b_def
+    assert "libpcre3-dev" not in b_def
+    assert "libpcre2-8-0" in r_def and "libpcre3" not in r_def
+
+    # Explicit --without-pcre2 selects PCRE1
+    c_p1 = NginxInstaller()
+    c_p1.configure_opts.append("--without-pcre2")
+    b_p1, r_p1 = _pkgs(c_p1, "1.30.9")
+    assert "libpcre3-dev" in b_p1 and "libpcre3" in b_p1
+    assert "libpcre2-dev" not in b_p1
+    assert "libpcre3" in r_p1 and "libpcre2-8-0" not in r_p1
+
+    # Older vanilla (< 1.21.5) automatically selects PCRE1
+    b_old, r_old = _pkgs(NginxInstaller(nginx_version="1.20.2"), "1.20.2")
+    assert "libpcre3-dev" in b_old and "libpcre3" in r_old
+
+    # --without-pcre or --with-pcre=<dir> omits system PCRE packages
+    c_no = NginxInstaller()
+    c_no.configure_opts.append("--without-pcre")
+    b_no, r_no = _pkgs(c_no, "1.30.9")
+    assert not any(p.startswith("libpcre") for p in b_no)
+    assert not any(p.startswith("libpcre") for p in r_no)
+
 

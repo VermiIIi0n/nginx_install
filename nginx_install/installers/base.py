@@ -3,6 +3,8 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from importlib import import_module
 import inspect
+import os
+from pathlib import Path
 from typing import Any
 
 from pydantic import (
@@ -52,7 +54,7 @@ def get_cls_from_dict(data: dict[str, Any]) -> type[BaseInstaller]:
     return cls
 
 
-def from_dict(data: dict[str, Any]) -> BaseInstaller:
+def from_dict(data: dict[str, Any], *, defer_external: bool | None = None) -> BaseInstaller:
     modulename = data.get("modulename", BUILTIN_MODULE_ROOT)
     enabled = parse_enabled_flag(data)
     if not enabled and not is_builtin_module(modulename):
@@ -66,6 +68,25 @@ def from_dict(data: dict[str, Any]) -> BaseInstaller:
             enabled=False,
             plugin_classname=classname,
             plugin_modulename=str(modulename) if modulename is not None else None,
+            **extras,
+        )
+
+    should_defer = (os.geteuid() == 0) if defer_external is None else defer_external
+    if enabled and not is_builtin_module(modulename) and should_defer:
+        raw_classname: Any = data.get("classname")
+        if not isinstance(modulename, str) or not modulename:
+            raise ValueError(f"Invalid installer modulename: {modulename!r}")
+        if not isinstance(raw_classname, str) or not raw_classname:
+            raise ValueError(f"Invalid installer classname: {raw_classname!r}")
+        extras = {
+            k: v
+            for k, v in data.items()
+            if k not in ("enabled", "classname", "modulename")
+        }
+        return ExternalPluginInstaller(
+            enabled=True,
+            plugin_classname=raw_classname,
+            plugin_modulename=modulename,
             **extras,
         )
 
@@ -158,6 +179,85 @@ class DisabledPluginInstaller(BaseInstaller):
 
     async def clean(self, ctx: Context) -> None:
         return None
+
+
+class ExternalPluginInstaller(BaseInstaller):
+    """Deferred proxy for enabled external plugins when running as root.
+
+    Prevents importing untrusted plugin code in the root process; validation and
+    hooks are executed inside an unprivileged worker dropped to ``build_user``.
+    """
+
+    enabled: bool = True
+    plugin_classname: str = Field(exclude=True)
+    plugin_modulename: str = Field(exclude=True)
+    validated_module_dest: str | None = Field(default=None, exclude=True)
+    validated_dumped: dict[str, Any] | None = Field(default=None, exclude=True)
+
+    @property
+    def classname(self) -> str:
+        return self.plugin_classname
+
+    @property
+    def modulename(self) -> str:
+        return self.plugin_modulename
+
+    @property
+    def module_dest(self) -> Path | None:
+        if self.validated_module_dest is not None:
+            return Path(self.validated_module_dest)
+        return None
+
+    def _plugin_payload(self) -> dict[str, Any]:
+        if self.validated_dumped is not None:
+            return dict(self.validated_dumped)
+        return self.model_dump(mode="json")
+
+    def _pymodule_paths(self, ctx: Any) -> list[str]:
+        real_ctx = getattr(ctx, "_ctx", ctx)
+        return [str(p) for p in real_ctx.cfg.pymodule_paths]
+
+    async def prepare(self, ctx: Context) -> None:
+        from .._plugin_worker import run_plugin_hook_in_worker
+
+        await run_plugin_hook_in_worker(
+            "prepare", self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
+
+    async def build(self, ctx: Context) -> None:
+        from .._plugin_worker import run_plugin_hook_in_worker
+
+        await run_plugin_hook_in_worker(
+            "build", self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
+
+    async def install(self, ctx: Context) -> None:
+        from .._plugin_worker import run_plugin_hook_in_worker
+
+        await run_plugin_hook_in_worker(
+            "install", self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
+
+    async def uninstall(self, ctx: Context) -> None:
+        from .._plugin_worker import run_plugin_hook_in_worker
+
+        await run_plugin_hook_in_worker(
+            "uninstall", self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
+
+    async def clean(self, ctx: Context) -> None:
+        from .._plugin_worker import run_plugin_hook_in_worker
+
+        await run_plugin_hook_in_worker(
+            "clean", self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
+
+    def runtime_apt_packages(self, ctx: Context) -> list[str]:
+        from .._plugin_worker import run_plugin_runtime_packages_in_worker
+
+        return run_plugin_runtime_packages_in_worker(
+            self._pymodule_paths(ctx), self._plugin_payload(), ctx
+        )
 
 
 class BuiltinInstaller(BaseInstaller):

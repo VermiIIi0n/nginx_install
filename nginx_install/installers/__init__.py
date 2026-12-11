@@ -4,6 +4,7 @@ from .base import (
     BaseInstaller,
     BuiltinInstaller,
     DisabledPluginInstaller,
+    ExternalPluginInstaller,
     from_dict,
 )
 from .brotli import BrotliInstaller
@@ -35,6 +36,7 @@ __all__ = [
     "BaseInstaller",
     "BuiltinInstaller",
     "DisabledPluginInstaller",
+    "ExternalPluginInstaller",
     "NginxInstaller",
     "OpenSSLInstaller",
     "ZlibCFInstaller",

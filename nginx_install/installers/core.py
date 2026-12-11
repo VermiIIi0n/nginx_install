@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from html.parser import HTMLParser
 import multiprocessing as mp
 import os
@@ -58,6 +57,27 @@ BUILD_APT_PACKAGES: tuple[str, ...] = (
 RUNTIME_APT_PACKAGES: tuple[str, ...] = (
     "ca-certificates",
     "zlib1g",
+)
+
+_DEFAULT_TEMP_PATH_OPTS: tuple[tuple[str, str], ...] = (
+    ("--http-client-body-temp-path", "client_temp"),
+    ("--http-proxy-temp-path", "proxy_temp"),
+    ("--http-fastcgi-temp-path", "fastcgi_temp"),
+    ("--http-scgi-temp-path", "scgi_temp"),
+    ("--http-uwsgi-temp-path", "uwsgi_temp"),
+)
+
+_OPENRESTY_CONFIG_SUBDIRS: tuple[str, ...] = (
+    "nginx/conf/",
+    "conf/",
+    "nginx/html/",
+    "html/",
+    "conf.d/",
+    "sites-available/",
+    "sites-enabled/",
+    "nginx/conf.d/",
+    "nginx/sites-available/",
+    "nginx/sites-enabled/",
 )
 
 
@@ -270,11 +290,6 @@ class NginxInstaller(BuiltinInstaller):
     group: str = "www-data"
     configure_opts: list[str] = Field(
         default_factory=lambda: [
-            "--http-client-body-temp-path=/var/cache/nginx/client_temp",
-            "--http-proxy-temp-path=/var/cache/nginx/proxy_temp",
-            "--http-fastcgi-temp-path=/var/cache/nginx/fastcgi_temp",
-            "--http-scgi-temp-path=/var/cache/nginx/scgi_temp",
-            "--http-uwsgi-temp-path=/var/cache/nginx/uwsgi_temp",
             "--with-pcre-jit",
             "--with-threads",
             "--with-file-aio",
@@ -367,6 +382,11 @@ class NginxInstaller(BuiltinInstaller):
         ret: list[str] = []
         cc_parts: list[str] = []
         ld_parts: list[str] = []
+
+        # Derive omitted HTTP temp paths from cache_path while preserving explicit overrides.
+        for flag, subdir in _DEFAULT_TEMP_PATH_OPTS:
+            if not any(opt.startswith(f"{flag}=") for opt in self.configure_opts):
+                ret.append(f"{flag}={self.cache_path / subdir}")
 
         for opt in self.configure_opts:
             if opt.startswith("--with-cc-opt="):
@@ -543,7 +563,7 @@ class NginxInstaller(BuiltinInstaller):
             )
             ctx.progress.update(task, advance=1)
             await ctx.run_host_action(
-                "install_packages", {"packages": list(BUILD_APT_PACKAGES)}
+                "install_packages", {"packages": self.get_build_apt_packages(ctx)}
             )
             ctx.progress.update(task, advance=2)
             ctx.logger.info("Nginx dry-run preparation completed")
@@ -564,7 +584,7 @@ class NginxInstaller(BuiltinInstaller):
 
         ctx.logger.debug("%s: Checking required build packages", self)
         await ctx.run_host_action(
-            "install_packages", {"packages": list(BUILD_APT_PACKAGES)}
+            "install_packages", {"packages": self.get_build_apt_packages(ctx)}
         )
         ctx.progress.update(task, advance=1)
 
@@ -580,7 +600,7 @@ class NginxInstaller(BuiltinInstaller):
             sig_path = ctx.build_dir / f"{archive_name}.tar.gz.asc"
             await ctx.download(sig_url, sig_path, title="Get nginx signature")
             keyring = get_vendor_keyring_bytes(self.flavor)
-            await asyncio.to_thread(verify_pgp_signature, tar_path, sig_path, keyring)
+            await ctx.run_in_thread(verify_pgp_signature, tar_path, sig_path, keyring)
 
         if ctx.nginx_src_dir.exists():
             shutil.rmtree(ctx.nginx_src_dir)
@@ -678,17 +698,84 @@ class NginxInstaller(BuiltinInstaller):
             "perl_man_dirs": perl_man_dirs,
         }
 
+    def _pcre_requirement(
+        self, resolved_version: str | None = None
+    ) -> Literal["none", "pcre1", "pcre2"]:
+        has_pcre_disabled = any(
+            opt == "--without-pcre" or opt.startswith("--with-pcre=")
+            for opt in self.configure_opts
+        )
+        if has_pcre_disabled:
+            return "none"
+        if any(opt == "--without-pcre2" for opt in self.configure_opts):
+            return "pcre1"
+        ver_candidate = resolved_version or self.nginx_version.strip()
+        if self.flavor == "vanilla" and _EXACT_VANILLA_RE.match(ver_candidate):
+            try:
+                if Version(ver_candidate) < Version("1.21.5"):
+                    return "pcre1"
+            except ValueError:
+                pass
+        return "pcre2"
+
+    def get_build_apt_packages(self, ctx: Context) -> list[str]:
+        """Compute build Debian/Ubuntu packages matching configured PCRE and version flags."""
+        pcre_pkgs = {"libpcre2-8-0", "libpcre2-dev", "libpcre3", "libpcre3-dev"}
+        pkgs = [pkg for pkg in BUILD_APT_PACKAGES if pkg not in pcre_pkgs]
+        pcre_req = self._pcre_requirement(ctx.resolved_version)
+        if pcre_req == "pcre1":
+            pkgs.extend(["libpcre3", "libpcre3-dev"])
+        elif pcre_req == "pcre2":
+            pkgs.extend(["libpcre2-8-0", "libpcre2-dev"])
+        return pkgs
+
+    def _is_preservable_config_path(self, host_path: str) -> bool:
+        """Return True only for administrator configuration/content files, never runtime binaries/Lua."""
+        norm = os.path.normpath(host_path)
+        prefix = os.path.normpath(str(self.config_prefix))
+        sbin = os.path.normpath(str(self.sbin_path))
+        modules = os.path.normpath(str(self.modules_path))
+        conf_file = os.path.normpath(str(self.config_path))
+
+        if norm.endswith(".default"):
+            return False
+        if norm == sbin or norm == modules or norm.startswith(f"{modules}/"):
+            return False
+        if not norm.startswith(f"{prefix}/"):
+            return False
+
+        rel = norm[len(prefix) + 1 :]
+        if self.flavor == "openresty":
+            return norm == conf_file or rel.startswith(_OPENRESTY_CONFIG_SUBDIRS)
+        return not rel.startswith("sbin/")
+
+    def _temp_path_parent_dirs(self) -> list[str]:
+        """Return parent directories needed for any explicit --http-*-temp-path overrides."""
+        temp_flags = tuple(f"{flag}=" for flag, _ in _DEFAULT_TEMP_PATH_OPTS)
+        parents: list[str] = []
+        for opt in self.configure_opts:
+            for prefix in temp_flags:
+                if opt.startswith(prefix):
+                    raw_val = opt[len(prefix) :].strip()
+                    if raw_val.startswith("/") and ".." not in Path(raw_val).parts:
+                        parent = os.path.dirname(os.path.normpath(raw_val))
+                        if parent and parent != "/" and parent not in parents:
+                            parents.append(parent)
+                    break
+        return parents
+
     def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
         """Compute runtime Debian/Ubuntu packages needed by the configured/built NGINX."""
         pkgs: list[str] = list(RUNTIME_APT_PACKAGES)
         recorded = [validate_runtime_package_name(str(p)) for p in ctx.runtime_packages]
         recorded_lower = {p.lower() for p in recorded}
 
-        has_pcre_disabled = any(
-            opt == "--without-pcre" or opt.startswith("--with-pcre=")
-            for opt in self.configure_opts
-        )
-        if not has_pcre_disabled and not any(
+        pcre_req = self._pcre_requirement(ctx.resolved_version)
+        if pcre_req == "pcre1" and not any(
+            p.startswith("libpcre") for p in recorded_lower
+        ):
+            pkgs.append("libpcre3")
+        elif pcre_req == "pcre2" and not any(
             p.startswith("libpcre") for p in recorded_lower
         ):
             pkgs.append("libpcre2-8-0")
@@ -737,21 +824,20 @@ class NginxInstaller(BuiltinInstaller):
         ctx.progress.update(task, advance=1)
 
         staged_files = ctx.staged_inventory or {}
-        config_prefix_str = os.path.normpath(str(self.config_prefix))
         preserve_existing = [
-            p
-            for p in staged_files
-            if (p == config_prefix_str or p.startswith(f"{config_prefix_str}/"))
-            and not p.endswith(".default")
+            p for p in staged_files if self._is_preservable_config_path(p)
         ]
 
         ensure_dirs = [
             str(self.modules_path),
             str(self.cache_path),
+            *self._temp_path_parent_dirs(),
             str(self.config_prefix / "sites-available"),
             str(self.config_prefix / "sites-enabled"),
             str(self.config_prefix / "conf.d"),
         ]
+        # Deduplicate while preserving order
+        ensure_dirs = list(dict.fromkeys(ensure_dirs))
 
         extra_files = [
             {
@@ -769,6 +855,7 @@ class NginxInstaller(BuiltinInstaller):
             "stage_dir": str(ctx.stage_dir),
             "staged_files": staged_files,
             "staged_policy": self.build_staged_policy(ctx),
+            "require_core_binary": True,
             "required_shared_libs": list(ctx.required_shared_libs),
             "preserve_existing": preserve_existing,
             "extra_files": extra_files,
@@ -782,7 +869,7 @@ class NginxInstaller(BuiltinInstaller):
             "run_ldconfig": ctx.needs_ldconfig,
             "core_meta": {
                 "flavor": self.flavor,
-                "version": ctx.resolved_version or self.nginx_version,
+                "version": ctx.resolved_version or "unknown",
                 "sbin_path": str(self.sbin_path),
                 "config_prefix": str(self.config_prefix),
                 "config_path": str(self.config_path),

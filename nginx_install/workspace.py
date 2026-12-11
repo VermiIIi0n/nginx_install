@@ -28,6 +28,13 @@ FORMAT_VERSION = 1
 
 _LOCK_FILES = frozenset({WORKSPACE_LOCK, WORKSPACE_OP_LOCK})
 _VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1", "vdso64.so.1"})
+_NGINX_H_VERSION_RE = re.compile(r'#define\s+NGINX_VERSION\s+"(\d+\.\d+\.\d+)"')
+_OPENRESTY_VER_DOT_RE = re.compile(r"(\d+\.\d+\.\d+)\.(\d+)")
+_OPENRESTY_VER_DASH_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)$")
+_OPENRESTY_CONF_VER_RE = re.compile(
+    r"(?:openresty[- ]|\$version\s*=\s*['\"]|VERSION\s*=\s*['\"]?)(\d+\.\d+\.\d+)\.(\d+)",
+    re.IGNORECASE,
+)
 _RUNTIME_LIB_PKG_RE = re.compile(
     r"^(?:lib[a-z0-9][a-z0-9+.-]*[a-z0-9+]|zlib1g|perl|perl-base|ca-certificates)$"
 )
@@ -556,6 +563,52 @@ def find_built_nginx_binary(nginx_src_dir: Path, flavor: str) -> Path | None:
     raise ValueError(f"Unknown nginx flavor: {flavor!r}")
 
 
+def detect_legacy_nginx_version(nginx_src_dir: Path, flavor: str) -> str | None:
+    """Inspect build source provenance files to detect a legacy tree's NGINX/OpenResty version."""
+    if not nginx_src_dir.is_dir():
+        return None
+
+    if flavor == "vanilla":
+        nginx_h = nginx_src_dir / "src" / "core" / "nginx.h"
+        if nginx_h.is_file() and not nginx_h.is_symlink():
+            try:
+                text = nginx_h.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return None
+            m = _NGINX_H_VERSION_RE.search(text)
+            if m:
+                return m.group(1)
+        return None
+
+    if flavor == "openresty":
+        ver_file = nginx_src_dir / "VERSION"
+        if ver_file.is_file() and not ver_file.is_symlink():
+            try:
+                raw = ver_file.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                raw = ""
+            m_dash = _OPENRESTY_VER_DASH_RE.match(raw)
+            if m_dash:
+                return f"{m_dash.group(1)}-{m_dash.group(2)}"
+            m_dot = _OPENRESTY_VER_DOT_RE.fullmatch(raw)
+            if m_dot:
+                return f"{m_dot.group(1)}-{m_dot.group(2)}"
+
+        for fname in ("configure", "README.markdown", "README.md"):
+            cand = nginx_src_dir / fname
+            if cand.is_file() and not cand.is_symlink():
+                try:
+                    text = cand.read_text(encoding="utf-8", errors="replace")[:65536]
+                except OSError:
+                    continue
+                m = _OPENRESTY_CONF_VER_RE.search(text)
+                if m:
+                    return f"{m.group(1)}-{m.group(2)}"
+        return None
+
+    raise ValueError(f"Unknown nginx flavor: {flavor!r}")
+
+
 def validate_legacy_build_dir(build_dir: Path, flavor: str) -> Path:
     """Validate an older pre-manifest source tree and return its nginx source directory."""
     nginx_src = build_dir / "nginx"
@@ -616,6 +669,17 @@ class Workspace:
 
     def acquire_operation_lock(self) -> WorkspaceLock:
         return WorkspaceLock.acquire(self.root)
+
+    def iter_recorded_generation_dirs(self) -> list[Path]:
+        """Return validated directories for all recorded generations in this workspace."""
+        with _workspace_marker_lock(self.root):
+            self._reload_marker_locked()
+            dirs: list[Path] = []
+            for gen_id in self.generation_ids:
+                gen_dir = _safe_generation_path(self.root, gen_id)
+                if gen_dir.is_dir() and not gen_dir.is_symlink():
+                    dirs.append(gen_dir)
+            return dirs
 
     @classmethod
     def open_or_create(cls, root: Path, *, allow_create: bool = True) -> Workspace:

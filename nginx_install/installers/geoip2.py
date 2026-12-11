@@ -304,8 +304,26 @@ class GeoIP2Installer(BuiltinInstaller):
             return eid, dest_mmdb
 
         try:
-            results = await asyncio.gather(*(_fetch_one(eid) for eid in self.edition_ids))
-            staged_mmdb.extend(results)
+            tasks = [asyncio.create_task(_fetch_one(eid)) for eid in self.edition_ids]
+            if tasks:
+                done, pending = await asyncio.wait(
+                    tasks, return_when=asyncio.FIRST_EXCEPTION
+                )
+                errors = [
+                    t.exception()
+                    for t in done
+                    if not t.cancelled() and t.exception() is not None
+                ]
+                if errors:
+                    for t in pending:
+                        t.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    err = errors[0]
+                    assert err is not None
+                    raise err
+                for t in tasks:
+                    staged_mmdb.append(t.result())
         finally:
             shutil.rmtree(dl_dir, ignore_errors=True)
 
@@ -376,16 +394,31 @@ class GeoIP2Installer(BuiltinInstaller):
         logger = ctx.logger
         account_id = os.environ.get("MAXMIND_ID", self.account_id)
         license_key = os.environ.get("MAXMIND_KEY", self.license_key)
+        task = ctx.progress.add_task("Install GeoIP2", total=2)
 
         if not account_id or not license_key:
             logger.warning(
                 "%s: Account ID and License Key are not set; "
-                "skipping GeoIP2 database and auto-update deployment",
+                "skipping GeoIP2 database downloads and reconciling managed GeoIP2 files",
                 self,
             )
+            ctx.progress.update(task, advance=1)
+            await ctx.run_host_action(
+                "deploy",
+                {
+                    "merge": True,
+                    "owner": self.classname,
+                    "ensure_dirs": [],
+                    "extra_files": [],
+                    "enable_service": False,
+                },
+            )
+            ctx.progress.update(task, advance=1)
             return
 
-        task = ctx.progress.add_task("Install GeoIP2", total=2)
+        update_user = self.auto_update_user
+        update_group: str | None = "root" if update_user == "root" else None
+
         staged_dbs = await self._download_databases_to_staging(
             ctx, account_id, license_key
         )
@@ -398,8 +431,8 @@ class GeoIP2Installer(BuiltinInstaller):
                     "dest": str(self.database_dir / f"{eid}.mmdb"),
                     "src_path": str(local_mmdb),
                     "mode": 0o644,
-                    "owner": "root",
-                    "group": "root",
+                    "owner": update_user,
+                    "group": update_group,
                 }
             )
 
@@ -416,8 +449,8 @@ class GeoIP2Installer(BuiltinInstaller):
                     "dest": str(self.conf_path),
                     "content": conf_content,
                     "mode": 0o600,
-                    "owner": "root",
-                    "group": "root",
+                    "owner": update_user,
+                    "group": update_group,
                 }
             )
             cron_content = self.render_cron_entry(geoipupdate_bin)
@@ -431,17 +464,30 @@ class GeoIP2Installer(BuiltinInstaller):
                 }
             )
 
+        dir_permissions: list[dict[str, object]] = []
+        ensure_dirs: list[str] = []
         if extra_files or ctx.dry_run:
-            await ctx.run_host_action(
-                "deploy",
+            ensure_dirs.append(str(self.database_dir))
+            dir_permissions.append(
                 {
-                    "merge": True,
-                    "owner": self.classname,
-                    "ensure_dirs": [str(self.database_dir)],
-                    "extra_files": extra_files,
-                    "enable_service": False,
-                },
+                    "path": str(self.database_dir),
+                    "mode": 0o755,
+                    "owner": update_user,
+                    "group": update_group,
+                }
             )
+
+        await ctx.run_host_action(
+            "deploy",
+            {
+                "merge": True,
+                "owner": self.classname,
+                "ensure_dirs": ensure_dirs,
+                "dir_permissions": dir_permissions,
+                "extra_files": extra_files,
+                "enable_service": False,
+            },
+        )
         ctx.progress.update(task, advance=1)
 
     async def uninstall(self, ctx: Context) -> None:

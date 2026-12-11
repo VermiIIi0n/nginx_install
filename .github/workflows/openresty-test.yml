@@ -54,38 +54,63 @@ jobs:
       - name: Run test suite
         run: |
           poetry run pytest -v --cov=nginx_install
-        if: matrix.python-version != 'pypy3.10'
       - name: Perform type check
         run: |
           poetry run pytest --mypy -m mypy nginx_install
-        if: matrix.python-version != 'pypy3.10'
-      - name: pip install
+      - name: Build and install release wheel in clean environment
         run: |
-          poetry build
-          pip install ./
+          rm -rf dist /tmp/nginx-install-wheel-env
+          poetry build --format wheel
+          python -m venv /tmp/nginx-install-wheel-env
+          /tmp/nginx-install-wheel-env/bin/python -m pip install -U pip
+          /tmp/nginx-install-wheel-env/bin/pip install dist/nginx_install-*.whl
+      - name: Smoke test installed wheel outside repository checkout
+        working-directory: /tmp
+        run: |
+          /tmp/nginx-install-wheel-env/bin/nginx-install --version
+          /tmp/nginx-install-wheel-env/bin/python - <<'PY'
+          from pathlib import Path
+          import nginx_install
+          from nginx_install.sources import get_vendor_keyring_bytes
+
+          pkg_file = Path(nginx_install.__file__).resolve()
+          assert pkg_file.is_relative_to(Path("/tmp/nginx-install-wheel-env").resolve()), pkg_file
+          for vendor in ("vanilla", "openresty", "openssl"):
+              keys = get_vendor_keyring_bytes(vendor)
+              assert b"BEGIN PGP PUBLIC KEY BLOCK" in keys, vendor
+          PY
+      - name: Install trusted privileged host helper
+        working-directory: /tmp
+        run: |
+          sudo /tmp/nginx-install-wheel-env/bin/nginx-install install-helper
+          test -f /usr/local/libexec/nginx_install/host.py
+          test "$(stat -c '%u:%g:%a' /usr/local/libexec/nginx_install/host.py)" = "0:0:644"
       - name: Generate config
         run: |
-          python ./scripts/congen.py config.yaml ${{ matrix.config }} --flavor openresty
+          /tmp/nginx-install-wheel-env/bin/python ./scripts/congen.py config.yaml ${{ matrix.config }} --flavor openresty
       - name: Generate config - dynamic
         run: |
-          python ./scripts/congen.py config.yaml ${{ matrix.config }} --dynamic --flavor openresty
+          /tmp/nginx-install-wheel-env/bin/python ./scripts/congen.py config.yaml ${{ matrix.config }} --dynamic --flavor openresty
         if: matrix.dynamic == 'true'
       - name: Copy geoip2 database
         run: |
           sudo tar -xvf ./scripts/GeoIP.tar.gz -C /usr/local/share/
           sudo tar -xvf ./scripts/city.tar.gz -C /usr/local/share/GeoIP/
       - name: Dry test
+        working-directory: /tmp
         run: |
-          nginx_install install --dry --verbose
-          nginx_install uninstall --dry --verbose
+          /tmp/nginx-install-wheel-env/bin/nginx-install install --dry --verbose -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install uninstall --dry --verbose -c "$GITHUB_WORKSPACE/config.yaml"
       - name: Wet test - separate
+        working-directory: /tmp
         run: |
-          python -m nginx_install prepare ./build
-          python -m nginx_install build ./build
-          python -m nginx_install install ./build --no-build
-          python -m nginx_install uninstall ./build
-          python -m nginx_install clean ./build
+          /tmp/nginx-install-wheel-env/bin/nginx-install prepare "$GITHUB_WORKSPACE/build" -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install build "$GITHUB_WORKSPACE/build" -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install install "$GITHUB_WORKSPACE/build" --no-build -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install uninstall "$GITHUB_WORKSPACE/build" -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install clean "$GITHUB_WORKSPACE/build" -c "$GITHUB_WORKSPACE/config.yaml"
       - name: Wet test - combined
+        working-directory: /tmp
         run: |
-          python -m nginx_install install
-          python -m nginx_install uninstall
+          /tmp/nginx-install-wheel-env/bin/nginx-install install -c "$GITHUB_WORKSPACE/config.yaml"
+          /tmp/nginx-install-wheel-env/bin/nginx-install uninstall -c "$GITHUB_WORKSPACE/config.yaml"

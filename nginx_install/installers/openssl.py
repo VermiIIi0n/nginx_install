@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 from html.parser import HTMLParser
 from os.path import relpath
 import re
@@ -195,7 +194,7 @@ class OpenSSLInstaller(BuiltinInstaller):
             sig_path = ctx.deps_dir / f"openssl-{ver_str}.tar.gz.asc"
             await ctx.download(sig_url, sig_path, title="Get OpenSSL signature")
             keyring = get_vendor_keyring_bytes("openssl")
-            await asyncio.to_thread(verify_pgp_signature, fpath, sig_path, keyring)
+            await ctx.run_in_thread(verify_pgp_signature, fpath, sig_path, keyring)
 
         ctx.progress.update(task, advance=1)
 

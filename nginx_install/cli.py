@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Coroutine, Sequence
 from getpass import getuser
-import json
 import os
 from pathlib import Path
 import pwd
@@ -12,24 +12,38 @@ import shutil
 from subprocess import CalledProcessError
 import sys
 import tempfile
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, cast
 
 from semantic_version import SimpleSpec, Version
 import yaml
 
 from . import __version__
+from ._plugin_worker import run_plugin_validate_in_worker
 from .config import Config
-from .context import Context
-from .installers.base import BaseInstaller
+from .context import (
+    DEFAULT_TRUSTED_HOST_HELPER_PATH,
+    Context,
+    _ScopedPrepareContext,
+    install_trusted_host_helper,
+)
+from .installers.base import (
+    BaseInstaller,
+    ExternalPluginInstaller,
+    is_builtin_module,
+)
 from .sources import normalize_git_url, redact_argv, redact_text, redact_url
 from .utils import model_dump_yaml
 from .workspace import (
+    WORKSPACE_LOCK,
+    WORKSPACE_MARKER,
+    WORKSPACE_OP_LOCK,
     Generation,
     Workspace,
     WorkspaceError,
     WorkspaceLock,
     collect_runtime_requirements,
     collect_staged_inventory,
+    detect_legacy_nginx_version,
     is_managed_workspace,
     validate_legacy_build_dir,
     validate_runtime_package_name,
@@ -37,7 +51,9 @@ from .workspace import (
 )
 
 
-ActionType = Literal["prepare", "build", "install", "uninstall", "clean"]
+ActionType = Literal[
+    "prepare", "build", "install", "uninstall", "clean", "install-helper"
+]
 
 _OPENRESTY_FORBIDDEN_INSTALLERS = frozenset({
     "NginxDevKitInstaller",
@@ -78,7 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         type=str,
         help="Action to perform",
-        choices=["prepare", "build", "install", "uninstall", "clean"],
+        choices=["prepare", "build", "install", "uninstall", "clean", "install-helper"],
     )
     parser.add_argument(
         "build_dir",
@@ -128,6 +144,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-build",
         action="store_true",
         help="Skip prepare and build steps in install action",
+    )
+    parser.add_argument(
+        "--allow-unverified-legacy",
+        action="store_true",
+        help="Allow installing an unverified legacy prebuilt directory whose version cannot be proven",
+    )
+    parser.add_argument(
+        "--helper-dest",
+        type=str,
+        default=None,
+        help="Destination path for install-helper (defaults to a root-protected system path)",
     )
     parser.add_argument(
         "--dry",
@@ -216,8 +243,60 @@ def _chown_tree_to_user(root: Path, username: str) -> None:
                 pass
 
 
+def _chown_managed_workspace_to_user(
+    workspace: Workspace,
+    username: str,
+    *,
+    include_root: bool = False,
+) -> None:
+    """Chown only installer-owned workspace metadata and recorded generations.
+
+    Never touches unrelated operator files residing inside workspace.root.
+    """
+    if os.geteuid() != 0 or not workspace.root.exists():
+        return
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        return
+    if pw.pw_uid == 0:
+        return
+    uid, gid = pw.pw_uid, pw.pw_gid
+
+    if include_root and workspace.root.is_dir() and not workspace.root.is_symlink():
+        try:
+            os.lchown(workspace.root, uid, gid)
+        except OSError:
+            pass
+
+    for fname in (WORKSPACE_MARKER, WORKSPACE_LOCK, WORKSPACE_OP_LOCK):
+        fpath = workspace.root / fname
+        if fpath.exists() and not fpath.is_symlink():
+            try:
+                os.lchown(fpath, uid, gid)
+            except OSError:
+                pass
+
+    gens_dir = workspace.generations_dir
+    if gens_dir.is_dir() and not gens_dir.is_symlink():
+        try:
+            os.lchown(gens_dir, uid, gid)
+        except OSError:
+            pass
+
+    try:
+        gen_dirs = workspace.iter_recorded_generation_dirs()
+    except WorkspaceError:
+        return
+    for gen_dir in gen_dirs:
+        _chown_tree_to_user(gen_dir, username)
+
+
 def _installer_build_fingerprint(installer: BaseInstaller) -> dict[str, Any]:
-    dumped = installer.model_dump(mode="json")
+    if isinstance(installer, ExternalPluginInstaller) and installer.validated_dumped is not None:
+        dumped = dict(installer.validated_dumped)
+    else:
+        dumped = installer.model_dump(mode="json")
     excluded = set(_SENSITIVE_FIELD_NAMES) | {"enabled"}
     if installer.classname == "GeoIP2Installer":
         excluded |= _GEOIP2_RUNTIME_ONLY_FIELDS
@@ -251,10 +330,8 @@ def _config_fingerprint(config: Config) -> dict[str, Any]:
             and i.classname in _OPENRESTY_FORBIDDEN_INSTALLERS
         )
     ]
-    installer_fps = sorted(
-        (_installer_build_fingerprint(i) for i in effective_installers),
-        key=lambda item: json.dumps(item, sort_keys=True),
-    )
+    # Preserve exact configuration order because NGINX module ordering affects filter order.
+    installer_fps = [_installer_build_fingerprint(i) for i in effective_installers]
     return {
         "flavor": config.core.flavor,
         "nginx_version": config.core.nginx_version.strip(),
@@ -273,7 +350,7 @@ def _config_fingerprint(config: Config) -> dict[str, Any]:
         "configure_opts": list(config.core.configure_opts),
         "cc_opts": list(config.core.cc_opts),
         "ld_opts": list(config.core.ld_opts),
-        "enabled_installers": sorted(i.classname for i in effective_installers),
+        "enabled_installers": [i.classname for i in effective_installers],
         "installers": installer_fps,
     }
 
@@ -394,6 +471,68 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
         )
 
 
+def _verify_staged_nginx_binary(
+    stage_dir: Path,
+    inventory: dict[str, dict[str, Any]],
+    sbin_path: Path,
+) -> None:
+    """Require a nonempty regular file at the configured sbin_path inside stage_dir."""
+    norm_sbin = os.path.normpath(str(sbin_path))
+    entry = inventory.get(norm_sbin)
+    if (
+        not isinstance(entry, dict)
+        or entry.get("kind") != "file"
+        or int(entry.get("size", 0)) <= 0
+    ):
+        raise WorkspaceError(
+            f"Staged build does not contain a nonempty regular NGINX executable at {norm_sbin}"
+        )
+
+    staged_bin = stage_dir.resolve() / norm_sbin.lstrip("/")
+    if staged_bin.is_symlink() or not staged_bin.is_file():
+        raise WorkspaceError(
+            f"Staged NGINX executable is missing or not a regular file: {norm_sbin}"
+        )
+    if os.lstat(staged_bin).st_size <= 0:
+        raise WorkspaceError(
+            f"Staged NGINX executable is empty: {norm_sbin}"
+        )
+
+
+async def _run_hooks_parallel(
+    coros: Sequence[Coroutine[Any, Any, Any]],
+    ctx: Context,
+) -> None:
+    """Run installer hooks concurrently and wait for all siblings to finish on failure."""
+    if not coros:
+        return
+    tasks = [asyncio.create_task(coro) for coro in coros]
+    try:
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+        errors = [
+            t.exception()
+            for t in done
+            if not t.cancelled() and t.exception() is not None
+        ]
+        if errors:
+            for t in pending:
+                t.cancel()
+            ctx.terminate_active_processes()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            err = errors[0]
+            assert err is not None
+            raise err
+    except BaseException:
+        pending_all = [t for t in tasks if not t.done()]
+        for t in pending_all:
+            t.cancel()
+        ctx.terminate_active_processes()
+        if pending_all:
+            await asyncio.gather(*pending_all, return_exceptions=True)
+        raise
+
+
 def _load_and_validate_config(config_path: Path) -> Config:
     raw_text = config_path.read_text(encoding="utf-8")
     loaded = yaml.safe_load(raw_text)
@@ -417,11 +556,7 @@ async def _stage_legacy_tree(ctx: Context, nginx_src_dir: Path) -> dict[str, dic
     )
     rs.raise_for_returncode()
     inventory = collect_staged_inventory(stage_dir)
-    expected_sbin = os.path.normpath(str(ctx.core.sbin_path))
-    if expected_sbin not in inventory:
-        raise WorkspaceError(
-            f"Legacy build staged inventory does not contain expected binary {expected_sbin}"
-        )
+    _verify_staged_nginx_binary(stage_dir, inventory, ctx.core.sbin_path)
     rt_reqs = collect_runtime_requirements(
         stage_dir,
         inventory,
@@ -438,6 +573,24 @@ async def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     action: ActionType = args.action
+
+    if action == "install-helper":
+        target_dest = Path(args.helper_dest) if args.helper_dest else None
+        if args.dry:
+            if not args.quiet:
+                print(
+                    f"[dry-run] Install privileged host helper to "
+                    f"{target_dest or DEFAULT_TRUSTED_HOST_HELPER_PATH}"
+                )
+            return 0
+        try:
+            installed = install_trusted_host_helper(target_dest)
+        except Exception as exc:
+            sys.stderr.write(f"An error occurred: {redact_text(str(exc))}\n")
+            return 1
+        if not args.quiet:
+            print(f"Installed privileged host helper at {installed}")
+        return 0
 
     if args.build_dir is None:
         if action == "clean":
@@ -473,14 +626,25 @@ async def main(argv: Sequence[str] | None = None) -> int:
     config.installers = enabled_installers
     enabled_installer_names = [i.classname for i in enabled_installers]
 
+    external_plugins = [
+        i for i in enabled_installers if isinstance(i, ExternalPluginInstaller)
+    ]
+    has_enabled_external_plugins = bool(external_plugins) or any(
+        not is_builtin_module(i.modulename) for i in enabled_installers
+    )
+
     ephemeral_dirs: list[Path] = []
     workspace: Workspace | None = None
     op_lock: WorkspaceLock | None = None
     active_gen: Generation | None = None
     reused_prepared_gen = False
+    ws_newly_created = False
     legacy_nginx_src: Path | None = None
+    legacy_resolved_version: str | None = None
     retained_temp_ws: Path | None = None
     ctx_log_dir: Path | None = None
+    ctx: Context | None = None
+    build_user = ""
     explicit_build_dir = Path(args.build_dir).resolve() if args.build_dir else None
 
     needs_build_stage = (
@@ -499,14 +663,38 @@ async def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     )
+    require_non_root_user = needs_build_stage or (
+        os.geteuid() == 0 and has_enabled_external_plugins
+    )
 
+    remove_failed_gen = False
+    failed = False
     try:
-        build_user = _resolve_build_user(args.user, require_non_root=needs_build_stage)
+        build_user = _resolve_build_user(
+            args.user, require_non_root=require_non_root_user
+        )
+
+        # Validate deferred external plugins in an unprivileged worker BEFORE touching
+        # any workspace or host state.
+        if external_plugins:
+            py_paths = [str(p) for p in config.pymodule_paths]
+            for plugin in external_plugins:
+                resp = await run_plugin_validate_in_worker(
+                    py_paths,
+                    plugin.model_dump(mode="json"),
+                    build_user,
+                )
+                plugin.validated_dumped = dict(resp.get("dumped") or {})
+                mod_dest = resp.get("module_dest")
+                plugin.validated_module_dest = str(mod_dest) if mod_dest is not None else None
+            config.check_enabled_module_destinations()
 
         # Set up workspace / scratch space safely according to action & dry-run mode.
         if args.dry:
             scratch = Path(tempfile.mkdtemp(prefix="nginx_install-dry-"))
             ephemeral_dirs.append(scratch)
+            if os.geteuid() == 0 and build_user != "root" and has_enabled_external_plugins:
+                _chown_tree_to_user(scratch, build_user)
             ctx_build_dir = scratch
             ctx_workspace_root = explicit_build_dir or scratch
         elif action == "clean":
@@ -530,9 +718,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
         elif action == "uninstall":
             scratch = Path(tempfile.mkdtemp(prefix="nginx_install-uninstall-"))
             ephemeral_dirs.append(scratch)
+            if os.geteuid() == 0 and build_user != "root" and has_enabled_external_plugins:
+                _chown_tree_to_user(scratch, build_user)
             ctx_log_dir = scratch / "logs"
             if explicit_build_dir is not None and is_managed_workspace(explicit_build_dir):
                 workspace = Workspace.open_or_create(explicit_build_dir, allow_create=False)
+                # Acquire exclusive workspace lock BEFORE selecting a generation or touching host.
+                op_lock = workspace.acquire_operation_lock()
                 active_gen = workspace.get_current_generation()
                 ctx_build_dir = active_gen.root if active_gen is not None else workspace.root
                 ctx_workspace_root = workspace.root
@@ -543,8 +735,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
             assert explicit_build_dir is not None
             if is_managed_workspace(explicit_build_dir):
                 workspace = Workspace.open_or_create(explicit_build_dir, allow_create=False)
-                if not args.keep_build:
-                    op_lock = workspace.acquire_operation_lock()
+                # Always hold the workspace lock through the final use of the generation,
+                # even when --keep-build is set, so concurrent builds/cleans cannot prune it.
+                op_lock = workspace.acquire_operation_lock()
                 active_gen = workspace.get_current_generation()
                 if active_gen is None:
                     raise WorkspaceError(
@@ -561,6 +754,9 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if not isinstance(staged_files, dict):
                     raise WorkspaceError("Workspace generation is missing staged_files inventory")
                 verify_staged_inventory(active_gen.stage_dir, staged_files)
+                _verify_staged_nginx_binary(
+                    active_gen.stage_dir, staged_files, config.core.sbin_path
+                )
                 raw_rt_pkgs = meta.get("runtime_packages")
                 if raw_rt_pkgs is not None:
                     if not isinstance(raw_rt_pkgs, list):
@@ -579,24 +775,48 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 legacy_nginx_src = validate_legacy_build_dir(
                     explicit_build_dir, config.core.flavor
                 )
+                detected_ver = detect_legacy_nginx_version(
+                    legacy_nginx_src, config.core.flavor
+                )
+                req_ver = config.core.nginx_version.strip()
+                if detected_ver is not None:
+                    if req_ver in ("stable", "mainline", "latest"):
+                        if not args.allow_unverified_legacy:
+                            raise WorkspaceError(
+                                f"Legacy build version {detected_ver!r} cannot be verified "
+                                f"against channel {req_ver!r}; specify an explicit nginx_version "
+                                "or pass --allow-unverified-legacy"
+                            )
+                        legacy_resolved_version = detected_ver
+                    else:
+                        _check_version_compatibility(req_ver, detected_ver, detected_ver)
+                        legacy_resolved_version = detected_ver
+                else:
+                    if not args.allow_unverified_legacy:
+                        raise WorkspaceError(
+                            f"Legacy build directory {explicit_build_dir} lacks verifiable "
+                            "version provenance; pass --allow-unverified-legacy to import "
+                            "with version recorded as 'unknown'"
+                        )
+                    legacy_resolved_version = None
                 ctx_build_dir = explicit_build_dir
                 ctx_workspace_root = explicit_build_dir
         else:
             # prepare, build, or fresh install
             if explicit_build_dir is None:
                 temp_ws_root = Path(tempfile.mkdtemp(prefix="nginx_install-ws-"))
+                ws_newly_created = True
                 if args.keep_build:
                     retained_temp_ws = temp_ws_root
                 else:
                     ephemeral_dirs.append(temp_ws_root)
                 ws_root = temp_ws_root
             else:
+                ws_newly_created = not explicit_build_dir.exists()
                 ws_root = explicit_build_dir
 
             workspace = Workspace.open_or_create(ws_root, allow_create=True)
             op_lock = workspace.acquire_operation_lock()
-            if os.geteuid() == 0 and build_user != "root":
-                _chown_tree_to_user(workspace.root, build_user)
 
             # For `build`, reuse a matching published `prepared` generation if present.
             if action == "build":
@@ -619,55 +839,48 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     initial_meta={"config_fingerprint": _config_fingerprint(config)}
                 )
             if os.geteuid() == 0 and build_user != "root":
-                _chown_tree_to_user(active_gen.root, build_user)
+                _chown_managed_workspace_to_user(
+                    workspace, build_user, include_root=ws_newly_created
+                )
 
             ctx_build_dir = active_gen.root
             ctx_workspace_root = workspace.root
-    except Exception as exc:
-        if op_lock is not None:
-            op_lock.release()
-        if retained_temp_ws is not None:
-            shutil.rmtree(retained_temp_ws, ignore_errors=True)
-        for d in ephemeral_dirs:
-            shutil.rmtree(d, ignore_errors=True)
-        sys.stderr.write(f"An error occurred: {redact_text(str(exc))}\n")
-        return 1
 
-    ctx = Context(
-        config,
-        ctx_build_dir,
-        args.dry,
-        args.verbose,
-        args.quiet,
-        build_user,
-        workspace_root=ctx_workspace_root,
-        log_dir=ctx_log_dir,
-    )
-    ctx.active_owners = ["core", *enabled_installer_names]
-    ctx.workspace_lock = op_lock
+        ctx = Context(
+            config,
+            ctx_build_dir,
+            args.dry,
+            args.verbose,
+            args.quiet,
+            build_user,
+            workspace_root=ctx_workspace_root,
+            log_dir=ctx_log_dir,
+        )
+        ctx.active_owners = ["core", *enabled_installer_names]
+        ctx.workspace_lock = op_lock
 
-    if active_gen is not None and action == "install" and args.no_build and not args.dry:
-        gen_meta = active_gen.load_meta()
-        ctx.staged_inventory = gen_meta.get("staged_files")
-        ctx.needs_ldconfig = bool(gen_meta.get("needs_ldconfig", False))
-        ctx.resolved_version = gen_meta.get("resolved_version")
-        ctx.required_shared_libs = list(gen_meta.get("required_shared_libs") or [])
-        ctx.runtime_packages = [
-            validate_runtime_package_name(str(pkg))
-            for pkg in (gen_meta.get("runtime_packages") or [])
-        ]
+        if active_gen is not None and action == "install" and args.no_build and not args.dry:
+            gen_meta = active_gen.load_meta()
+            ctx.staged_inventory = gen_meta.get("staged_files")
+            ctx.needs_ldconfig = bool(gen_meta.get("needs_ldconfig", False))
+            ctx.resolved_version = gen_meta.get("resolved_version")
+            ctx.required_shared_libs = list(gen_meta.get("required_shared_libs") or [])
+            ctx.runtime_packages = [
+                validate_runtime_package_name(str(pkg))
+                for pkg in (gen_meta.get("runtime_packages") or [])
+            ]
+        elif legacy_nginx_src is not None and not args.dry:
+            ctx.resolved_version = legacy_resolved_version
 
-    logger = ctx.logger
-    logger.debug("All extra installers in config: %s", all_installer_names)
-    logger.info("Enabled extra installers: %s", enabled_installer_names)
+        logger = ctx.logger
+        logger.debug("All extra installers in config: %s", all_installer_names)
+        logger.info("Enabled extra installers: %s", enabled_installer_names)
 
-    remove_failed_gen = False
-    try:
         if action == "clean":
             config.core.apply_flavor_constraints(ctx)
             active_extras = [i for i in config.installers if i.enabled]
             # Run enabled plugin clean hooks while their generation still exists.
-            await asyncio.gather(*(i.clean(ctx) for i in active_extras))
+            await _run_hooks_parallel([i.clean(ctx) for i in active_extras], ctx)
             await config.core.clean(ctx)
 
         if action in ("prepare", "build") or (action == "install" and not args.no_build):
@@ -675,7 +888,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 await config.core.prepare(ctx)
                 active_extras = [i for i in config.installers if i.enabled]
                 ctx.active_owners = ["core", *(i.classname for i in active_extras)]
-                await asyncio.gather(*(i.prepare(ctx) for i in active_extras))
+                scoped_pairs = [
+                    (inst, _ScopedPrepareContext(ctx)) for inst in active_extras
+                ]
+                await _run_hooks_parallel(
+                    [inst.prepare(cast(Context, sc)) for inst, sc in scoped_pairs],
+                    ctx,
+                )
+                # Apply module configure/compiler/linker flags in deterministic config order.
+                for _, sc in scoped_pairs:
+                    config.core.configure_opts.extend(sc.core.added_configure_opts)
+                    config.core.cc_opts.extend(sc.core.added_cc_opts)
+                    config.core.ld_opts.extend(sc.core.added_ld_opts)
+                    if sc.set_needs_ldconfig:
+                        ctx.needs_ldconfig = True
                 if active_gen is not None and not args.dry:
                     prep_meta = active_gen.load_meta()
                     prep_meta["state"] = "prepared"
@@ -705,9 +931,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
         if action in ("build", "install") and not args.no_build:
             active_extras = [i for i in config.installers if i.enabled]
             await config.core.build(ctx)
-            await asyncio.gather(*(i.build(ctx) for i in active_extras))
+            await _run_hooks_parallel([i.build(ctx) for i in active_extras], ctx)
             if active_gen is not None and not args.dry:
                 inventory = collect_staged_inventory(active_gen.stage_dir)
+                _verify_staged_nginx_binary(
+                    active_gen.stage_dir, inventory, config.core.sbin_path
+                )
                 rt_reqs = collect_runtime_requirements(
                     active_gen.stage_dir,
                     inventory,
@@ -739,7 +968,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     ephemeral_dirs.append(ctx.stage_dir_override)
 
             await config.core.install(ctx)
-            await asyncio.gather(*(i.install(ctx) for i in active_extras))
+            await _run_hooks_parallel([i.install(ctx) for i in active_extras], ctx)
 
             if args.reload:
                 reload_res = await ctx.run_host_action(
@@ -762,7 +991,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         if action == "uninstall":
             active_extras = [i for i in config.installers if i.enabled]
             await config.core.uninstall(ctx)
-            await asyncio.gather(*(i.uninstall(ctx) for i in active_extras))
+            await _run_hooks_parallel([i.uninstall(ctx) for i in active_extras], ctx)
 
         if (
             action in ("install", "uninstall")
@@ -776,7 +1005,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 and is_managed_workspace(workspace.root)
             ):
                 active_extras = [i for i in config.installers if i.enabled]
-                await asyncio.gather(*(i.clean(ctx) for i in active_extras))
+                await _run_hooks_parallel([i.clean(ctx) for i in active_extras], ctx)
                 await config.core.clean(ctx)
 
         if retained_temp_ws is not None and retained_temp_ws.exists():
@@ -784,7 +1013,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
         ctx.print(f"Completed {action} action")
 
     except CalledProcessError as exc:
-        registered_secrets = ctx.get_registered_secrets()
+        failed = True
+        registered_secrets = ctx.get_registered_secrets() if ctx is not None else ()
         if isinstance(exc.cmd, (list, tuple)):
             safe_cmd: Any = redact_argv([str(p) for p in exc.cmd], registered_secrets)
         else:
@@ -795,10 +1025,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
             f"Command {safe_cmd} returned status {exc.returncode}, "
             f"error: {safe_stderr}\n"
         )
-        logger.critical(err_msg)
+        if ctx is not None:
+            ctx.logger.critical(err_msg)
+            ctx.logger.exception(exc)
+            ctx.logger.debug("Error output: %s", safe_output)
         sys.stderr.write(err_msg)
-        logger.exception(exc)
-        logger.debug("Error output: %s", safe_output)
         if (
             workspace is not None
             and active_gen is not None
@@ -810,12 +1041,14 @@ async def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     except Exception as exc:
-        registered_secrets = ctx.get_registered_secrets()
+        failed = True
+        registered_secrets = ctx.get_registered_secrets() if ctx is not None else ()
         safe_err = redact_text(str(exc), registered_secrets)
         err_msg = f"An error occurred: {safe_err}\n"
-        logger.critical(err_msg)
+        if ctx is not None:
+            ctx.logger.critical(err_msg)
+            ctx.logger.exception(exc)
         sys.stderr.write(err_msg)
-        logger.exception(exc)
         if (
             workspace is not None
             and active_gen is not None
@@ -827,9 +1060,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     finally:
-        if remove_failed_gen:
-            ctx.stop_active_commands()
-        await ctx.aclose()
+        if ctx is not None:
+            if remove_failed_gen or failed:
+                ctx.stop_active_commands()
+            await ctx.aclose()
         if remove_failed_gen and workspace is not None and active_gen is not None:
             try:
                 workspace.remove_generation(active_gen.gen_id)
@@ -837,16 +1071,20 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 pass
         if op_lock is not None:
             op_lock.release()
-        kept_ws = explicit_build_dir or retained_temp_ws
+        if failed and retained_temp_ws is not None:
+            shutil.rmtree(retained_temp_ws, ignore_errors=True)
         if (
-            kept_ws is not None
-            and kept_ws.exists()
+            workspace is not None
+            and workspace.root.exists()
             and not args.dry
-            and is_managed_workspace(kept_ws)
+            and is_managed_workspace(workspace.root)
             and os.geteuid() == 0
+            and build_user
             and build_user != "root"
         ):
-            _chown_tree_to_user(kept_ws, build_user)
+            _chown_managed_workspace_to_user(
+                workspace, build_user, include_root=ws_newly_created
+            )
         for d in ephemeral_dirs:
             shutil.rmtree(d, ignore_errors=True)
 
