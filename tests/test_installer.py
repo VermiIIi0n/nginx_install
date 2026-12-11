@@ -2377,3 +2377,349 @@ class CleanHookPlugin(BaseInstaller):
     finally:
         sys.path[:] = before_sys_path
         sys.modules.pop("clean_hook_plugin", None)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_concurrent_host_deployments_preserve_uninstall_record(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    # 1. Two concurrent non-merge deployments to the same host root via threads
+    root_threads = tmp_path / "host_threads"
+    stage_a = tmp_path / "stage_a"
+    (stage_a / "usr" / "sbin").mkdir(parents=True)
+    (stage_a / "usr" / "sbin" / "nginx").write_bytes(b"nginx-a")
+    (stage_a / "usr" / "lib" / "nginx" / "modules").mkdir(parents=True)
+    (stage_a / "usr" / "lib" / "nginx" / "modules" / "mod_a.so").write_bytes(b"mod-a")
+    inv_a = collect_staged_inventory(stage_a)
+
+    stage_b = tmp_path / "stage_b"
+    (stage_b / "usr" / "sbin").mkdir(parents=True)
+    (stage_b / "usr" / "sbin" / "nginx").write_bytes(b"nginx-b")
+    (stage_b / "usr" / "lib" / "nginx" / "modules").mkdir(parents=True)
+    (stage_b / "usr" / "lib" / "nginx" / "modules" / "mod_b.so").write_bytes(b"mod-b")
+    inv_b = collect_staged_inventory(stage_b)
+
+    payload_a = {
+        "root_dir": str(root_threads),
+        "stage_dir": str(stage_a),
+        "staged_files": inv_a,
+        "enable_service": False,
+    }
+    payload_b = {
+        "root_dir": str(root_threads),
+        "stage_dir": str(stage_b),
+        "staged_files": inv_b,
+        "enable_service": False,
+    }
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(host.handle_deploy, payload_a)
+        fb = pool.submit(host.handle_deploy, payload_b)
+        res_a = fa.result()
+        res_b = fb.result()
+
+    assert res_a["status"] == "ok"
+    assert res_b["status"] == "ok"
+
+    un = host.handle_uninstall({"root_dir": str(root_threads)})
+    assert un["status"] == "ok"
+    assert not (root_threads / "usr" / "sbin" / "nginx").exists()
+    assert not (root_threads / "usr" / "lib" / "nginx" / "modules" / "mod_a.so").exists()
+    assert not (root_threads / "usr" / "lib" / "nginx" / "modules" / "mod_b.so").exists()
+
+    # 2. Two concurrent merge deployments in separate host.py processes must keep BOTH records
+    root_procs = tmp_path / "host_procs"
+    host_script = Path(host.__file__).resolve()
+    p1_payload = json.dumps(
+        {
+            "root_dir": str(root_procs),
+            "merge": True,
+            "owner": "PluginA",
+            "extra_files": [
+                {"dest": "/usr/local/etc/plugin_a.conf", "content": "a=1\n", "mode": 0o600}
+            ],
+            "enable_service": False,
+        }
+    )
+    p2_payload = json.dumps(
+        {
+            "root_dir": str(root_procs),
+            "merge": True,
+            "owner": "PluginB",
+            "extra_files": [
+                {"dest": "/usr/local/etc/plugin_b.conf", "content": "b=2\n", "mode": 0o600}
+            ],
+            "enable_service": False,
+        }
+    )
+
+    proc1 = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(host_script), "deploy"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    proc2 = subprocess.Popen(
+        [sys.executable, "-I", "-S", str(host_script), "deploy"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    out1, err1 = proc1.communicate(p1_payload)
+    out2, err2 = proc2.communicate(p2_payload)
+    assert proc1.returncode == 0, err1
+    assert proc2.returncode == 0, err2
+    assert json.loads(out1)["status"] == "ok"
+    assert json.loads(out2)["status"] == "ok"
+
+    manifest = json.loads(
+        (root_procs / "var" / "lib" / "nginx_install" / "manifest.json").read_text(encoding="utf-8")
+    )
+    assert "/usr/local/etc/plugin_a.conf" in manifest["files"]
+    assert "/usr/local/etc/plugin_b.conf" in manifest["files"]
+
+    un2 = host.handle_uninstall({"root_dir": str(root_procs)})
+    assert un2["status"] == "ok"
+    assert not (root_procs / "usr" / "local" / "etc" / "plugin_a.conf").exists()
+    assert not (root_procs / "usr" / "local" / "etc" / "plugin_b.conf").exists()
+
+
+@pytest.mark.asyncio
+async def test_privileged_install_rejects_local_package_paths_and_parent_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Host package installer rejects local .deb paths, APT modifiers, globs, and flags
+    for bad_pkg in (
+        "/tmp/evil.deb",
+        "./evil.deb",
+        "../evil.deb",
+        "dir/evil.deb",
+        "evil.deb",
+        "nginx-",
+        "libpcre3=1.0",
+        "libpcre3*",
+        "libpcre3/unstable",
+        "-oAPT::Update::Pre-Invoke=id",
+    ):
+        with pytest.raises(host.HostError, match="Invalid package name"):
+            host.handle_install_packages({"packages": [bad_pkg]})
+
+    # 2. Imported workspace metadata with local package path or non-library package is rejected
+    ws_dir = tmp_path / "ws_bad_pkg"
+    ws = Workspace.open_or_create(ws_dir)
+    cfg = Config()
+    cfg.installers = []
+    cfg_path = _write_config(tmp_path / "cfg.yaml", cfg)
+
+    gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    staged_bin = gen.stage_dir / "usr" / "sbin" / "nginx"
+    staged_bin.parent.mkdir(parents=True)
+    staged_bin.write_bytes(b"prebuilt")
+    os.chmod(staged_bin, 0o755)
+    inv = collect_staged_inventory(gen.stage_dir)
+    meta = gen.load_meta()
+    meta["state"] = "built"
+    meta["staged_files"] = inv
+    meta["runtime_packages"] = ["/tmp/backdoor.deb"]
+    gen.save_meta(meta)
+    ws.publish_generation(gen.gen_id)
+
+    host_calls: list[str] = []
+
+    async def _mock_host(self: Context, action: str, payload: dict) -> dict:
+        host_calls.append(action)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(Context, "run_host_action", _mock_host)
+
+    rc = await cli.main(["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"])
+    assert rc == 1
+    assert host_calls == []
+
+    # Non-library package name in workspace metadata is also rejected
+    meta["runtime_packages"] = ["openssh-server"]
+    gen.save_meta(meta)
+    rc2 = await cli.main(["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"])
+    assert rc2 == 1
+    assert host_calls == []
+
+    # 3. Existing symlink in destination's parent directory cannot redirect write outside prefix
+    root_dir = tmp_path / "sym_host"
+    outside_dir = tmp_path / "outside_victim"
+    outside_dir.mkdir()
+    (root_dir / "etc" / "nginx").mkdir(parents=True)
+    (root_dir / "etc" / "cron.d").mkdir(parents=True)
+    # Symlink inside /etc/nginx redirecting to /etc/cron.d (still inside root_dir!)
+    os.symlink(root_dir / "etc" / "cron.d", root_dir / "etc" / "nginx" / "conf.d")
+
+    stage = tmp_path / "stage_sym_parent"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx")
+    (stage / "etc" / "nginx" / "conf.d").mkdir(parents=True)
+    (stage / "etc" / "nginx" / "conf.d" / "redirected.conf").write_text("pwn\n", encoding="utf-8")
+    stage_inv = collect_staged_inventory(stage)
+
+    with pytest.raises(host.HostError, match="symlinked parent directory"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_dir),
+                "stage_dir": str(stage),
+                "staged_files": stage_inv,
+                "enable_service": False,
+            }
+        )
+    assert not (root_dir / "etc" / "cron.d" / "redirected.conf").exists()
+    assert not (root_dir / "usr" / "sbin" / "nginx").exists()
+
+    # Symlink in extra_files parent directory redirecting outside root_dir is also rejected
+    root_dir2 = tmp_path / "sym_host2"
+    (root_dir2 / "etc" / "systemd").mkdir(parents=True)
+    os.symlink(outside_dir, root_dir2 / "etc" / "systemd" / "system")
+
+    with pytest.raises(host.HostError, match="symlinked parent directory"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_dir2),
+                "extra_files": [
+                    {
+                        "dest": "/etc/systemd/system/nginx.service",
+                        "content": "[Unit]\n",
+                        "mode": 0o644,
+                    }
+                ],
+                "enable_service": False,
+            }
+        )
+    assert not (outside_dir / "nginx.service").exists()
+
+
+def test_temporary_host_root_never_invokes_system_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recording_systemctl, state_file = _make_fake_systemctl(
+        tmp_path, initially_enabled=True, initially_active=True
+    )
+
+    orig_which = shutil.which
+
+    def _fake_which(name: str, *args, **kwargs):
+        if name == "systemctl":
+            return str(recording_systemctl)
+        return orig_which(name, *args, **kwargs)
+
+    monkeypatch.setattr(host.shutil, "which", _fake_which)
+
+    root_dir = tmp_path / "temp_host_root"
+    stage = tmp_path / "stage"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    (stage / "usr" / "sbin" / "nginx").write_bytes(b"nginx-bin")
+    inv = collect_staged_inventory(stage)
+
+    # Deploy and uninstall against a temporary root_dir without explicit systemctl_bin
+    res = host.handle_deploy(
+        {
+            "root_dir": str(root_dir),
+            "stage_dir": str(stage),
+            "staged_files": inv,
+            "enable_service": True,
+        }
+    )
+    assert res["status"] == "ok"
+
+    un = host.handle_uninstall({"root_dir": str(root_dir)})
+    assert un["status"] == "ok"
+
+    # Also verify the recovery test itself makes zero systemctl calls when systemctl is on PATH
+    test_partial_deploy_manifest_failure_and_abrupt_crash_recovery(
+        tmp_path / "recovery_subtest", monkeypatch
+    )
+
+    # System systemctl on PATH must NEVER be invoked for a non-'/' temporary root
+    sc_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert sc_state["calls"] == []
+    assert sc_state["enabled"] == "enabled"
+    assert sc_state["active"] is True
+
+
+def test_reinstall_and_rollback_do_not_widen_permissions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Reinstall must not widen an administrator's 0600 config to 0644
+    root_reinstall = tmp_path / "host_perm_reinstall"
+    stage1 = tmp_path / "stage_perm_1"
+    (stage1 / "usr" / "sbin").mkdir(parents=True)
+    (stage1 / "usr" / "sbin" / "nginx").write_bytes(b"nginx-v1")
+    (stage1 / "etc" / "nginx").mkdir(parents=True)
+    (stage1 / "etc" / "nginx" / "nginx.conf").write_text("worker_processes 1;\n", encoding="utf-8")
+    inv1 = collect_staged_inventory(stage1)
+
+    res1 = host.handle_deploy(
+        {
+            "root_dir": str(root_reinstall),
+            "stage_dir": str(stage1),
+            "staged_files": inv1,
+            "preserve_existing": ["/etc/nginx/nginx.conf"],
+            "enable_service": False,
+        }
+    )
+    assert res1["status"] == "ok"
+
+    live_conf = root_reinstall / "etc" / "nginx" / "nginx.conf"
+    os.chmod(live_conf, 0o600)
+
+    res2 = host.handle_deploy(
+        {
+            "root_dir": str(root_reinstall),
+            "stage_dir": str(stage1),
+            "staged_files": inv1,
+            "preserve_existing": ["/etc/nginx/nginx.conf"],
+            "enable_service": False,
+        }
+    )
+    assert res2["status"] == "ok"
+    assert "/etc/nginx/nginx.conf" in res2["preserved_existing"]
+    assert stat.S_IMODE(live_conf.stat().st_mode) == 0o600
+
+    # Uninstall also preserves the administrator's tightened 0600 config
+    un_reinstall = host.handle_uninstall({"root_dir": str(root_reinstall)})
+    assert "/etc/nginx/nginx.conf" in un_reinstall["preserved_modified"]
+    assert stat.S_IMODE(live_conf.stat().st_mode) == 0o600
+
+    # 2. Failed deployment rollback restores 0700 binary even when bytes match the backup
+    root_rollback = tmp_path / "host_perm_rollback"
+    orig_bin = root_rollback / "usr" / "sbin" / "nginx"
+    orig_bin.parent.mkdir(parents=True)
+    orig_bin.write_bytes(b"identical-nginx-binary")
+    os.chmod(orig_bin, 0o700)
+
+    stage_same = tmp_path / "stage_same_bytes"
+    (stage_same / "usr" / "sbin").mkdir(parents=True)
+    (stage_same / "usr" / "sbin" / "nginx").write_bytes(b"identical-nginx-binary")
+    inv_same = collect_staged_inventory(stage_same)
+
+    real_write_json = host._write_private_json
+
+    def _fail_manifest(path: Path, payload: dict) -> None:
+        if path.name == host.MANIFEST_NAME:
+            raise OSError("simulated manifest write failure")
+        real_write_json(path, payload)
+
+    monkeypatch.setattr(host, "_write_private_json", _fail_manifest)
+    with pytest.raises(OSError, match="simulated manifest write failure"):
+        host.handle_deploy(
+            {
+                "root_dir": str(root_rollback),
+                "stage_dir": str(stage_same),
+                "staged_files": inv_same,
+                "enable_service": False,
+            }
+        )
+
+    assert orig_bin.read_bytes() == b"identical-nginx-binary"
+    assert stat.S_IMODE(orig_bin.stat().st_mode) == 0o700

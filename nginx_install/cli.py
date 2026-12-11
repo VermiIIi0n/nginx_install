@@ -32,6 +32,7 @@ from .workspace import (
     collect_staged_inventory,
     is_managed_workspace,
     validate_legacy_build_dir,
+    validate_runtime_package_name,
     verify_staged_inventory,
 )
 
@@ -560,6 +561,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if not isinstance(staged_files, dict):
                     raise WorkspaceError("Workspace generation is missing staged_files inventory")
                 verify_staged_inventory(active_gen.stage_dir, staged_files)
+                raw_rt_pkgs = meta.get("runtime_packages")
+                if raw_rt_pkgs is not None:
+                    if not isinstance(raw_rt_pkgs, list):
+                        raise WorkspaceError(
+                            "Workspace generation runtime_packages must be a list"
+                        )
+                    for item in raw_rt_pkgs:
+                        if not isinstance(item, str):
+                            raise WorkspaceError(
+                                f"Invalid runtime package entry in workspace metadata: {item!r}"
+                            )
+                        validate_runtime_package_name(item)
                 ctx_build_dir = active_gen.root
                 ctx_workspace_root = workspace.root
             else:
@@ -639,7 +652,10 @@ async def main(argv: Sequence[str] | None = None) -> int:
         ctx.needs_ldconfig = bool(gen_meta.get("needs_ldconfig", False))
         ctx.resolved_version = gen_meta.get("resolved_version")
         ctx.required_shared_libs = list(gen_meta.get("required_shared_libs") or [])
-        ctx.runtime_packages = list(gen_meta.get("runtime_packages") or [])
+        ctx.runtime_packages = [
+            validate_runtime_package_name(str(pkg))
+            for pkg in (gen_meta.get("runtime_packages") or [])
+        ]
 
     logger = ctx.logger
     logger.debug("All extra installers in config: %s", all_installer_names)

@@ -21,7 +21,7 @@ from ..sources import (
     normalize_sha256,
     verify_pgp_signature,
 )
-from ..workspace import Workspace
+from ..workspace import Workspace, validate_runtime_package_name
 from .base import BuiltinInstaller
 
 
@@ -681,7 +681,7 @@ class NginxInstaller(BuiltinInstaller):
     def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
         """Compute runtime Debian/Ubuntu packages needed by the configured/built NGINX."""
         pkgs: list[str] = list(RUNTIME_APT_PACKAGES)
-        recorded = list(ctx.runtime_packages)
+        recorded = [validate_runtime_package_name(str(p)) for p in ctx.runtime_packages]
         recorded_lower = {p.lower() for p in recorded}
 
         has_pcre_disabled = any(

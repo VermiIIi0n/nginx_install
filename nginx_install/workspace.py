@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import stat
@@ -27,6 +28,9 @@ FORMAT_VERSION = 1
 
 _LOCK_FILES = frozenset({WORKSPACE_LOCK, WORKSPACE_OP_LOCK})
 _VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1", "vdso64.so.1"})
+_RUNTIME_LIB_PKG_RE = re.compile(
+    r"^(?:lib[a-z0-9][a-z0-9+.-]*[a-z0-9+]|zlib1g|perl|perl-base|ca-certificates)$"
+)
 
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.RLock] = {}
@@ -402,6 +406,23 @@ def _resolve_soname_paths_via_ldconfig() -> dict[str, list[str]]:
     return mapping
 
 
+def validate_runtime_package_name(pkg: str) -> str:
+    """Validate that a workspace-recorded runtime package is a safe Debian library package name."""
+    cleaned = pkg.strip()
+    if (
+        not cleaned
+        or not _RUNTIME_LIB_PKG_RE.match(cleaned)
+        or ".." in cleaned
+        or cleaned.endswith(".deb")
+        or "/" in cleaned
+        or "\\" in cleaned
+    ):
+        raise WorkspaceError(
+            f"Invalid runtime package name in workspace metadata: {pkg!r}"
+        )
+    return cleaned
+
+
 def _resolve_dpkg_packages_for_libs(sonames: list[str]) -> list[str]:
     dpkg_query = shutil.which("dpkg-query")
     if not dpkg_query or not sonames:
@@ -435,8 +456,12 @@ def _resolve_dpkg_packages_for_libs(sonames: list[str]) -> list[str]:
                 if q.returncode == 0 and ":" in q.stdout:
                     pkg_raw = q.stdout.splitlines()[0].split(":", 1)[0].strip()
                     if pkg_raw and "," not in pkg_raw:
-                        found_pkg = pkg_raw
-                        break
+                        try:
+                            found_pkg = validate_runtime_package_name(pkg_raw)
+                        except WorkspaceError:
+                            found_pkg = None
+                        if found_pkg is not None:
+                            break
             if found_pkg is not None:
                 break
         if found_pkg is not None:

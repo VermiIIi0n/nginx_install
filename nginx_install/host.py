@@ -7,7 +7,10 @@ privileged host deployment without inheriting caller site-packages or PYTHONPATH
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import glob
 import grp
 import hashlib
@@ -23,16 +26,21 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 from typing import Any
 
 
 STATE_DIR_HOST = "/var/lib/nginx_install"
 MANIFEST_NAME = "manifest.json"
 TRANSACTION_NAME = "transaction.json"
+HOST_LOCK_NAME = ".host.lock"
 RECOVERY_NAME = "recovery.json"
 BACKUPS_DIR_NAME = "backups"
 RECOVERY_BACKUPS_DIR_NAME = "recovery_backups"
 FORMAT_VERSION = 1
+
+_HOST_LOCKS_GUARD = threading.Lock()
+_HOST_THREAD_LOCKS: dict[Path, threading.Lock] = {}
 
 _FORBIDDEN_PREFIX_ROOTS = frozenset({
     "/",
@@ -54,6 +62,7 @@ _FORBIDDEN_PREFIX_ROOTS = frozenset({
     "/var",
 })
 _VDSO_NAMES = frozenset({"linux-vdso.so.1", "linux-gate.so.1", "vdso64.so.1"})
+_DEBIAN_PKG_RE = re.compile(r"^[a-z0-9][a-z0-9+.-]*[a-z0-9+]$")
 _MMDB_LIB_RE = re.compile(r"^lib(?:64|/[^/]+)?/libmaxminddb[^/]*$")
 _MMDB_PC_RE = re.compile(r"^lib(?:64|/[^/]+)?/pkgconfig/libmaxminddb\.pc$")
 _MMDB_MAN1_RE = re.compile(r"^share/man/man1/mmdblookup\.1[^/]*$")
@@ -96,10 +105,26 @@ def _validate_abs_host_path(host_path: str) -> str:
     return os.path.normpath(host_path)
 
 
+def _validate_package_name(pkg: str) -> str:
+    cleaned = pkg.strip()
+    if (
+        not cleaned
+        or not _DEBIAN_PKG_RE.match(cleaned)
+        or ".." in cleaned
+        or cleaned.endswith(".deb")
+        or "/" in cleaned
+        or "\\" in cleaned
+    ):
+        raise HostError(f"Invalid package name: {pkg!r}")
+    return cleaned
+
+
 def _resolve_on_root(root_dir: Path, host_path: str) -> Path:
     norm = _validate_abs_host_path(host_path)
     if root_dir == Path("/"):
         return Path(norm)
+    if root_dir.is_symlink():
+        raise HostError(f"Refusing symlinked root_dir: {root_dir}")
     resolved_root = root_dir.resolve()
     rel = norm.lstrip("/")
     target = resolved_root / rel
@@ -112,11 +137,253 @@ def _resolve_on_root(root_dir: Path, host_path: str) -> Path:
     return target
 
 
+def _dir_open_flags() -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    return flags
+
+
+def _open_root_dir_fd(root_dir: Path, *, create_missing: bool) -> int:
+    if root_dir == Path("/"):
+        return os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    if root_dir.is_symlink():
+        raise HostError(f"Refusing symlinked root_dir: {root_dir}")
+    if create_missing and not root_dir.exists():
+        root_dir.mkdir(parents=True, exist_ok=True)
+    resolved_root = root_dir.resolve()
+    return os.open(resolved_root, _dir_open_flags())
+
+
+def _open_dest_dir_fd(
+    root_dir: Path,
+    host_dir: str,
+    *,
+    create_missing: bool = False,
+    staged_policy: dict[str, Any] | None = None,
+    final_dest: str | None = None,
+) -> tuple[int, list[str]]:
+    """Walk host_dir below root_dir using O_DIRECTORY|O_NOFOLLOW on every component.
+
+    Refuses any symlinked parent directory component (except Debian/Ubuntu's root-owned
+    /usr/local/man -> share/man on live '/' when Perl man3 installation is permitted).
+    """
+    norm_dir = _validate_abs_host_path(host_dir)
+    dir_flags = _dir_open_flags()
+    cur_fd = _open_root_dir_fd(root_dir, create_missing=create_missing)
+    parts = [p for p in norm_dir.lstrip("/").split("/") if p]
+    cur_host = ""
+    newly_created: list[str] = []
+
+    try:
+        for part in parts:
+            cur_host = f"{cur_host}/{part}"
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                    newly_created.append(cur_host)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    try:
+                        st = os.lstat(part, dir_fd=cur_fd)
+                        if stat.S_ISLNK(st.st_mode):
+                            raise HostError(
+                                f"Refusing to traverse symlinked parent directory {cur_host!r} "
+                                f"for destination {final_dest or norm_dir!r}"
+                            ) from exc
+                    except OSError:
+                        pass
+                    raise HostError(
+                        f"Destination parent component {cur_host!r} is not a directory: {exc}"
+                    ) from exc
+            except OSError as exc:
+                try:
+                    st = os.lstat(part, dir_fd=cur_fd)
+                except OSError:
+                    raise HostError(
+                        f"Cannot access destination parent directory {cur_host!r}: {exc}"
+                    ) from exc
+
+                if stat.S_ISLNK(st.st_mode):
+                    # Narrow FHS exception on live Debian/Ubuntu: root-owned /usr/local/man -> share/man
+                    if (
+                        root_dir == Path("/")
+                        and cur_host == "/usr/local/man"
+                        and st.st_uid == 0
+                        and staged_policy is not None
+                        and staged_policy.get("allow_perl_module")
+                        and final_dest is not None
+                        and final_dest.startswith("/usr/local/man/")
+                    ):
+                        link_target = os.readlink(part, dir_fd=cur_fd)
+                        resolved_man = os.path.normpath(
+                            os.path.join("/usr/local", link_target)
+                        )
+                        if resolved_man == "/usr/local/share/man":
+                            rem_dest = final_dest[len("/usr/local/man/") :]
+                            _resolve_staged_entry_policy(
+                                f"/usr/local/share/man/{rem_dest}",
+                                "file",
+                                staged_policy,
+                            )
+                            share_fd = os.open("share", dir_flags, dir_fd=cur_fd)
+                            try:
+                                next_fd = os.open("man", dir_flags, dir_fd=share_fd)
+                            finally:
+                                os.close(share_fd)
+                            os.close(cur_fd)
+                            cur_fd = next_fd
+                            cur_host = "/usr/local/share/man"
+                            continue
+
+                    raise HostError(
+                        f"Refusing to traverse symlinked parent directory {cur_host!r} "
+                        f"for destination {final_dest or norm_dir!r}"
+                    ) from exc
+
+                raise HostError(
+                    f"Destination parent component {cur_host!r} is not a directory: {exc}"
+                ) from exc
+
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+    return cur_fd, newly_created
+
+
+def _validate_dest_parent_no_symlinks(
+    root_dir: Path,
+    host_path: str,
+    *,
+    is_dir: bool = False,
+    staged_policy: dict[str, Any] | None = None,
+) -> None:
+    """Validate that no existing parent directory component along host_path is a symlink."""
+    norm = _validate_abs_host_path(host_path)
+    dir_to_check = norm if is_dir else os.path.dirname(norm)
+    if root_dir != Path("/") and not root_dir.exists():
+        return
+    try:
+        fd, _ = _open_dest_dir_fd(
+            root_dir,
+            dir_to_check,
+            create_missing=False,
+            staged_policy=staged_policy,
+            final_dest=norm,
+        )
+    except FileNotFoundError:
+        return
+    os.close(fd)
+
+
+def _get_host_thread_lock(state_dir: Path) -> threading.Lock:
+    resolved = state_dir.resolve()
+    with _HOST_LOCKS_GUARD:
+        lock = _HOST_THREAD_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _HOST_THREAD_LOCKS[resolved] = lock
+        return lock
+
+
+@contextmanager
+def _host_state_lock(state_dir: Path) -> Iterator[None]:
+    """Serialize host deploy/uninstall transactions across threads and processes."""
+    resolved = state_dir.resolve()
+    tlock = _get_host_thread_lock(resolved)
+    with tlock:
+        lock_path = resolved / HOST_LOCK_NAME
+        if lock_path.is_symlink():
+            raise HostError(f"Refusing symlinked host lock file: {lock_path}")
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+        except OSError as exc:
+            raise HostError(f"Unable to open host transaction lock {lock_path}: {exc}") from exc
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
 def _ensure_state_dir(root_dir: Path) -> Path:
-    sdir = _resolve_on_root(root_dir, STATE_DIR_HOST)
-    sdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(sdir, 0o700)
-    return sdir
+    fd, _ = _open_dest_dir_fd(root_dir, STATE_DIR_HOST, create_missing=True)
+    try:
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return _resolve_on_root(root_dir, STATE_DIR_HOST)
+
+
+def _write_file_atomic_in_dir_fd(
+    parent_fd: int,
+    filename: str,
+    data: bytes,
+    mode: int,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+    allow_special_bits: bool = False,
+) -> None:
+    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
+    clean_mode = (mode & 0o7777) if allow_special_bits else (mode & 0o777)
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+        clean_mode & 0o777,
+        dir_fd=parent_fd,
+    )
+    try:
+        os.fchmod(fd, clean_mode)
+        if uid is not None and gid is not None and os.geteuid() == 0:
+            os.fchown(fd, uid, gid)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _write_symlink_atomic_in_dir_fd(
+    parent_fd: int,
+    filename: str,
+    link_target: str,
+) -> None:
+    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
+    try:
+        os.symlink(link_target, tmp_name, dir_fd=parent_fd)
+        os.replace(tmp_name, filename, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    except Exception:
+        try:
+            os.unlink(tmp_name, dir_fd=parent_fd)
+        except OSError:
+            pass
+        raise
 
 
 def _write_file_atomic(
@@ -129,34 +396,140 @@ def _write_file_atomic(
     allow_special_bits: bool = False,
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest.parent / f".{dest.name}.{secrets.token_hex(6)}.tmp"
-    clean_mode = (mode & 0o7777) if allow_special_bits else (mode & 0o777)
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, clean_mode & 0o777)
+    parent_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        os.fchmod(fd, clean_mode)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        if uid is not None and gid is not None and os.geteuid() == 0:
-            os.chown(tmp_path, uid, gid)
-        os.replace(tmp_path, dest)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+        _write_file_atomic_in_dir_fd(
+            parent_fd,
+            dest.name,
+            data,
+            mode,
+            uid=uid,
+            gid=gid,
+            allow_special_bits=allow_special_bits,
+        )
+    finally:
+        os.close(parent_fd)
 
 
-def _write_symlink_atomic(dest: Path, link_target: str) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest.parent / f".{dest.name}.{secrets.token_hex(6)}.tmp"
+def _write_dest_file_atomic(
+    root_dir: Path,
+    host_path: str,
+    data: bytes,
+    mode: int,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+    allow_special_bits: bool = False,
+    staged_policy: dict[str, Any] | None = None,
+    created_dirs: list[str] | None = None,
+) -> None:
+    norm = _validate_abs_host_path(host_path)
+    parent_fd, newly_created = _open_dest_dir_fd(
+        root_dir,
+        os.path.dirname(norm),
+        create_missing=True,
+        staged_policy=staged_policy,
+        final_dest=norm,
+    )
     try:
-        os.symlink(link_target, tmp_path)
-        os.replace(tmp_path, dest)
-    except Exception:
-        if tmp_path.is_symlink() or tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise
+        if created_dirs is not None:
+            seen = set(created_dirs)
+            for d in newly_created:
+                if d not in seen:
+                    created_dirs.append(d)
+                    seen.add(d)
+        _write_file_atomic_in_dir_fd(
+            parent_fd,
+            os.path.basename(norm),
+            data,
+            mode,
+            uid=uid,
+            gid=gid,
+            allow_special_bits=allow_special_bits,
+        )
+    finally:
+        os.close(parent_fd)
+
+
+def _write_dest_symlink_atomic(
+    root_dir: Path,
+    host_path: str,
+    link_target: str,
+    *,
+    staged_policy: dict[str, Any] | None = None,
+    created_dirs: list[str] | None = None,
+) -> None:
+    norm = _validate_abs_host_path(host_path)
+    parent_fd, newly_created = _open_dest_dir_fd(
+        root_dir,
+        os.path.dirname(norm),
+        create_missing=True,
+        staged_policy=staged_policy,
+        final_dest=norm,
+    )
+    try:
+        if created_dirs is not None:
+            seen = set(created_dirs)
+            for d in newly_created:
+                if d not in seen:
+                    created_dirs.append(d)
+                    seen.add(d)
+        _write_symlink_atomic_in_dir_fd(
+            parent_fd,
+            os.path.basename(norm),
+            link_target,
+        )
+    finally:
+        os.close(parent_fd)
+
+
+def _unlink_dest_path(root_dir: Path, host_path: str) -> bool:
+    norm = _validate_abs_host_path(host_path)
+    try:
+        parent_fd, _ = _open_dest_dir_fd(
+            root_dir,
+            os.path.dirname(norm),
+            create_missing=False,
+            final_dest=norm,
+        )
+    except FileNotFoundError:
+        return False
+    try:
+        try:
+            os.unlink(os.path.basename(norm), dir_fd=parent_fd)
+            return True
+        except FileNotFoundError:
+            return False
+    finally:
+        os.close(parent_fd)
+
+
+def _rmdir_dest_dir_if_empty(root_dir: Path, host_dir: str) -> None:
+    norm = _validate_abs_host_path(host_dir)
+    if norm == "/":
+        return
+    try:
+        parent_fd, _ = _open_dest_dir_fd(
+            root_dir,
+            os.path.dirname(norm),
+            create_missing=False,
+            final_dest=norm,
+        )
+    except (FileNotFoundError, HostError):
+        return
+    try:
+        name = os.path.basename(norm)
+        try:
+            st = os.lstat(name, dir_fd=parent_fd)
+        except OSError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            try:
+                os.rmdir(name, dir_fd=parent_fd)
+            except OSError:
+                pass
+    finally:
+        os.close(parent_fd)
 
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
@@ -165,6 +538,8 @@ def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink():
+        raise HostError(f"Refusing symlinked JSON state file: {path}")
     if not path.is_file():
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -182,7 +557,7 @@ def _collect_missing_dirs(root_dir: Path, host_dirs: list[str]) -> list[str]:
         cursor = norm
         while cursor and cursor != "/":
             fs_path = _resolve_on_root(root_dir, cursor)
-            if fs_path.exists():
+            if fs_path.exists() or fs_path.is_symlink():
                 break
             parts_to_create.append(cursor)
             parent = os.path.dirname(cursor)
@@ -200,14 +575,22 @@ def _ensure_dirs_tracked(
     root_dir: Path,
     host_dirs: list[str],
     created_dirs: list[str],
+    *,
+    staged_policy: dict[str, Any] | None = None,
 ) -> None:
     seen = set(created_dirs)
-    for d in _collect_missing_dirs(root_dir, host_dirs):
-        fs_d = _resolve_on_root(root_dir, d)
-        fs_d.mkdir(exist_ok=True)
-        if d not in seen:
-            created_dirs.append(d)
-            seen.add(d)
+    for raw_dir in host_dirs:
+        fd, newly_created = _open_dest_dir_fd(
+            root_dir,
+            raw_dir,
+            create_missing=True,
+            staged_policy=staged_policy,
+        )
+        os.close(fd)
+        for d in newly_created:
+            if d not in seen:
+                created_dirs.append(d)
+                seen.add(d)
 
 
 def _backup_existing_path(
@@ -250,7 +633,8 @@ def _backup_existing_path(
 
 
 def _restore_from_backup(
-    fs_target: Path,
+    root_dir: Path,
+    host_path: str,
     backups_dir: Path,
     backup_rel: str,
     backup_meta: dict[str, Any],
@@ -258,7 +642,7 @@ def _restore_from_backup(
     kind = backup_meta.get("kind")
     if kind == "symlink":
         link_target = str(backup_meta["link_target"])
-        _write_symlink_atomic(fs_target, link_target)
+        _write_dest_symlink_atomic(root_dir, host_path, link_target)
         return
     if kind == "file":
         backup_file = backups_dir / backup_rel
@@ -271,8 +655,9 @@ def _restore_from_backup(
         mode = int(backup_meta.get("mode", 0o644))
         uid = int(backup_meta["uid"]) if "uid" in backup_meta else None
         gid = int(backup_meta["gid"]) if "gid" in backup_meta else None
-        _write_file_atomic(
-            fs_target,
+        _write_dest_file_atomic(
+            root_dir,
+            host_path,
             raw,
             mode,
             uid=uid,
@@ -283,25 +668,46 @@ def _restore_from_backup(
     raise HostError(f"Unknown backup kind {kind!r}")
 
 
-def _matches_installed(fs_target: Path, entry: dict[str, Any]) -> bool:
+def _matches_installed(
+    fs_target: Path,
+    entry: dict[str, Any],
+    *,
+    check_owner: bool = False,
+) -> bool:
     if not fs_target.exists() and not fs_target.is_symlink():
         return True
     kind = entry.get("kind")
     if kind == "symlink":
         return fs_target.is_symlink() and os.readlink(fs_target) == entry.get("link_target")
     if kind == "file":
-        if not fs_target.is_file() or fs_target.is_symlink():
+        try:
+            st = os.lstat(fs_target)
+        except OSError:
             return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if "mode" in entry and stat.S_IMODE(st.st_mode) != (int(entry["mode"]) & 0o7777):
+            return False
+        if check_owner:
+            if "uid" in entry and st.st_uid != int(entry["uid"]):
+                return False
+            if "gid" in entry and st.st_gid != int(entry["gid"]):
+                return False
         actual = _sha256_file(fs_target)
         expected = str(entry.get("sha256", ""))
         return hmac.compare_digest(actual, expected)
     return False
 
 
-def _matches_existing_backup(fs_target: Path, backup_meta: dict[str, Any]) -> bool:
+def _matches_existing_backup(
+    fs_target: Path,
+    backup_meta: dict[str, Any],
+    *,
+    check_owner: bool = False,
+) -> bool:
     if not fs_target.exists() and not fs_target.is_symlink():
         return False
-    return _matches_installed(fs_target, backup_meta)
+    return _matches_installed(fs_target, backup_meta, check_owner=check_owner)
 
 
 def _record_recovery_entry(
@@ -508,11 +914,7 @@ def _open_stage_parent_dir_fd(stage_root: Path, rel_parts: tuple[str, ...]) -> t
         raise HostError("Staged relative path must not be empty")
     if stage_root.is_symlink():
         raise HostError(f"Refusing to read from symlinked stage_dir: {stage_root}")
-    dir_flags = os.O_RDONLY
-    if hasattr(os, "O_DIRECTORY"):
-        dir_flags |= os.O_DIRECTORY
-    if hasattr(os, "O_NOFOLLOW"):
-        dir_flags |= os.O_NOFOLLOW
+    dir_flags = _dir_open_flags()
 
     try:
         cur_fd = os.open(stage_root, dir_flags)
@@ -847,7 +1249,6 @@ def _collect_available_sonames(
         *_parse_ld_so_conf_dirs(root_dir),
         *extra_rpath_dirs,
     ]
-    # Add multiarch directories under /lib and /usr/lib
     for base in ("/lib", "/usr/lib"):
         fs_base = _resolve_on_root(root_dir, base)
         if fs_base.is_dir():
@@ -968,45 +1369,46 @@ def _rollback_transaction(
 ) -> tuple[list[str], list[str]]:
     restored: list[str] = []
     removed: list[str] = []
+    check_owner = root_dir == Path("/") and os.geteuid() == 0
 
     targets = tx.get("targets") or {}
     if isinstance(targets, dict):
         for host_path, tinfo in sorted(targets.items()):
             if not isinstance(tinfo, dict):
                 continue
-            fs_target = _resolve_on_root(root_dir, str(host_path))
+            norm_path = _validate_abs_host_path(str(host_path))
+            fs_target = _resolve_on_root(root_dir, norm_path)
             if tinfo.get("existed_before"):
                 backup_rel = tinfo.get("tx_backup_rel")
                 backup_meta = tinfo.get("tx_backup_meta")
                 if not backup_rel or not isinstance(backup_meta, dict):
                     raise HostError(
-                        f"Transaction recovery record for {host_path} is missing backup metadata"
+                        f"Transaction recovery record for {norm_path} is missing backup metadata"
                     )
-                if not _matches_existing_backup(fs_target, backup_meta):
-                    _restore_from_backup(fs_target, backups_dir, str(backup_rel), backup_meta)
-                    restored.append(str(host_path))
+                if not _matches_existing_backup(
+                    fs_target, backup_meta, check_owner=check_owner
+                ):
+                    _restore_from_backup(
+                        root_dir, norm_path, backups_dir, str(backup_rel), backup_meta
+                    )
+                    restored.append(norm_path)
             else:
-                if fs_target.exists() or fs_target.is_symlink():
-                    fs_target.unlink()
-                    removed.append(str(host_path))
+                if _unlink_dest_path(root_dir, norm_path):
+                    removed.append(norm_path)
 
     for log_path in tx.get("planned_created_logs") or []:
-        fs_log = _resolve_on_root(root_dir, str(log_path))
+        norm_log = _validate_abs_host_path(str(log_path))
+        fs_log = _resolve_on_root(root_dir, norm_log)
         if fs_log.is_file() and not fs_log.is_symlink():
             try:
                 if fs_log.stat().st_size == 0:
-                    fs_log.unlink()
+                    _unlink_dest_path(root_dir, norm_log)
             except OSError:
                 pass
 
     planned_dirs = [str(d) for d in (tx.get("planned_created_dirs") or [])]
     for host_dir in sorted(set(planned_dirs), key=lambda p: len(Path(p).parts), reverse=True):
-        fs_dir = _resolve_on_root(root_dir, host_dir)
-        if fs_dir.is_dir() and not fs_dir.is_symlink():
-            try:
-                fs_dir.rmdir()
-            except OSError:
-                pass
+        _rmdir_dest_dir_if_empty(root_dir, host_dir)
 
     return restored, removed
 
@@ -1025,7 +1427,6 @@ def _recover_pending_transaction(
     manifest = _read_json_if_exists(manifest_path)
     tx_install_id = str(tx.get("install_id", ""))
     if manifest is not None and str(manifest.get("install_id", "")) == tx_install_id:
-        # Manifest commit already succeeded before interruption; just finalize cleanup.
         _cleanup_unreferenced_tx_backups(backups_dir, tx_install_id, manifest)
         tx_path.unlink(missing_ok=True)
         return None
@@ -1072,10 +1473,12 @@ def _is_non_systemd_error(stderr: str) -> bool:
     )
 
 
-def _systemctl_bin(payload: dict[str, Any]) -> str | None:
-    custom = payload.get("systemctl_bin")
-    if custom:
-        return str(custom)
+def _systemctl_bin(payload: dict[str, Any], root_dir: Path) -> str | None:
+    if "systemctl_bin" in payload:
+        custom = payload.get("systemctl_bin")
+        return str(custom) if custom else None
+    if root_dir != Path("/"):
+        return None
     return shutil.which("systemctl")
 
 
@@ -1153,6 +1556,7 @@ def _run_ldconfig_with_recovery(
     tx_targets: dict[str, dict[str, Any]],
     backups_dir: Path,
     install_id: str,
+    created_dirs: list[str],
 ) -> None:
     if not ldconfig_bin:
         return
@@ -1161,6 +1565,7 @@ def _run_ldconfig_with_recovery(
         return
 
     local_conf_host = "/etc/ld.so.conf.d/local.conf"
+    _validate_dest_parent_no_symlinks(root_dir, local_conf_host)
     fs_conf = _resolve_on_root(root_dir, local_conf_host)
     existing_text = fs_conf.read_text(encoding="utf-8") if fs_conf.is_file() else ""
     lines = [line.strip() for line in existing_text.splitlines()]
@@ -1182,7 +1587,13 @@ def _run_ldconfig_with_recovery(
             new_text += "\n"
         new_text += "/usr/local/lib\n"
         new_bytes = new_text.encode("utf-8")
-        _write_file_atomic(fs_conf, new_bytes, 0o644)
+        _write_dest_file_atomic(
+            root_dir,
+            local_conf_host,
+            new_bytes,
+            0o644,
+            created_dirs=created_dirs,
+        )
         manifest_files[local_conf_host] = {
             "kind": "file",
             "sha256": hashlib.sha256(new_bytes).hexdigest(),
@@ -1200,9 +1611,23 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
     manifest_path = state_dir / MANIFEST_NAME
     tx_path = state_dir / TRANSACTION_NAME
     backups_dir = state_dir / BACKUPS_DIR_NAME
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(backups_dir, 0o700)
 
+    with _host_state_lock(state_dir):
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(backups_dir, 0o700)
+        return _handle_deploy_locked(
+            payload, root_dir, state_dir, manifest_path, tx_path, backups_dir
+        )
+
+
+def _handle_deploy_locked(
+    payload: dict[str, Any],
+    root_dir: Path,
+    state_dir: Path,
+    manifest_path: Path,
+    tx_path: Path,
+    backups_dir: Path,
+) -> dict[str, Any]:
     # 0. Roll back or finalize any previously interrupted transaction BEFORE accepting a new deploy.
     _recover_pending_transaction(root_dir, state_dir, manifest_path, backups_dir)
 
@@ -1242,6 +1667,9 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             if kind not in ("file", "symlink"):
                 raise HostError(f"Unknown staged item kind {kind!r} for {host_path}")
             derived_mode = _resolve_staged_entry_policy(norm, kind, staged_policy)
+            _validate_dest_parent_no_symlinks(
+                root_dir, norm, staged_policy=staged_policy
+            )
             if kind == "file":
                 raw_bytes = _read_staged_file_verified(
                     stage_root, norm, str(item.get("sha256", ""))
@@ -1270,6 +1698,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
     verified_extras: list[dict[str, Any]] = []
     for ef in extra_files:
         dest = _validate_abs_host_path(str(ef["dest"]))
+        _validate_dest_parent_no_symlinks(root_dir, dest)
         mode = int(ef.get("mode", 0o644))
         if mode & 0o7002:
             raise HostError(
@@ -1292,12 +1721,25 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    ensure_dirs: list[str] = [str(d) for d in (payload.get("ensure_dirs") or [])]
+    for d in ensure_dirs:
+        _validate_dest_parent_no_symlinks(root_dir, d, is_dir=True)
+
+    log_files_norm: list[str] = [
+        _validate_abs_host_path(str(raw_log)) for raw_log in (payload.get("log_files") or [])
+    ]
+    for norm_log in log_files_norm:
+        _validate_dest_parent_no_symlinks(root_dir, norm_log)
+
+    if payload.get("run_ldconfig"):
+        _validate_dest_parent_no_symlinks(root_dir, "/etc/ld.so.conf.d/local.conf")
+
     # 2. Capture prior service state only on initial installation.
     unit_name = str(payload.get("unit_name", "nginx.service"))
     unit_path = _validate_abs_host_path(
         str(payload.get("unit_path", "/etc/systemd/system/nginx.service"))
     )
-    systemctl = _systemctl_bin(payload)
+    systemctl = _systemctl_bin(payload, root_dir)
     if prev_manifest and isinstance(prev_manifest.get("service"), dict):
         service_state = dict(prev_manifest["service"])
     else:
@@ -1305,10 +1747,6 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
 
     service_user = str(payload.get("service_user", "www-data"))
     service_group = str(payload.get("service_group", "www-data"))
-    ensure_dirs: list[str] = [str(d) for d in (payload.get("ensure_dirs") or [])]
-    log_files_norm: list[str] = [
-        _validate_abs_host_path(str(raw_log)) for raw_log in (payload.get("log_files") or [])
-    ]
     preserve_existing_set = {
         _validate_abs_host_path(str(p)) for p in (payload.get("preserve_existing") or [])
     }
@@ -1337,7 +1775,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             return False
         if norm not in prev_files:
             return True
-        # Compare managed config against the previous installed digest before replacing.
+        # Compare managed config content AND mode against previous installed record.
         return not _matches_installed(fs_target, prev_files[norm])
 
     # 3. Plan all host mutations, create pre-transaction backups, and persist recovery journal
@@ -1425,7 +1863,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             _ensure_service_account(service_user, service_group, root_dir)
 
         # 5. Ensure directories exist and track newly created ones.
-        _ensure_dirs_tracked(root_dir, ensure_dirs, created_dirs)
+        _ensure_dirs_tracked(root_dir, ensure_dirs, created_dirs, staged_policy=staged_policy)
 
         def _install_one(
             host_path: str,
@@ -1436,6 +1874,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             mode: int,
             owner: str | None = None,
             group: str | None = None,
+            use_staged_policy: bool = False,
         ) -> None:
             norm = _validate_abs_host_path(host_path)
             fs_target = _resolve_on_root(root_dir, norm)
@@ -1445,8 +1884,6 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                 if norm in prev_files:
                     new_files[norm] = dict(prev_files[norm])
                 return
-
-            _ensure_dirs_tracked(root_dir, [os.path.dirname(norm)], created_dirs)
 
             backup_rel: str | None = None
             backup_meta: dict[str, Any] | None = None
@@ -1461,9 +1898,16 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                     fs_target, norm, backups_dir, install_id
                 )
 
+            policy_arg = staged_policy if use_staged_policy else None
             if kind == "symlink":
                 assert link_target is not None
-                _write_symlink_atomic(fs_target, link_target)
+                _write_dest_symlink_atomic(
+                    root_dir,
+                    norm,
+                    link_target,
+                    staged_policy=policy_arg,
+                    created_dirs=created_dirs,
+                )
                 new_files[norm] = {
                     "kind": "symlink",
                     "link_target": link_target,
@@ -1475,7 +1919,16 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             else:
                 assert data is not None
                 uid, gid = _resolve_uid_gid(owner, group, root_dir)
-                _write_file_atomic(fs_target, data, mode & 0o777, uid=uid, gid=gid)
+                _write_dest_file_atomic(
+                    root_dir,
+                    norm,
+                    data,
+                    mode & 0o777,
+                    uid=uid,
+                    gid=gid,
+                    staged_policy=policy_arg,
+                    created_dirs=created_dirs,
+                )
                 new_files[norm] = {
                     "kind": "file",
                     "sha256": hashlib.sha256(data).hexdigest(),
@@ -1494,6 +1947,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                     data=None,
                     link_target=str(item["link_target"]),
                     mode=0o777,
+                    use_staged_policy=True,
                 )
             else:
                 _install_one(
@@ -1502,6 +1956,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                     data=item["data"],
                     link_target=None,
                     mode=int(item["mode"]),
+                    use_staged_policy=True,
                 )
 
         # 7. Deploy verified extra files (unit file, GeoIP.conf, cron, databases, etc.).
@@ -1514,6 +1969,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                 mode=int(ef_item["mode"]),
                 owner=ef_item["owner"],
                 group=ef_item["group"],
+                use_staged_policy=False,
             )
 
         # 8. Clean up obsolete managed files from previous install (reinstall case).
@@ -1526,9 +1982,11 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
             backup_meta = old_entry.get("backup_meta")
             if _matches_installed(fs_old, old_entry):
                 if backup_rel and backup_meta:
-                    _restore_from_backup(fs_old, backups_dir, backup_rel, backup_meta)
-                elif fs_old.exists() or fs_old.is_symlink():
-                    fs_old.unlink()
+                    _restore_from_backup(
+                        root_dir, old_path, backups_dir, backup_rel, backup_meta
+                    )
+                else:
+                    _unlink_dest_path(root_dir, old_path)
             elif backup_rel and backup_meta:
                 rec = _record_recovery_entry(
                     state_dir,
@@ -1540,16 +1998,35 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                 )
                 recovery_records.append(rec)
 
-        # 9. Ensure log files exist without truncating existing logs.
+        # 9. Ensure log files exist without truncating existing logs (and never follow symlinks).
         log_uid, log_gid = _resolve_uid_gid(service_user, service_group, root_dir)
         for norm_log in log_files_norm:
-            _ensure_dirs_tracked(root_dir, [os.path.dirname(norm_log)], created_dirs)
-            fs_log = _resolve_on_root(root_dir, norm_log)
-            if not fs_log.exists():
-                fd = os.open(fs_log, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
-                os.close(fd)
-            if log_uid is not None and log_gid is not None and os.geteuid() == 0:
-                os.chown(fs_log, log_uid, log_gid)
+            parent_fd, newly_created = _open_dest_dir_fd(
+                root_dir, os.path.dirname(norm_log), create_missing=True, final_dest=norm_log
+            )
+            try:
+                seen_dirs = set(created_dirs)
+                for d in newly_created:
+                    if d not in seen_dirs:
+                        created_dirs.append(d)
+                        seen_dirs.add(d)
+                log_name = os.path.basename(norm_log)
+                open_flags = os.O_WRONLY | os.O_CREAT
+                if hasattr(os, "O_NOFOLLOW"):
+                    open_flags |= os.O_NOFOLLOW
+                try:
+                    log_fd = os.open(log_name, open_flags, 0o640, dir_fd=parent_fd)
+                except OSError as exc:
+                    raise HostError(
+                        f"Refusing to open unsafe or symlinked log file {norm_log!r}: {exc}"
+                    ) from exc
+                try:
+                    if log_uid is not None and log_gid is not None and os.geteuid() == 0:
+                        os.fchown(log_fd, log_uid, log_gid)
+                finally:
+                    os.close(log_fd)
+            finally:
+                os.close(parent_fd)
 
         # 10. Run ldconfig if needed (with recovery adding /usr/local/lib cleanly).
         if payload.get("run_ldconfig"):
@@ -1564,6 +2041,7 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
                 tx_targets,
                 backups_dir,
                 install_id,
+                created_dirs,
             )
 
         # 11. Save manifest atomically with mode 0600 (commit point).
@@ -1624,15 +2102,34 @@ def handle_deploy(payload: dict[str, Any]) -> dict[str, Any]:
 
 def handle_uninstall(payload: dict[str, Any]) -> dict[str, Any]:
     root_dir = Path(payload.get("root_dir", "/"))
+    _validate_dest_parent_no_symlinks(root_dir, STATE_DIR_HOST, is_dir=True)
     state_dir = _resolve_on_root(root_dir, STATE_DIR_HOST)
+    if state_dir.is_symlink():
+        raise HostError(f"Refusing symlinked host state directory: {state_dir}")
+    if not state_dir.is_dir():
+        return {
+            "status": "no_manifest",
+            "removed": [],
+            "restored": [],
+            "preserved_modified": [],
+            "recovery_records": [],
+        }
+
+    with _host_state_lock(state_dir):
+        return _handle_uninstall_locked(payload, root_dir, state_dir)
+
+
+def _handle_uninstall_locked(
+    payload: dict[str, Any],
+    root_dir: Path,
+    state_dir: Path,
+) -> dict[str, Any]:
     manifest_path = state_dir / MANIFEST_NAME
     backups_dir = state_dir / BACKUPS_DIR_NAME
 
-    tx_recovery: dict[str, Any] | None = None
-    if state_dir.is_dir():
-        tx_recovery = _recover_pending_transaction(
-            root_dir, state_dir, manifest_path, backups_dir
-        )
+    tx_recovery = _recover_pending_transaction(
+        root_dir, state_dir, manifest_path, backups_dir
+    )
 
     manifest = _read_json_if_exists(manifest_path)
     if manifest is None:
@@ -1653,7 +2150,7 @@ def handle_uninstall(payload: dict[str, Any]) -> dict[str, Any]:
             "recovery_records": [],
         }
 
-    systemctl = _systemctl_bin(payload)
+    systemctl = _systemctl_bin(payload, root_dir)
     service = manifest.get("service") or {}
     unit_name = str(service.get("unit_name", "nginx.service"))
     unit_path = str(service.get("unit_path", "/etc/systemd/system/nginx.service"))
@@ -1690,11 +2187,12 @@ def handle_uninstall(payload: dict[str, Any]) -> dict[str, Any]:
 
         if _matches_installed(fs_target, entry):
             if backup_rel and backup_meta:
-                _restore_from_backup(fs_target, backups_dir, str(backup_rel), backup_meta)
+                _restore_from_backup(
+                    root_dir, host_path, backups_dir, str(backup_rel), backup_meta
+                )
                 restored.append(host_path)
             else:
-                if fs_target.exists() or fs_target.is_symlink():
-                    fs_target.unlink()
+                _unlink_dest_path(root_dir, host_path)
                 removed.append(host_path)
         else:
             preserved_modified.append(host_path)
@@ -1712,12 +2210,7 @@ def handle_uninstall(payload: dict[str, Any]) -> dict[str, Any]:
     # 2. Remove empty directories created by nginx_install (reverse depth order).
     created_dirs = [str(d) for d in (manifest.get("created_dirs") or [])]
     for host_dir in sorted(set(created_dirs), key=lambda p: len(Path(p).parts), reverse=True):
-        fs_dir = _resolve_on_root(root_dir, host_dir)
-        if fs_dir.is_dir() and not fs_dir.is_symlink():
-            try:
-                fs_dir.rmdir()
-            except OSError:
-                pass
+        _rmdir_dest_dir_if_empty(root_dir, host_dir)
 
     # 3. Refresh dynamic linker cache if we managed shared libraries.
     if manifest.get("run_ldconfig"):
@@ -1804,10 +2297,13 @@ def handle_reload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def handle_install_packages(payload: dict[str, Any]) -> dict[str, Any]:
-    packages = [str(p).strip() for p in (payload.get("packages") or []) if str(p).strip()]
-    for pkg in packages:
-        if pkg.startswith("-") or any(c in pkg for c in (" ", "\t", "\n", "\r", ";", "&", "|")):
-            raise HostError(f"Invalid package name: {pkg!r}")
+    raw_packages = payload.get("packages") or []
+    packages: list[str] = []
+    for raw_pkg in raw_packages:
+        pkg_str = str(raw_pkg).strip()
+        if not pkg_str:
+            continue
+        packages.append(_validate_package_name(pkg_str))
 
     if not packages:
         return {"status": "ok", "installed": [], "skipped": []}
