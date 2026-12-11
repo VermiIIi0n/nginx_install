@@ -36,8 +36,8 @@ BUILD_APT_PACKAGES: tuple[str, ...] = (
     "build-essential",
     "ca-certificates",
     "curl",
-    "libpcre3",
-    "libpcre3-dev",
+    "libpcre2-8-0",
+    "libpcre2-dev",
     "autoconf",
     "unzip",
     "automake",
@@ -691,7 +691,7 @@ class NginxInstaller(BuiltinInstaller):
         if not has_pcre_disabled and not any(
             p.startswith("libpcre") for p in recorded_lower
         ):
-            pkgs.append("libpcre3")
+            pkgs.append("libpcre2-8-0")
 
         has_geoip = any(
             opt in (

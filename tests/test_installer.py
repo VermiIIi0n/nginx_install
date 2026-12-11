@@ -2084,7 +2084,7 @@ def test_runtime_shared_libraries_recorded_and_checked_before_deploy(tmp_path: P
     ctx = Context(cfg, tmp_path, dry_run=True, verbose=False, quiet=True, user="nobody")
     runtime_pkgs = cfg.core.get_runtime_apt_packages(ctx)
     assert "libgeoip1" in runtime_pkgs
-    assert "libpcre3" in runtime_pkgs
+    assert "libpcre2-8-0" in runtime_pkgs
     assert "perl" in runtime_pkgs
     assert "libbrotli1" in runtime_pkgs
     # Clean up executor/handlers synchronously
