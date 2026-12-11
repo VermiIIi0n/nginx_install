@@ -219,22 +219,34 @@ def _open_dest_dir_fd(
                         root_dir == Path("/")
                         and cur_host == "/usr/local/man"
                         and st.st_uid == 0
-                        and staged_policy is not None
-                        and staged_policy.get("allow_perl_module")
                         and final_dest is not None
-                        and final_dest.startswith("/usr/local/man/")
+                        and (
+                            (
+                                staged_policy is not None
+                                and staged_policy.get("allow_perl_module")
+                                and final_dest.startswith("/usr/local/man/")
+                            )
+                            or (
+                                staged_policy is None
+                                and final_dest in (
+                                    "/usr/local/man/man3/nginx.3pm",
+                                    "/usr/local/man/man3",
+                                )
+                            )
+                        )
                     ):
                         link_target = os.readlink(part, dir_fd=cur_fd)
                         resolved_man = os.path.normpath(
                             os.path.join("/usr/local", link_target)
                         )
                         if resolved_man == "/usr/local/share/man":
-                            rem_dest = final_dest[len("/usr/local/man/") :]
-                            _resolve_staged_entry_policy(
-                                f"/usr/local/share/man/{rem_dest}",
-                                "file",
-                                staged_policy,
-                            )
+                            if staged_policy is not None:
+                                rem_dest = final_dest[len("/usr/local/man/") :]
+                                _resolve_staged_entry_policy(
+                                    f"/usr/local/share/man/{rem_dest}",
+                                    "file",
+                                    staged_policy,
+                                )
                             share_fd = os.open("share", dir_flags, dir_fd=cur_fd)
                             try:
                                 next_fd = os.open("man", dir_flags, dir_fd=share_fd)

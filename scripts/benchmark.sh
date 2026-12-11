@@ -2,7 +2,7 @@
 set -euo pipefail
 
 WRK_REPO="https://github.com/wg/wrk.git"
-WRK_COMMIT="a211dd5a7050b1f9e8a9870b955110608f633b16"
+WRK_COMMIT="a211dd5a7050b1f9e8a9870b95513060e72ac4a0"
 
 if [ ! -d "wrk" ]; then
     if ! command -v git >/dev/null 2>&1; then
