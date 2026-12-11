@@ -195,6 +195,8 @@ class Context:
             self.progress.start()
 
         self._executor = ThreadPoolExecutor(max_workers=16)
+        self._procs_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen[Any]] = set()
 
     def register_secret(self, secret: str) -> None:
         if secret:
@@ -306,6 +308,21 @@ class Context:
         if not self.quiet:
             print(*args, **kw)
 
+    def terminate_active_processes(self) -> None:
+        with self._procs_lock:
+            procs = list(self._active_procs)
+        for proc in procs:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except OSError:
+                pass
+
+    def stop_active_commands(self) -> None:
+        """Terminate any still-running background commands and wait for worker threads."""
+        self.terminate_active_processes()
+        self._executor.shutdown(wait=True)
+
     async def aclose(self) -> None:
         try:
             await self.client.aclose()
@@ -314,6 +331,7 @@ class Context:
                 self.progress.stop()
             except Exception:
                 pass
+            self._executor.shutdown(wait=False)
             for handler in list(self._log_handlers):
                 self.logger.removeHandler(handler)
                 try:
@@ -321,7 +339,6 @@ class Context:
                 except Exception:
                     pass
             self._log_handlers.clear()
-            self._executor.shutdown(wait=False)
 
     async def run_cmd(
         self,
@@ -484,56 +501,62 @@ class Context:
             env=proc_env,
             **popen_kw,
         )
+        with self._procs_lock:
+            self._active_procs.add(proc)
 
-        out_io = io.StringIO()
-        err_io = io.StringIO()
-        if proc.stdout is None or proc.stderr is None:
-            raise RuntimeError("subprocess stdout or stderr pipe is unavailable")
+        try:
+            out_io = io.StringIO()
+            err_io = io.StringIO()
+            if proc.stdout is None or proc.stderr is None:
+                raise RuntimeError("subprocess stdout or stderr pipe is unavailable")
 
-        def _drain_stream(stream: io.BufferedReader | Any, target: io.StringIO, mirror: bool) -> None:
-            line_buf = ""
-            try:
-                while True:
-                    chunk = stream.read(8192)
-                    if not chunk:
-                        break
-                    text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
-                    target.write(text)
-                    if mirror:
-                        line_buf += text
-                        if "\n" in line_buf:
-                            completed, line_buf = line_buf.rsplit("\n", 1)
-                            print(redact_text(completed + "\n", all_secrets), end="", flush=True)
-                if mirror and line_buf:
-                    print(redact_text(line_buf, all_secrets), end="", flush=True)
-            finally:
-                stream.close()
-
-        mirror_stdout = self.verbose and not self.quiet and mirror_output
-        t_out = threading.Thread(
-            target=_drain_stream, args=(proc.stdout, out_io, mirror_stdout), daemon=True
-        )
-        t_err = threading.Thread(
-            target=_drain_stream, args=(proc.stderr, err_io, False), daemon=True
-        )
-        t_out.start()
-        t_err.start()
-
-        if stdin_data is not None and proc.stdin is not None:
-            raw_in = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
-            try:
-                proc.stdin.write(raw_in)
-            except BrokenPipeError:
-                pass
-            finally:
+            def _drain_stream(stream: io.BufferedReader | Any, target: io.StringIO, mirror: bool) -> None:
+                line_buf = ""
                 try:
-                    proc.stdin.close()
+                    while True:
+                        chunk = stream.read(8192)
+                        if not chunk:
+                            break
+                        text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
+                        target.write(text)
+                        if mirror:
+                            line_buf += text
+                            if "\n" in line_buf:
+                                completed, line_buf = line_buf.rsplit("\n", 1)
+                                print(redact_text(completed + "\n", all_secrets), end="", flush=True)
+                    if mirror and line_buf:
+                        print(redact_text(line_buf, all_secrets), end="", flush=True)
+                finally:
+                    stream.close()
+
+            mirror_stdout = self.verbose and not self.quiet and mirror_output
+            t_out = threading.Thread(
+                target=_drain_stream, args=(proc.stdout, out_io, mirror_stdout), daemon=True
+            )
+            t_err = threading.Thread(
+                target=_drain_stream, args=(proc.stderr, err_io, False), daemon=True
+            )
+            t_out.start()
+            t_err.start()
+
+            if stdin_data is not None and proc.stdin is not None:
+                raw_in = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
+                try:
+                    proc.stdin.write(raw_in)
                 except BrokenPipeError:
                     pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except BrokenPipeError:
+                        pass
 
-        t_out.join()
-        t_err.join()
-        proc.wait()
+            t_out.join()
+            t_err.join()
+            proc.wait()
+        finally:
+            with self._procs_lock:
+                self._active_procs.discard(proc)
 
         return Result(
             proc.returncode,

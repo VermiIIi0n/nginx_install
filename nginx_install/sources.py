@@ -360,7 +360,7 @@ _VENDOR_KEYRING_FILES: dict[VendorKeyring, str] = {
 
 def get_vendor_keyring_bytes(vendor: VendorKeyring) -> bytes:
     filename = _VENDOR_KEYRING_FILES[vendor]
-    key_resource = resources.files("nginx_install").joinpath("keys", filename)
+    key_resource = resources.files("nginx_install").joinpath("keys").joinpath(filename)
     return key_resource.read_bytes()
 
 
@@ -406,14 +406,12 @@ def verify_pgp_signature(
                     str(keyring_asc),
                 ],
                 capture_output=True,
-                text=True,
                 stdin=subprocess.DEVNULL,
                 check=False,
             )
             if dearmor.returncode != 0:
-                raise RuntimeError(
-                    f"Failed to prepare PGP keyring: {dearmor.stderr.strip()}"
-                )
+                err_txt = dearmor.stderr.decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"Failed to prepare PGP keyring: {err_txt}")
         else:
             keyring_gpg.write_bytes(keyring_bytes)
 
@@ -447,18 +445,20 @@ def verify_pgp_signature(
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
             stdin=subprocess.DEVNULL,
             check=False,
         )
         if (
             proc.returncode != 0
-            or "[GNUPG:] VALIDSIG " not in proc.stdout
-            or "[GNUPG:] GOODSIG " not in proc.stdout
+            or b"[GNUPG:] VALIDSIG " not in proc.stdout
+            or b"[GNUPG:] GOODSIG " not in proc.stdout
         ):
+            diag = (
+                proc.stderr.decode("utf-8", errors="replace").strip()
+                or proc.stdout.decode("utf-8", errors="replace").strip()
+            )
             raise ValueError(
-                f"PGP signature verification failed for {archive_path.name}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
+                f"PGP signature verification failed for {archive_path.name}: {diag}"
             )
 
 

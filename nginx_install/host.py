@@ -1452,6 +1452,8 @@ def _run_argv(
         argv,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         stdin=subprocess.DEVNULL,
         env=env,
         check=False,

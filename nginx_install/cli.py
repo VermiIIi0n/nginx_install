@@ -661,6 +661,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     logger.debug("All extra installers in config: %s", all_installer_names)
     logger.info("Enabled extra installers: %s", enabled_installer_names)
 
+    remove_failed_gen = False
     try:
         if action == "clean":
             config.core.apply_flavor_constraints(ctx)
@@ -805,7 +806,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
             and action in ("prepare", "build", "install")
             and not args.no_build
         ):
-            workspace.remove_generation(active_gen.gen_id)
+            remove_failed_gen = True
         return 1
 
     except Exception as exc:
@@ -822,11 +823,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
             and action in ("prepare", "build", "install")
             and not args.no_build
         ):
-            workspace.remove_generation(active_gen.gen_id)
+            remove_failed_gen = True
         return 1
 
     finally:
+        if remove_failed_gen:
+            ctx.stop_active_commands()
         await ctx.aclose()
+        if remove_failed_gen and workspace is not None and active_gen is not None:
+            try:
+                workspace.remove_generation(active_gen.gen_id)
+            except OSError:
+                pass
         if op_lock is not None:
             op_lock.release()
         kept_ws = explicit_build_dir or retained_temp_ws

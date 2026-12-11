@@ -2723,3 +2723,33 @@ def test_reinstall_and_rollback_do_not_widen_permissions(
 
     assert orig_bin.read_bytes() == b"identical-nginx-binary"
     assert stat.S_IMODE(orig_bin.stat().st_mode) == 0o700
+
+
+def test_verify_pgp_signature_tolerates_non_utf8_status_notation_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = tmp_path / "openssl-3.5.10.tar.gz"
+    archive.write_bytes(b"tarball")
+    sig = tmp_path / "openssl-3.5.10.tar.gz.asc"
+    sig.write_bytes(b"sig")
+
+    fake_gpgv = tmp_path / "fake_gpgv.py"
+    fake_gpgv.write_text(
+        f"""#!{sys.executable}
+import sys
+sys.stdout.buffer.write(
+    b"[GNUPG:] NOTATION_NAME salt@notations.sequoia-pgp.org\\n"
+    b"[GNUPG:] NOTATION_DATA !\\xc5\\x09\\xe3\\xf8binarysalt\\n"
+    b"[GNUPG:] GOODSIG 1234 OpenSSL <openssl@openssl.org>\\n"
+    b"[GNUPG:] VALIDSIG ABCD 2026-12-10 1796860800 0 4 0 1 10 00 ABCD\\n"
+)
+sys.stdout.buffer.flush()
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    os.chmod(fake_gpgv, 0o755)
+
+    monkeypatch.setattr(shutil, "which", lambda name: str(fake_gpgv) if name == "gpgv" else None)
+    verify_pgp_signature(archive, sig, b"raw-binary-keyring")
+
