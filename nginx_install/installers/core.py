@@ -748,9 +748,15 @@ class NginxInstaller(BuiltinInstaller):
         return "pcre2"
 
     def get_build_apt_packages(self, ctx: Context) -> list[str]:
-        """Select build packages for the PCRE and NGINX versions."""
+        """Select build dependencies before module preparation runs in parallel."""
         pcre_pkgs = {"libpcre2-8-0", "libpcre2-dev", "libpcre3", "libpcre3-dev"}
         pkgs = [pkg for pkg in BUILD_APT_PACKAGES if pkg not in pcre_pkgs]
+        # libmaxminddb's configure script requires pkg-config on minimal hosts.
+        if any(
+            inst.enabled and inst.classname == "GeoIP2Installer"
+            for inst in ctx.cfg.installers
+        ):
+            pkgs.append("pkg-config")
         pcre_req = self._pcre_requirement(ctx.resolved_version)
         if pcre_req == "pcre1":
             pkgs.extend(["libpcre3", "libpcre3-dev"])

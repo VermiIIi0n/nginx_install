@@ -1,0 +1,66 @@
+name: Debian CI
+
+on:
+  workflow_call:
+  push:
+    branches: [master, dev]
+    paths:
+      - nginx_install/**
+      - tests/**
+      - scripts/**
+      - poetry.lock
+      - pyproject.toml
+      - .github/workflows/debian-test.yml
+  pull_request:
+    branches: [master]
+    paths:
+      - nginx_install/**
+      - tests/**
+      - scripts/**
+      - poetry.lock
+      - pyproject.toml
+      - .github/workflows/debian-test.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:latest
+    strategy:
+      matrix:
+        flavor: [vanilla, openresty]
+        nginx_version: [mainline, stable]
+        config: [core, all]
+        exclude:
+          - flavor: openresty
+            nginx_version: stable
+
+    steps:
+      - name: Set up Debian and an unprivileged build user
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git gnupg make python3-venv sudo
+          useradd --create-home builder
+          echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
+          chmod 0440 /etc/sudoers.d/builder
+          python3 -m venv /opt/poetry
+          /opt/poetry/bin/pip install -U poetry
+          ln -s /opt/poetry/bin/poetry /usr/local/bin/poetry
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install dependencies
+        run: |
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+          sudo -Hu builder poetry install
+      - name: Run test suite and type checks
+        run: |
+          sudo -Hu builder poetry run pytest -v --cov=nginx_install
+          sudo -Hu builder poetry run pytest --mypy -m mypy nginx_install
+      - name: Test the installed wheel on Debian
+        run: |
+          sudo -Hu builder bash scripts/ci-test-wheel.sh ${{ matrix.config }} --flavor ${{ matrix.flavor }} -v ${{ matrix.nginx_version }}

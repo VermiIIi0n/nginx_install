@@ -4057,6 +4057,17 @@ async def test_sudo_build_does_not_chown_unrelated_workspace_files(
     assert (ws_dir / ".nginx_install_workspace.json").resolve() in chowned_paths
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_geoip2_pkg_config_is_build_only(tmp_path: Path, enabled: bool) -> None:
+    cfg = Config(installers=[GeoIP2Installer(enabled=enabled)])
+    ctx = Context(cfg, tmp_path, dry_run=True, verbose=False, quiet=True, user="nobody")
+    try:
+        assert ("pkg-config" in cfg.core.get_build_apt_packages(ctx)) == enabled
+        assert "pkg-config" not in cfg.core.get_runtime_apt_packages(ctx)
+    finally:
+        await ctx.aclose()
+
+
 def test_pcre1_and_pcre2_build_and_runtime_packages(tmp_path: Path) -> None:
     def _pkgs(core: NginxInstaller, resolved_version: str | None = None) -> tuple[list[str], list[str]]:
         cfg = Config(core=core, installers=[])

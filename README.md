@@ -1,6 +1,6 @@
 # Auto Nginx Installation Script
 
-This script builds and installs Nginx or OpenResty on Ubuntu. It requires Python 3.12 or newer and sudo access for host changes. Other Debian-based Linux systems may also work.
+This script builds and installs Nginx or OpenResty on Ubuntu 24.04 LTS, Ubuntu 26.04 LTS, and Debian stable (currently Debian 13, Trixie). It requires Python 3.12 or newer and sudo access for host changes.
 
 ## Supported Modules
 

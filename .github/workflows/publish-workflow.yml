@@ -13,9 +13,11 @@ jobs:
     uses: ./.github/workflows/vanilla-test.yml
   openresty:
     uses: ./.github/workflows/openresty-test.yml
+  debian:
+    uses: ./.github/workflows/debian-test.yml
 
   pypi-publish:
-    needs: [vanilla, openresty]
+    needs: [vanilla, openresty, debian]
     name: upload release to PyPI
     runs-on: ubuntu-latest
     permissions:
