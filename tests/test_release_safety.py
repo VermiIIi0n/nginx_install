@@ -255,6 +255,16 @@ def _retry_service_recovery(
     assert binary.read_text() == unit.read_text() == "original"
 
 
+@pytest.mark.parametrize(
+    ("created", "expected"),
+    [(0o700, 0o711), (0o750, 0o751), (0o755, 0o755), (0o775, 0o755)],
+)
+def test_helper_directory_preserves_restricted_listing(
+    created: int, expected: int
+) -> None:
+    assert host._helper_directory_mode(stat.S_IFDIR | created) == expected
+
+
 @pytest.mark.parametrize("key", ["config_prefix", "modules_path", "perl_modules_path"])
 def test_deploy_rejects_temporary_directory_prefix(tmp_path: Path, key: str) -> None:
     with pytest.raises(host.HostError, match="overly broad"):

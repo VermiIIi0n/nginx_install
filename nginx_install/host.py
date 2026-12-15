@@ -438,6 +438,12 @@ def _ensure_state_dir(root_dir: Path) -> Path:
     return _resolve_on_root(root_dir, STATE_DIR_HOST)
 
 
+def _helper_directory_mode(mode: int) -> int:
+    """Allow path traversal without granting new directory listing rights."""
+    allowed_reads = mode & (stat.S_IRGRP | stat.S_IROTH)
+    return stat.S_IRWXU | stat.S_IXGRP | stat.S_IXOTH | allowed_reads
+
+
 def write_helper_file(root_dir: Path, dest: str, data: bytes) -> Path:
     """Install the helper atomically under a previously checked parent."""
     norm = _validate_abs_host_path(dest)
@@ -454,7 +460,7 @@ def write_helper_file(root_dir: Path, dest: str, data: bytes) -> Path:
                 fd, _ = _open_dest_dir_fd(root_dir, directory)
                 try:
                     os.fchown(fd, 0, 0)
-                    os.fchmod(fd, 0o755)
+                    os.fchmod(fd, _helper_directory_mode(os.fstat(fd).st_mode))
                 finally:
                     os.close(fd)
         _write_file_atomic_in_dir_fd(
