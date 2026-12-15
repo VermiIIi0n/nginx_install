@@ -30,6 +30,11 @@ _EXACT_VANILLA_RE = re.compile(r"^(\d+\.\d+\.\d+)$")
 _EXACT_OPENRESTY_DOT_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
 _EXACT_OPENRESTY_DASH_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)$")
 _POSIX_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_.-]*[$]?$")
+_LEGACY_IGNORE_QUALIFIERS_RE = re.compile(r"(?<!\S)-Wno-ignore-qualifiers(?!\S)")
+
+
+def normalize_cc_opt(opt: str) -> str:
+    return _LEGACY_IGNORE_QUALIFIERS_RE.sub("-Wno-ignored-qualifiers", opt)
 
 BUILD_APT_PACKAGES: tuple[str, ...] = (
     "build-essential",
@@ -320,7 +325,7 @@ class NginxInstaller(BuiltinInstaller):
     cc_opts: list[str] = Field(
         default_factory=lambda: [
             "-Wno-deprecated-declarations",
-            "-Wno-ignore-qualifiers",
+            "-Wno-ignored-qualifiers",
             "-O3",
             "-march=native",
             "-fPIC",
@@ -390,7 +395,7 @@ class NginxInstaller(BuiltinInstaller):
 
         for opt in self.configure_opts:
             if opt.startswith("--with-cc-opt="):
-                val = opt.removeprefix("--with-cc-opt=").strip()
+                val = normalize_cc_opt(opt.removeprefix("--with-cc-opt=").strip())
                 if val:
                     cc_parts.append(val)
             elif opt.startswith("--with-ld-opt="):
@@ -401,7 +406,7 @@ class NginxInstaller(BuiltinInstaller):
                 ret.append(opt)
 
         for copt in self.cc_opts:
-            cleaned = copt.strip()
+            cleaned = normalize_cc_opt(copt.strip())
             if cleaned:
                 cc_parts.append(cleaned)
         for lopt in self.ld_opts:

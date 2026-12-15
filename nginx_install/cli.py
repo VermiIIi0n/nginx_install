@@ -31,6 +31,7 @@ from .installers.base import (
     ExternalPluginInstaller,
     is_builtin_module,
 )
+from .installers.core import normalize_cc_opt
 from .sources import normalize_git_url, redact_argv, redact_text, redact_url
 from .utils import model_dump_yaml
 from .workspace import (
@@ -320,8 +321,8 @@ def _installer_build_fingerprint(installer: BaseInstaller) -> dict[str, Any]:
     return fp
 
 
-def _config_fingerprint(config: Config) -> dict[str, Any]:
-    effective_installers = [
+def _effective_installers(config: Config) -> list[BaseInstaller]:
+    return [
         i
         for i in config.installers
         if i.enabled
@@ -330,6 +331,20 @@ def _config_fingerprint(config: Config) -> dict[str, Any]:
             and i.classname in _OPENRESTY_FORBIDDEN_INSTALLERS
         )
     ]
+
+
+def _prepare_revisions(config: Config) -> dict[str, int]:
+    """Return non-zero preparation compatibility revisions for enabled installers."""
+    revs: dict[str, int] = {}
+    for inst in _effective_installers(config):
+        rev = getattr(inst, "prepare_revision", 0)
+        if isinstance(rev, int) and rev > 0:
+            revs[inst.classname] = rev
+    return revs
+
+
+def _config_fingerprint(config: Config) -> dict[str, Any]:
+    effective_installers = _effective_installers(config)
     # Preserve exact configuration order because NGINX module ordering affects filter order.
     installer_fps = [_installer_build_fingerprint(i) for i in effective_installers]
     return {
@@ -419,6 +434,25 @@ def _check_version_compatibility(
         )
 
 
+def _normalize_compat_opt_list(value: Any, *, configure_opts: bool = False) -> Any:
+    if not isinstance(value, list):
+        return value
+    out: list[Any] = []
+    for item in value:
+        if not isinstance(item, str):
+            out.append(item)
+        elif configure_opts:
+            if item.startswith("--with-cc-opt="):
+                out.append(
+                    "--with-cc-opt=" + normalize_cc_opt(item.removeprefix("--with-cc-opt="))
+                )
+            else:
+                out.append(item)
+        else:
+            out.append(normalize_cc_opt(item))
+    return out
+
+
 def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
     recorded = meta.get("config_fingerprint")
     if not isinstance(recorded, dict):
@@ -450,10 +484,21 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
         "ld_opts",
     )
     for key in core_keys:
-        if recorded.get(key) != expected.get(key):
+        rec_val = recorded.get(key)
+        exp_val = expected.get(key)
+        if key == "cc_opts":
+            rec_cmp = _normalize_compat_opt_list(rec_val, configure_opts=False)
+            exp_cmp = _normalize_compat_opt_list(exp_val, configure_opts=False)
+        elif key == "configure_opts":
+            rec_cmp = _normalize_compat_opt_list(rec_val, configure_opts=True)
+            exp_cmp = _normalize_compat_opt_list(exp_val, configure_opts=True)
+        else:
+            rec_cmp = rec_val
+            exp_cmp = exp_val
+        if rec_cmp != exp_cmp:
             raise WorkspaceError(
                 f"Prebuilt artifact mismatch for {key}: "
-                f"built with {recorded.get(key)!r}, config requests {expected.get(key)!r}"
+                f"built with {rec_val!r}, config requests {exp_val!r}"
             )
 
     if recorded.get("enabled_installers") != expected.get("enabled_installers"):
@@ -829,6 +874,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                     if (
                         curr_meta.get("state") == "prepared"
                         and curr_meta.get("config_fingerprint") == _config_fingerprint(config)
+                        and (curr_meta.get("prepare_revisions") or {}) == _prepare_revisions(config)
                         and curr.nginx_src_dir.is_dir()
                     ):
                         active_gen = curr
@@ -905,6 +951,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
                 if active_gen is not None and not args.dry:
                     prep_meta = active_gen.load_meta()
                     prep_meta["state"] = "prepared"
+                    prep_meta["prepare_revisions"] = _prepare_revisions(config)
                     prep_meta["resolved_version"] = ctx.resolved_version
                     prep_meta["needs_ldconfig"] = ctx.needs_ldconfig
                     prep_meta["configure_opts"] = list(config.core.configure_opts)

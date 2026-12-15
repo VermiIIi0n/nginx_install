@@ -54,7 +54,7 @@ core:
   - --with-mail_ssl_module
   cc_opts:
   - -Wno-deprecated-declarations
-  - -Wno-ignore-qualifiers
+  - -Wno-ignored-qualifiers
   - -O3
   - -march=native
   - -fPIC

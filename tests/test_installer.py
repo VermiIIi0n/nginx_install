@@ -24,6 +24,7 @@ from nginx_install.installers import (
     GeneralGitInstaller,
     GeoIP2Installer,
     NginxInstaller,
+    SubFilterInstaller,
     from_dict,
 )
 from nginx_install.installers.core import (
@@ -916,10 +917,28 @@ def test_build_options_single_cc_and_ld_opt() -> None:
     ld_args = [o for o in opts if o.startswith("--with-ld-opt=")]
     assert len(cc_args) == 1
     assert len(ld_args) == 1
-    for expected_flag in ("-I/custom/include", "-O3", "-march=native", "-D_FORTIFY_SOURCE=2"):
+    for expected_flag in (
+        "-I/custom/include",
+        "-Wno-ignored-qualifiers",
+        "-O3",
+        "-march=native",
+        "-D_FORTIFY_SOURCE=2",
+    ):
         assert expected_flag in cc_args[0]
+    assert "-Wno-ignore-qualifiers" not in cc_args[0]
     for expected_ld in ("-L/custom/lib", "-Wl,--gc-sections"):
         assert expected_ld in ld_args[0]
+
+    # Existing configs carrying the legacy typo normalize cleanly at build time
+    # without mutating core.cc_opts (preserving --no-build fingerprints).
+    legacy_core = NginxInstaller(
+        configure_opts=["--with-cc-opt=-Wno-ignore-qualifiers -DFOO=1"],
+        cc_opts=["-Wno-ignore-qualifiers", "-O2"],
+    )
+    legacy_cc = [o for o in legacy_core.build_options if o.startswith("--with-cc-opt=")][0]
+    assert "-Wno-ignored-qualifiers" in legacy_cc
+    assert "-Wno-ignore-qualifiers" not in legacy_cc
+    assert legacy_core.cc_opts == ["-Wno-ignore-qualifiers", "-O2"]
 
 
 # ---------------------------------------------------------------------------
@@ -4071,3 +4090,395 @@ def test_pcre1_and_pcre2_build_and_runtime_packages(tmp_path: Path) -> None:
     assert not any(p.startswith("libpcre") for p in r_no)
 
 
+@pytest.mark.asyncio
+async def test_subfilter_c23_memchr_compat_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    git_env = _hermetic_git_env()
+    user = os.environ.get("USER", "nobody")
+
+    def _init_repo(
+        repo_dir: Path,
+        source_content: str | None = None,
+        symlink_to: Path | None = None,
+    ) -> None:
+        repo_dir.mkdir(parents=True)
+        subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True, env=git_env)
+        (repo_dir / "config").write_text("ngx_addon_name=ngx_http_subs_filter_module\n", encoding="utf-8")
+        target = repo_dir / "ngx_http_subs_filter_module.c"
+        if symlink_to is not None:
+            target.symlink_to(symlink_to)
+        elif source_content is not None:
+            target.write_text(source_content, encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True, env=git_env)
+        subprocess.run(
+            ["git", "-C", str(repo_dir), "-c", "commit.gpgsign=false", "commit", "-m", "init"],
+            check=True,
+            capture_output=True,
+            env=git_env,
+        )
+
+    unpatched_c = (
+        "static void *\n"
+        "subs_memmem(const void *l, size_t l_len, const void *s, size_t s_len)\n"
+        "{\n"
+        "    register char *cur, *last;\n"
+        "    const char *cl = (const char *)l;\n"
+        "    const char *cs = (const char *)s;\n"
+        "\n"
+        "    /* special case where s_len == 1 */\n"
+        "    if (s_len == 1) {\n"
+        "        return memchr(l, (int)*cs, l_len);\n"
+        "    }\n"
+        "\n"
+        "    /* the last position where its possible to find \"s\" in \"l\" */\n"
+        "    last = (char *)cl + l_len - s_len;\n"
+        "    return NULL;\n"
+        "}\n"
+    )
+    already_fixed_c = unpatched_c.replace(
+        "return memchr(l, (int)*cs, l_len);",
+        "return (void *) memchr(l, (int)*cs, l_len);",
+    )
+    drifted_c = unpatched_c.replace("if (s_len == 1)", "if (1 == s_len)")
+
+    # 1. Upstream unpatched checkout receives C23 const-cast compatibility patch (static & dynamic)
+    repo_unpatched = tmp_path / "repo_unpatched"
+    _init_repo(repo_unpatched, source_content=unpatched_c)
+    for is_dynamic, expected_flag in ((False, "--add-module="), (True, "--add-dynamic-module=")):
+        mod = SubFilterInstaller(enabled=True, dynamic=is_dynamic, url=repo_unpatched.as_uri())
+        ws = tmp_path / f"ws_dyn_{is_dynamic}"
+        ws.mkdir()
+        ctx = Context(Config(installers=[mod]), ws, dry_run=False, verbose=False, quiet=True, user=user)
+        git_apply_users: list[str | None] = []
+        orig_run_cmd = ctx.run_cmd
+
+        async def _tracking_run_cmd(cmds, *args, _orig=orig_run_cmd, _users=git_apply_users, **kwargs):
+            if isinstance(cmds, list) and "apply" in cmds:
+                _users.append(kwargs.get("user"))
+            return await _orig(cmds, *args, **kwargs)
+
+        monkeypatch.setattr(ctx, "run_cmd", _tracking_run_cmd)
+        try:
+            await mod.prepare(ctx)
+            patched_file = ctx.modules_dir / mod.git_dest / "ngx_http_subs_filter_module.c"
+            assert patched_file.read_text(encoding="utf-8") == already_fixed_c
+            assert git_apply_users == [user, user]
+            assert any(
+                opt.startswith(expected_flag) and "substitution_filter" in opt
+                for opt in ctx.core.configure_opts
+            )
+        finally:
+            await ctx.aclose()
+
+    # 2. Already-fixed fork/upstream checkout succeeds quietly without warning
+    repo_fixed = tmp_path / "repo_fixed"
+    _init_repo(repo_fixed, source_content=already_fixed_c)
+    mod2 = SubFilterInstaller(enabled=True, url=repo_fixed.as_uri())
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
+    ctx2 = Context(Config(installers=[mod2]), ws2, dry_run=False, verbose=False, quiet=True, user=user)
+    ctx2.logger.addHandler(caplog.handler)
+    try:
+        caplog.clear()
+        await mod2.prepare(ctx2)
+        assert not [r for r in caplog.records if r.levelname == "WARNING"]
+        fixed_file = ctx2.modules_dir / mod2.git_dest / "ngx_http_subs_filter_module.c"
+        assert fixed_file.read_text(encoding="utf-8") == already_fixed_c
+    finally:
+        ctx2.logger.removeHandler(caplog.handler)
+        await ctx2.aclose()
+
+    # 3. Drifted/unmatched source variation logs a visible warning without failing
+    repo_drifted = tmp_path / "repo_drifted"
+    _init_repo(repo_drifted, source_content=drifted_c)
+    mod_drift = SubFilterInstaller(enabled=True, url=repo_drifted.as_uri())
+    ws_drift = tmp_path / "ws_drift"
+    ws_drift.mkdir()
+    ctx_drift = Context(
+        Config(installers=[mod_drift]), ws_drift, dry_run=False, verbose=False, quiet=True, user=user
+    )
+    ctx_drift.logger.addHandler(caplog.handler)
+    try:
+        caplog.clear()
+        await mod_drift.prepare(ctx_drift)
+        assert any(
+            r.levelname == "WARNING" and "did not match" in r.getMessage()
+            for r in caplog.records
+        )
+        assert (
+            ctx_drift.modules_dir / mod_drift.git_dest / "ngx_http_subs_filter_module.c"
+        ).read_text(encoding="utf-8") == drifted_c
+    finally:
+        ctx_drift.logger.removeHandler(caplog.handler)
+        await ctx_drift.aclose()
+
+    # 4. Operational git apply --check failure (exit 128) and apply failure must propagate
+    from nginx_install.context import Result
+
+    for fail_stage in ("check_128", "apply_fail"):
+        mod_err = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
+        ws_err = tmp_path / f"ws_{fail_stage}"
+        ws_err.mkdir()
+        ctx_err = Context(
+            Config(installers=[mod_err]), ws_err, dry_run=False, verbose=False, quiet=True, user=user
+        )
+        orig_run = ctx_err.run_cmd
+
+        async def _faulty_run(cmds, *args, _orig=orig_run, _stage=fail_stage, **kwargs):
+            if isinstance(cmds, list) and "apply" in cmds:
+                if _stage == "check_128" and "--check" in cmds:
+                    return Result(128, io.StringIO(""), io.StringIO("fatal: git error"), cmds)
+                if _stage == "apply_fail" and "--check" not in cmds:
+                    return Result(1, io.StringIO(""), io.StringIO("error: apply failed"), cmds)
+            return await _orig(cmds, *args, **kwargs)
+
+        monkeypatch.setattr(ctx_err, "run_cmd", _faulty_run)
+        try:
+            with pytest.raises(subprocess.CalledProcessError) as exc_info:
+                await mod_err.prepare(ctx_err)
+            assert exc_info.value.returncode == (128 if fail_stage == "check_128" else 1)
+        finally:
+            await ctx_err.aclose()
+
+    # 4b. Unreadable source file (git apply returns 1) must raise rather than warn as drift
+    if os.geteuid() != 0:
+        mod_unreadable = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
+        ws_unreadable = tmp_path / "ws_unreadable"
+        ws_unreadable.mkdir()
+        ctx_unreadable = Context(
+            Config(installers=[mod_unreadable]),
+            ws_unreadable,
+            dry_run=False,
+            verbose=False,
+            quiet=True,
+            user=user,
+        )
+        orig_git_clone = ctx_unreadable.git_clone
+        chmod_target: Path | None = None
+
+        async def _clone_and_make_unreadable(url, dest, **kwargs):
+            nonlocal chmod_target
+            out = await orig_git_clone(url, dest, **kwargs)
+            chmod_target = out / "ngx_http_subs_filter_module.c"
+            os.chmod(chmod_target, 0o000)
+            return out
+
+        monkeypatch.setattr(ctx_unreadable, "git_clone", _clone_and_make_unreadable)
+        try:
+            with pytest.raises(subprocess.CalledProcessError) as exc_info:
+                await mod_unreadable.prepare(ctx_unreadable)
+            assert exc_info.value.returncode == 128
+        finally:
+            if chmod_target is not None and chmod_target.exists():
+                os.chmod(chmod_target, 0o644)
+            await ctx_unreadable.aclose()
+
+    # 5. Symlinked source file pointing outside module dir must never be modified
+    outside = tmp_path / "outside.c"
+    outside.write_text(unpatched_c, encoding="utf-8")
+    repo_sym = tmp_path / "repo_sym"
+    _init_repo(repo_sym, symlink_to=outside)
+    mod3 = SubFilterInstaller(enabled=True, url=repo_sym.as_uri())
+    ws3 = tmp_path / "ws3"
+    ws3.mkdir()
+    ctx3 = Context(Config(installers=[mod3]), ws3, dry_run=False, verbose=False, quiet=True, user=user)
+    try:
+        await mod3.prepare(ctx3)
+        assert outside.read_text(encoding="utf-8") == unpatched_c
+    finally:
+        await ctx3.aclose()
+
+    # 6. Symlinked modules root or module destination is rejected before cloning/patching
+    outside_dir = tmp_path / "outside_modules"
+    outside_dir.mkdir()
+    ws_sym_root = tmp_path / "ws_sym_root"
+    ws_sym_root.mkdir()
+    (ws_sym_root / "modules").symlink_to(outside_dir)
+    mod_sym_root = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
+    ctx_sym_root = Context(
+        Config(installers=[mod_sym_root]),
+        ws_sym_root,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
+    try:
+        with pytest.raises(ValueError, match="must not be a symlink"):
+            await mod_sym_root.prepare(ctx_sym_root)
+    finally:
+        await ctx_sym_root.aclose()
+
+    ws_sym_dest = tmp_path / "ws_sym_dest"
+    (ws_sym_dest / "modules").mkdir(parents=True)
+    (ws_sym_dest / "modules" / "substitution_filter").symlink_to(outside_dir)
+    mod_sym_dest = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
+    ctx_sym_dest = Context(
+        Config(installers=[mod_sym_dest]),
+        ws_sym_dest,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
+    try:
+        with pytest.raises(ValueError, match="must not be a symlink"):
+            await mod_sym_dest.prepare(ctx_sym_dest)
+    finally:
+        await ctx_sym_dest.aclose()
+
+    # 7. Dry-run skips cloning and patching
+    mod4 = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
+    ws4 = tmp_path / "ws4"
+    ws4.mkdir()
+    ctx4 = Context(Config(installers=[mod4]), ws4, dry_run=True, verbose=False, quiet=True, user=user)
+    try:
+        await mod4.prepare(ctx4)
+        assert not (ctx4.modules_dir / mod4.git_dest).exists()
+    finally:
+        await ctx4.aclose()
+
+
+@pytest.mark.asyncio
+async def test_subfilter_prepare_revision_invalidates_old_prepared_gen_not_built_gen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws_dir = tmp_path / "rev_ws"
+    ws = Workspace.open_or_create(ws_dir)
+    sub = SubFilterInstaller(enabled=True, url="https://example.com/subfilter.git")
+    cfg = Config(installers=[sub])
+    cfg.core.cc_opts = ["-O2"]
+    cfg_path = _write_config(tmp_path / "config.yaml", cfg)
+
+    # Simulate an old prepared generation created before prepare_revisions existed
+    old_gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    old_gen.nginx_src_dir.mkdir(parents=True, exist_ok=True)
+    old_meta = old_gen.load_meta()
+    old_meta["state"] = "prepared"
+    old_meta["resolved_version"] = "1.30.9"
+    old_meta["configure_opts"] = list(cfg.core.configure_opts)
+    old_meta["cc_opts"] = list(cfg.core.cc_opts)
+    old_meta["ld_opts"] = list(cfg.core.ld_opts)
+    old_gen.save_meta(old_meta)
+    ws.publish_generation(old_gen.gen_id)
+
+    prepare_calls: list[Path] = []
+    built_dirs: list[Path] = []
+
+    async def _fake_core_prepare(self: NginxInstaller, ctx: Context) -> None:
+        ctx.resolved_version = "1.30.9"
+        ctx.nginx_src_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _fake_sub_prepare(self: SubFilterInstaller, ctx: Context) -> None:
+        prepare_calls.append(ctx.build_dir)
+
+    async def _fake_core_build(self: NginxInstaller, ctx: Context) -> None:
+        built_dirs.append(ctx.build_dir)
+        b = ctx.stage_dir / "usr" / "sbin" / "nginx"
+        b.parent.mkdir(parents=True, exist_ok=True)
+        b.write_bytes(b"built-nginx")
+        os.chmod(b, 0o755)
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _fake_core_prepare)
+    monkeypatch.setattr(SubFilterInstaller, "prepare", _fake_sub_prepare)
+    monkeypatch.setattr(NginxInstaller, "build", _fake_core_build)
+
+    # 1. `build` must NOT reuse the pre-revision prepared generation
+    rc_build = await cli.main(["build", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc_build == 0
+    assert len(prepare_calls) == 1
+    assert built_dirs == [prepare_calls[0]]
+    assert built_dirs[0] != old_gen.root
+
+    # 2. A fresh `prepare` followed by `build` DOES reuse the prepared generation
+    prepare_calls.clear()
+    built_dirs.clear()
+    rc_prep = await cli.main(["prepare", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc_prep == 0
+    assert len(prepare_calls) == 1
+    prepared_dir = prepare_calls[0]
+
+    rc_build2 = await cli.main(["build", str(ws_dir), "-c", str(cfg_path), "-q"])
+    assert rc_build2 == 0
+    assert len(prepare_calls) == 1  # Reused prepared generation without re-preparing
+    assert built_dirs == [prepared_dir]
+
+    # 3. An already-built generation without prepare_revisions still works for install --no-build
+    curr_built = ws.get_current_generation()
+    assert curr_built is not None
+    built_meta = curr_built.load_meta()
+    built_meta.pop("prepare_revisions", None)
+    curr_built.save_meta(built_meta)
+
+    host_actions: list[str] = []
+
+    async def _fake_host_action(self: Context, action: str, payload: dict) -> dict:
+        host_actions.append(action)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(Context, "run_host_action", _fake_host_action)
+    rc_inst = await cli.main(["install", str(ws_dir), "--no-build", "-c", str(cfg_path), "-q"])
+    assert rc_inst == 0
+    assert "deploy" in host_actions
+
+    # 4. Existing built generations created with omitted/default cc_opts (-Wno-ignore-qualifiers)
+    # remain compatible with install --no-build after upgrading default cc_opts, while genuinely
+    # different cc_opts are still rejected.
+    for enable_sub in (False, True):
+        default_ws_dir = tmp_path / f"legacy_default_ws_{enable_sub}"
+        default_ws = Workspace.open_or_create(default_ws_dir)
+        raw_yaml: dict[str, object] = {"core": {"nginx_version": "1.30.9"}}
+        if enable_sub:
+            raw_yaml["installers"] = [
+                {
+                    "classname": "SubFilterInstaller",
+                    "modulename": "nginx_install.installers.subfilter",
+                    "enabled": True,
+                    "url": "https://example.com/subfilter.git",
+                }
+            ]
+        else:
+            raw_yaml["installers"] = []
+        default_cfg_path = tmp_path / f"legacy_default_{enable_sub}.yaml"
+        default_cfg_path.write_text(yaml.safe_dump(raw_yaml), encoding="utf-8")
+        loaded_cfg = Config.model_validate(raw_yaml)
+
+        legacy_fp = cli._config_fingerprint(loaded_cfg)
+        legacy_fp["cc_opts"] = [
+            "-Wno-ignore-qualifiers" if flag == "-Wno-ignored-qualifiers" else flag
+            for flag in legacy_fp["cc_opts"]
+        ]
+        legacy_gen = default_ws.create_generation({"config_fingerprint": legacy_fp})
+        staged_bin = legacy_gen.stage_dir / "usr" / "sbin" / "nginx"
+        staged_bin.parent.mkdir(parents=True, exist_ok=True)
+        staged_bin.write_bytes(b"legacy-built-nginx")
+        os.chmod(staged_bin, 0o755)
+        legacy_meta = legacy_gen.load_meta()
+        legacy_meta["state"] = "built"
+        legacy_meta["resolved_version"] = "1.30.9"
+        legacy_meta["staged_files"] = collect_staged_inventory(legacy_gen.stage_dir)
+        legacy_gen.save_meta(legacy_meta)
+        default_ws.publish_generation(legacy_gen.gen_id)
+
+        host_actions.clear()
+        rc_legacy = await cli.main(
+            ["install", str(default_ws_dir), "--no-build", "--keep-build", "-c", str(default_cfg_path), "-q"]
+        )
+        assert rc_legacy == 0
+        assert "deploy" in host_actions
+
+        # Genuinely different cc_opts must still be rejected
+        raw_yaml_changed = dict(raw_yaml)
+        raw_yaml_changed["core"] = {"nginx_version": "1.30.9", "cc_opts": ["-O2"]}
+        changed_cfg_path = tmp_path / f"legacy_changed_{enable_sub}.yaml"
+        changed_cfg_path.write_text(yaml.safe_dump(raw_yaml_changed), encoding="utf-8")
+        host_actions.clear()
+        rc_mismatch = await cli.main(
+            ["install", str(default_ws_dir), "--no-build", "-c", str(changed_cfg_path), "-q"]
+        )
+        assert rc_mismatch == 1
+        assert host_actions == []

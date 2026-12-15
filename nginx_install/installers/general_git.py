@@ -84,6 +84,29 @@ class GeneralGitInstaller(BuiltinInstaller):
     def module_dest(self) -> Path:
         return self.git_dest
 
+    def _resolve_module_path(self, ctx: Context) -> Path:
+        build_root = ctx.build_dir.resolve()
+        if ctx.modules_dir.is_symlink():
+            raise ValueError(
+                f"{self}: modules directory {ctx.modules_dir} must not be a symlink"
+            )
+        modules_root = ctx.modules_dir.resolve()
+        if modules_root != build_root and not modules_root.is_relative_to(build_root):
+            raise ValueError(
+                f"{self}: modules directory {ctx.modules_dir} escapes {build_root}"
+            )
+        dest_path = modules_root / self.git_dest
+        if dest_path.is_symlink():
+            raise ValueError(
+                f"{self}: module destination {dest_path} must not be a symlink"
+            )
+        path = dest_path.resolve()
+        if path == modules_root or not path.is_relative_to(modules_root):
+            raise ValueError(
+                f"{self}: module destination {self.git_dest!r} escapes {modules_root}"
+            )
+        return path
+
     async def prepare(self, ctx: Context) -> None:
         logger = ctx.logger
         clean_url = validate_git_url(self.url)
@@ -94,12 +117,7 @@ class GeneralGitInstaller(BuiltinInstaller):
         )
         logger.debug("%s: Preparing git module %s", self, self.git_dest)
 
-        modules_root = ctx.modules_dir.resolve()
-        path = (modules_root / self.git_dest).resolve()
-        if path == modules_root or not path.is_relative_to(modules_root):
-            raise ValueError(
-                f"{self}: module destination {self.git_dest!r} escapes {modules_root}"
-            )
+        path = self._resolve_module_path(ctx)
 
         await ctx.git_clone(
             clean_url,
