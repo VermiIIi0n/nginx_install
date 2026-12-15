@@ -493,6 +493,8 @@ async def _handle_worker_request(
     plugin_data = dict(req.get("plugin_data") or {})
 
     if op == "validate":
+        from .config import config_error_summary
+
         try:
             inst = _load_plugin_in_worker(pymodule_paths, plugin_data)
             dest_attr = getattr(inst, "module_dest", None)
@@ -514,7 +516,7 @@ async def _handle_worker_request(
                 {
                     "ok": False,
                     "error_type": type(exc).__name__,
-                    "error": str(exc),
+                    "error": config_error_summary(exc),
                 },
             )
         return

@@ -889,6 +889,8 @@ class NginxInstaller(BuiltinInstaller):
         ctx.progress.update(task, advance=1)
 
         res = await ctx.run_host_action("deploy", deploy_payload)
+        if deploy_payload["unit_path"] in (res.get("preserved_existing") or []):
+            ctx.print("Preserved the locally modified nginx.service. Check its paths before restarting.")
         ctx.logger.info("Nginx deployment result: %s", res.get("status"))
         ctx.progress.update(task, advance=1)
 

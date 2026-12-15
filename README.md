@@ -1,6 +1,6 @@
 # Auto Nginx Installation Script
 
-This script is designed to install Nginx on modern Ubuntu; other Debian-based systems might also work.
+This script builds and installs Nginx or OpenResty on Ubuntu. It requires Python 3.12 or newer and sudo access for host changes. Other Debian-based Linux systems may also work.
 
 ## Supported Modules
 
@@ -24,25 +24,37 @@ Go to discussions to request more modules.
 
 ## Installation
 
+Use a trusted Python environment. From an activated virtual environment, install the package and its privileged helper.
+
 ```bash
-pip install -U nginx-install
+python -m pip install -U nginx-install
+sudo "$(command -v nginx-install)" install-helper
 ```
 
-or
+For a source checkout, use Poetry.
 
 ```bash
 git clone https://github.com/VermiIIi0n/nginx_install.git
 cd nginx_install
 pip install -U poetry
 poetry install
+sudo "$(poetry env info --path)/bin/nginx-install" install-helper
 ```
+
+The setup command runs the selected installation as root. Only run it from an environment you trust. It copies the helper into a root-owned system directory, normally `/usr/local/libexec/nginx_install/host.py`. Repeat this step after upgrades and on each deployment host. Run the remaining commands as your normal user. For a Poetry checkout, prefix them with `poetry run`.
+
+### Upgrading from 0.1.12
+
+1. Use Python 3.12 or newer, upgrade the package and install the helper as shown above.
+2. Back up your existing configuration and service unit. Review `nginx-install install --dry -c config.yaml` before deploying. Protect any existing config that contains credentials with `chmod 600 config.yaml`.
+3. Choose a new, empty build directory for your first managed build. Version 0.2.0 leaves old workspaces alone. Uninstall relies on the new deployment manifest and skips host files when there is no manifest.
 
 ## Quick Start
 
-Create a `config.yaml` by running any action when `config.yaml` does not yet exist:
+After setting up the helper, run the following command and accept the prompt to create a private `config.yaml` (mode `0600`).
 
 ```bash
-nginx-install uninstall --dry  # creates a config.yaml file and quits
+nginx-install uninstall --dry
 ```
 
 Edit your `config.yaml` and run the following command to install Nginx:
@@ -51,7 +63,9 @@ Edit your `config.yaml` and run the following command to install Nginx:
 nginx-install install
 ```
 
-To uninstall Nginx and restore any previously displaced files and service state:
+Reinstallation preserves local edits to the managed `nginx.service`. Check its paths if you change the binary or configuration location. For an existing GeoIP database directory, ensure the update account has write access. The installer preserves the directory's owner and permissions.
+
+To uninstall Nginx and restore previously displaced files and service state, run the following command. If you modified a managed file, uninstall keeps your edit and records any displaced original in `/var/lib/nginx_install/recovery.json`.
 
 ```bash
 nginx-install uninstall
@@ -82,7 +96,7 @@ nginx-install build ./build
 To install from a previously built workspace without rebuilding or fetching build dependencies:
 
 ```bash
-nginx-install install --no-build ./build
+nginx-install install ./build --no-build
 ```
 
 To build and install Nginx in one step:
@@ -140,7 +154,7 @@ You can add your own modules by subclassing `BaseInstaller`. Every `Installer` c
 - `uninstall`
 - `clean`
 
-Disabled external plugins in `config.yaml` are never imported.
+**Only enable plugins you trust.** Enabled plugins can read configuration and request privileged host changes through `ctx.run_host_action`. Running them in a separate worker when invoked as root does not restrict those requests. Disabled external plugins in `config.yaml` are never imported.
 
 ### Context
 

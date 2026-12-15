@@ -19,7 +19,7 @@ import yaml
 
 from . import __version__
 from ._plugin_worker import run_plugin_validate_in_worker
-from .config import Config
+from .config import Config, config_error_summary
 from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
     Context,
@@ -33,7 +33,7 @@ from .installers.base import (
 )
 from .installers.core import normalize_cc_opt
 from .sources import normalize_git_url, redact_argv, redact_text, redact_url
-from .utils import model_dump_yaml
+from .utils import write_private_yaml
 from .workspace import (
     WORKSPACE_LOCK,
     WORKSPACE_MARKER,
@@ -653,8 +653,11 @@ async def main(argv: Sequence[str] | None = None) -> int:
         user_input = input("Do you want to create it? [Y/n] ").strip() or "y"
         if user_input.lower() != "y":
             return 1
-        config = Config()
-        config_path.write_text(model_dump_yaml(config), encoding="utf-8")
+        try:
+            write_private_yaml(config_path, Config())
+        except OSError as exc:
+            sys.stderr.write(f"Cannot create config file {config_path}: {exc.strerror}\n")
+            return 1
         print(f"Config file {config_path} created")
         return 0
 
@@ -662,7 +665,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     try:
         config = _load_and_validate_config(config_path)
     except Exception as exc:
-        err_msg = f"Invalid configuration in {config_path}: {redact_text(str(exc))}\n"
+        err_msg = f"Invalid configuration in {config_path}: {config_error_summary(exc)}\n"
         sys.stderr.write(err_msg)
         return 1
 

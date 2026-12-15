@@ -6,9 +6,9 @@ from typing import Sequence
 
 import yaml
 
-from nginx_install.config import Config
+from nginx_install.config import Config, config_error_summary
 from nginx_install.installers import GeneralGitInstaller
-from nginx_install.utils import model_dump_yaml
+from nginx_install.utils import write_private_yaml
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -55,8 +55,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     mods = [m.strip().lower() for m in args.mods]
 
     if args.config is not None:
-        loaded = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
-        cfg = Config.model_validate(loaded if loaded is not None else {})
+        try:
+            loaded = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
+            cfg = Config.model_validate(loaded if loaded is not None else {})
+        except Exception as exc:
+            parser.error(f"Invalid configuration in {args.config}: {config_error_summary(exc)}")
     else:
         cfg = Config()
 
@@ -89,7 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if hasattr(installer, "dynamic"):
             setattr(installer, "dynamic", args.dynamic)
 
-    path.write_text(model_dump_yaml(cfg), encoding="utf-8")
+    write_private_yaml(path, cfg, replace=True)
     return 0
 
 

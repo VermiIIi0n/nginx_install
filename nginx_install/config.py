@@ -7,11 +7,13 @@ import sys
 from typing import Any
 from warnings import warn
 
+import yaml
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     SerializationInfo,
+    ValidationError,
     ValidationInfo,
     field_serializer,
     field_validator,
@@ -183,3 +185,32 @@ class Config(BaseConfig):
         v: list[BaseInstaller], info: SerializationInfo
     ) -> list[dict[str, Any]]:
         return [i.model_dump(mode=info.mode) for i in v]
+
+
+def config_error_summary(exc: Exception) -> str:
+    """Describe validation failures without echoing input, snippets or validator messages."""
+    if isinstance(exc, yaml.YAMLError):
+        mark = getattr(exc, "problem_mark", None)
+        if mark is not None:
+            return f"Invalid YAML at line {mark.line + 1}, column {mark.column + 1}"
+        return "Invalid YAML"
+    if isinstance(exc, ValidationError):
+        # Locations may also contain arbitrary mapping keys. Only expose schema names.
+        models: list[type[BaseModel]] = [
+            Config, Config.NetworkConfig, Config.LoggingConfig,
+            NginxInstaller, *_non_core_installer_types,
+        ]
+        fields = {field for model in models for field in model.model_fields}
+        problems = []
+        for error in exc.errors(include_input=False, include_context=False, include_url=False):
+            location = ".".join(
+                str(part) if isinstance(part, int) or part in fields else "?"
+                for part in error["loc"]
+            )
+            problems.append(f"{location or 'config'} ({error['type']})")
+        return ", ".join(problems)
+    if isinstance(exc, OSError):
+        return "Could not read the configuration file"
+    if isinstance(exc, UnicodeDecodeError):
+        return "Configuration must be UTF-8"
+    return "Check the YAML mapping and installer definitions"

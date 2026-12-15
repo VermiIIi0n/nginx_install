@@ -1919,6 +1919,8 @@ def _recover_pending_transaction(
     state_dir: Path,
     manifest_path: Path,
     backups_dir: Path,
+    *,
+    systemctl: str | None,
 ) -> dict[str, Any] | None:
     tx_path = state_dir / TRANSACTION_NAME
     tx = _read_json_if_exists(tx_path)
@@ -1932,7 +1934,28 @@ def _recover_pending_transaction(
         tx_path.unlink(missing_ok=True)
         return None
 
-    restored, removed = _rollback_transaction(root_dir, backups_dir, tx)
+    service_before = tx.get("service_before")
+    try:
+        if service_before and systemctl:
+            # Undo new enablement while the unit and its [Install] section still exist.
+            # An unsuccessful enable can already have created the wants symlink.
+            name = service_before["unit_name"]
+            prior = service_before["prior_was_enabled"]
+            if prior != "enabled" and _unit_enablement(systemctl, name) == "enabled":
+                _change_enablement(systemctl, "disable", name)
+    finally:
+        # A systemd failure must never prevent file restoration. Keep the journal
+        # until both file and systemd recovery have succeeded.
+        restored, removed = _rollback_transaction(root_dir, backups_dir, tx)
+        if service_before:
+            if not systemctl:
+                raise HostError("Service recovery requires systemctl")
+            _reload_systemd(systemctl)
+    if service_before and systemctl:
+        name = service_before["unit_name"]
+        prior = service_before["prior_was_enabled"]
+        if prior in ("enabled", "enabled-runtime") and _unit_enablement(systemctl, name) != prior:
+            _change_enablement(systemctl, "enable", name, runtime=prior == "enabled-runtime")
     _cleanup_unreferenced_tx_backups(backups_dir, tx_install_id, manifest)
     tx_path.unlink(missing_ok=True)
     return {
@@ -1985,6 +2008,29 @@ def _systemctl_bin(payload: dict[str, Any], root_dir: Path) -> str | None:
     return shutil.which("systemctl")
 
 
+def _unit_enablement(systemctl: str, unit_name: str) -> str:
+    result = _run_argv([systemctl, "is-enabled", unit_name], check=False)
+    output = result.stdout.strip()
+    if output:
+        return output.splitlines()[0].strip()
+    return "enabled" if result.returncode == 0 else "not-found"
+
+
+def _reload_systemd(systemctl: str) -> None:
+    result = _run_argv([systemctl, "daemon-reload"], check=False)
+    if result.returncode != 0 and not _is_non_systemd_error(result.stderr):
+        raise HostError(f"systemctl daemon-reload failed: {result.stderr.strip()}")
+
+
+def _change_enablement(
+    systemctl: str, action: str, unit_name: str, *, runtime: bool = False
+) -> None:
+    flags = ["--runtime"] if runtime else []
+    result = _run_argv([systemctl, action, *flags, unit_name], check=False)
+    if result.returncode != 0 and not _is_non_systemd_error(result.stderr):
+        raise HostError(f"systemctl {action} {unit_name} failed: {result.stderr.strip()}")
+
+
 def _probe_service_state(
     root_dir: Path,
     unit_name: str,
@@ -1997,13 +2043,7 @@ def _probe_service_state(
     was_active = False
 
     if systemctl:
-        en_proc = _run_argv([systemctl, "is-enabled", unit_name], check=False)
-        out = en_proc.stdout.strip()
-        if out:
-            was_enabled = out.splitlines()[0].strip()
-        elif en_proc.returncode == 0:
-            was_enabled = "enabled"
-
+        was_enabled = _unit_enablement(systemctl, unit_name)
         act_proc = _run_argv([systemctl, "is-active", "--quiet", unit_name], check=False)
         was_active = act_proc.returncode == 0
 
@@ -2138,7 +2178,10 @@ def _handle_deploy_locked(
     backups_dir: Path,
 ) -> dict[str, Any]:
     # 0. Roll back or finalize any previously interrupted transaction BEFORE accepting a new deploy.
-    _recover_pending_transaction(root_dir, state_dir, manifest_path, backups_dir)
+    _recover_pending_transaction(
+        root_dir, state_dir, manifest_path, backups_dir,
+        systemctl=_systemctl_bin(payload, root_dir),
+    )
 
     prev_manifest = _read_json_if_exists(manifest_path)
     prev_files: dict[str, dict[str, Any]] = (
@@ -2371,16 +2414,22 @@ def _handle_deploy_locked_inner(
                 "recovery_records": [],
             }
 
-    # 2. Capture prior service state only on initial installation.
+    # 2. Rollback needs this attempt's state. Uninstall needs the original state.
     unit_name = str(payload.get("unit_name", "nginx.service"))
     unit_path = _validate_abs_host_path(
         str(payload.get("unit_path", "/etc/systemd/system/nginx.service"))
     )
     systemctl = _systemctl_bin(payload, root_dir)
+    enable_service = not merge_mode and payload.get("enable_service", True)
     if prev_manifest and isinstance(prev_manifest.get("service"), dict):
         service_state = dict(prev_manifest["service"])
+        service_before = (
+            _probe_service_state(root_dir, unit_name, unit_path, systemctl)
+            if enable_service and systemctl else None
+        )
     else:
         service_state = _probe_service_state(root_dir, unit_name, unit_path, systemctl)
+        service_before = service_state
 
     service_user = str(payload.get("service_user", "www-data"))
     service_group = str(payload.get("service_group", "www-data"))
@@ -2390,6 +2439,10 @@ def _handle_deploy_locked_inner(
         )
         for p in (payload.get("preserve_existing") or [])
     }
+    # Displace and back up a pre-existing unit on first install, but preserve
+    # subsequent local edits to the managed unit just like nginx.conf edits.
+    if unit_path in prev_files:
+        preserve_existing_set.add(unit_path)
 
     run_ldconfig_flag = bool(
         payload.get("run_ldconfig", False)
@@ -2432,7 +2485,7 @@ def _handle_deploy_locked_inner(
         if norm not in prev_files:
             return True
         # Compare managed config content AND mode against previous installed record.
-        return not _matches_installed(fs_target, prev_files[norm])
+        return not _matches_installed(fs_target, prev_files[norm], check_owner=True)
 
     # 3. Plan all host mutations, create pre-transaction backups, and persist recovery journal
     #    BEFORE making the first host change.
@@ -2522,24 +2575,26 @@ def _handle_deploy_locked_inner(
             _ensure_service_account(service_user, service_group, root_dir)
 
         # 5. Ensure directories exist, track newly created ones, and apply dir permissions.
-        _ensure_dirs_tracked(root_dir, ensure_dirs, created_dirs, staged_policy=staged_policy)
+        # Directory mode/owner requests apply only to directories we actually
+        # created this time, never to existing paths or earlier generations.
+        fresh_dirs: list[str] = []
+        _ensure_dirs_tracked(root_dir, ensure_dirs, fresh_dirs, staged_policy=staged_policy)
         for dp in dir_permissions:
             dp_path = str(dp["path"])
             dp_fd, newly_created = _open_dest_dir_fd(
                 root_dir, dp_path, create_missing=True, final_dest=dp_path
             )
             try:
-                seen_dirs = set(created_dirs)
-                for d in newly_created:
-                    if d not in seen_dirs:
-                        created_dirs.append(d)
-                        seen_dirs.add(d)
+                fresh_dirs.extend(newly_created)
+                if dp_path not in fresh_dirs:
+                    continue
                 os.fchmod(dp_fd, int(dp["mode"]) & 0o777)
                 dp_uid, dp_gid = _resolve_uid_gid(dp["owner"], dp["group"], root_dir)
                 if dp_uid is not None and dp_gid is not None and os.geteuid() == 0:
                     os.fchown(dp_fd, dp_uid, dp_gid)
             finally:
                 os.close(dp_fd)
+        created_dirs = list(dict.fromkeys([*created_dirs, *fresh_dirs]))
 
         def _install_one(
             host_path: str,
@@ -2733,7 +2788,15 @@ def _handle_deploy_locked_inner(
                 created_dirs,
             )
 
-        # 11. Save manifest atomically with mode 0600 (commit point).
+        # 11. Journal the service change before interacting with systemd so a
+        # failed enable or interrupted manifest write can still be rolled back.
+        if enable_service and systemctl:
+            tx_payload["service_before"] = service_before
+            _write_private_json(tx_path, tx_payload)
+            _reload_systemd(systemctl)
+            _change_enablement(systemctl, "enable", unit_name)
+
+        # 12. Save manifest atomically with mode 0600 (commit point).
         core_meta = (
             prev_manifest.get("core") or {}
             if merge_mode and prev_manifest
@@ -2752,29 +2815,22 @@ def _handle_deploy_locked_inner(
         }
         _write_private_json(manifest_path, manifest)
         tx_committed = True
-    except BaseException:
+    except BaseException as exc:
         if not tx_committed:
             try:
-                _recover_pending_transaction(root_dir, state_dir, manifest_path, backups_dir)
-            except Exception:
-                # Preserve transaction.json on disk for subsequent recovery if rollback fails.
-                pass
+                _recover_pending_transaction(
+                    root_dir, state_dir, manifest_path, backups_dir, systemctl=systemctl
+                )
+            except Exception as recovery_error:
+                raise HostError(
+                    f"{exc}. Rollback incomplete: {recovery_error}. "
+                    f"Recovery journal retained at {tx_path}"
+                ) from exc
         raise
 
     # Clean up transaction journal and any tx-only backups not referenced by committed manifest.
     _cleanup_unreferenced_tx_backups(backups_dir, install_id, manifest)
     tx_path.unlink(missing_ok=True)
-
-    # 12. Reload systemd and enable service if requested.
-    if not merge_mode and payload.get("enable_service", True) and systemctl:
-        reload_proc = _run_argv([systemctl, "daemon-reload"], check=False)
-        if reload_proc.returncode != 0 and not _is_non_systemd_error(reload_proc.stderr):
-            raise HostError(f"systemctl daemon-reload failed: {reload_proc.stderr.strip()}")
-        en_proc = _run_argv([systemctl, "enable", unit_name], check=False)
-        if en_proc.returncode != 0 and not _is_non_systemd_error(en_proc.stderr):
-            raise HostError(
-                f"systemctl enable {unit_name} failed: {en_proc.stderr.strip()}"
-            )
 
     return {
         "status": "ok",
@@ -2812,8 +2868,9 @@ def _handle_uninstall_locked(
     manifest_path = state_dir / MANIFEST_NAME
     backups_dir = state_dir / BACKUPS_DIR_NAME
 
+    systemctl = _systemctl_bin(payload, root_dir)
     tx_recovery = _recover_pending_transaction(
-        root_dir, state_dir, manifest_path, backups_dir
+        root_dir, state_dir, manifest_path, backups_dir, systemctl=systemctl
     )
 
     manifest = _read_json_if_exists(manifest_path)
@@ -2835,7 +2892,6 @@ def _handle_uninstall_locked(
             "recovery_records": [],
         }
 
-    systemctl = _systemctl_bin(payload, root_dir)
     service = manifest.get("service") or {}
     unit_name = str(service.get("unit_name", "nginx.service"))
     unit_path = str(service.get("unit_path", "/etc/systemd/system/nginx.service"))
@@ -2935,9 +2991,7 @@ def _handle_uninstall_locked(
 
     # 4. Reload systemd and restore prior service enablement & active state.
     if systemctl:
-        reload_proc = _run_argv([systemctl, "daemon-reload"], check=False)
-        if reload_proc.returncode != 0 and not _is_non_systemd_error(reload_proc.stderr):
-            raise HostError(f"systemctl daemon-reload failed: {reload_proc.stderr.strip()}")
+        _reload_systemd(systemctl)
 
         unit_now_exists = _any_unit_exists(root_dir, unit_name, unit_path)
         prior_enabled = str(service.get("prior_was_enabled", "not-found"))

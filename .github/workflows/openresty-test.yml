@@ -1,6 +1,7 @@
 name: OpenResty CI
 
 on:
+  workflow_call:
   push:
     branches:
       - master
@@ -75,6 +76,7 @@ jobs:
 
           pkg_file = Path(nginx_install.__file__).resolve()
           assert pkg_file.is_relative_to(Path("/tmp/nginx-install-wheel-env").resolve()), pkg_file
+          assert pkg_file.with_name("py.typed").is_file()
           for vendor in ("vanilla", "openresty", "openssl"):
               keys = get_vendor_keyring_bytes(vendor)
               assert b"BEGIN PGP PUBLIC KEY BLOCK" in keys, vendor

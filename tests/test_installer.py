@@ -1212,6 +1212,8 @@ def test_congen_preserves_source_config_fields(tmp_path: Path) -> None:
     src_cfg.core.sbin_path = Path("/opt/example/sbin/nginx")
     src_path = _write_config(tmp_path / "source.yaml", src_cfg)
     out_path = tmp_path / "out.yaml"
+    out_path.write_text("old output")
+    out_path.chmod(0o644)
 
     repo_root = Path(__file__).resolve().parent.parent
     congen_script = repo_root / "scripts" / "congen.py"
@@ -1225,6 +1227,7 @@ def test_congen_preserves_source_config_fields(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, proc.stderr
 
+    assert stat.S_IMODE(out_path.stat().st_mode) == 0o600
     out_cfg = Config.model_validate(yaml.safe_load(out_path.read_text(encoding="utf-8")))
     assert out_cfg.core.sbin_path == Path("/opt/example/sbin/nginx")
     enabled_names = {i.classname for i in out_cfg.installers if i.enabled}
