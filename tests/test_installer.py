@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import os
@@ -10,7 +9,6 @@ import stat
 import subprocess
 import sys
 import tarfile
-import tempfile
 
 import pytest
 import yaml
@@ -1812,7 +1810,7 @@ def test_workspace_cleanup_and_pruning_reject_symlinks_outside_workspace(tmp_pat
     # 1. Symlinked generations/ directory must be rejected by Workspace.clean
     ws_dir = tmp_path / "ws_clean_sym"
     ws = Workspace.open_or_create(ws_dir)
-    gen = ws.create_generation({"state": "built"})
+    ws.create_generation({"state": "built"})
     shutil.rmtree(ws.generations_dir)
     os.symlink(outside, ws.generations_dir)
     # Point marker at gen-victim inside the symlinked target
@@ -3006,6 +3004,7 @@ class IsolatedPlugin(BaseInstaller):
     flag_val: str = "demo"
 
     async def prepare(self, ctx):
+        ctx.logger.warning("Preparing isolated plugin %s", self.flag_val)
         ctx.core.configure_opts.append(f"--add-module=isolated-{{self.flag_val}}")
         ctx.needs_ldconfig = True
         Path({str(hook_log)!r}).write_text(
@@ -3125,6 +3124,10 @@ class IsolatedPlugin(BaseInstaller):
     try:
         await cfg.installers[0].prepare(ctx)
         assert "--add-module=isolated-v1" in ctx.core.configure_opts
+        assert any(
+            "Preparing isolated plugin v1" in path.read_text(encoding="utf-8")
+            for path in (ws / "logs").glob("*.log")
+        )
         assert ctx.needs_ldconfig is True
         prep_info = json.loads(hook_log.read_text(encoding="utf-8"))
         assert prep_info["pid"] != os.getpid()
@@ -3211,7 +3214,7 @@ def test_perl_man3_canonical_dest_and_uninstall_preflight_before_stop(tmp_path: 
     (root_dir / "usr" / "local" / "share" / "man").mkdir(parents=True)
     os.symlink("share/man", root_dir / "usr" / "local" / "man")
 
-    systemctl, state_file = _make_fake_systemctl(
+    systemctl, _ = _make_fake_systemctl(
         tmp_path, initially_enabled=True, initially_active=True
     )
 
@@ -4093,36 +4096,49 @@ def test_pcre1_and_pcre2_build_and_runtime_packages(tmp_path: Path) -> None:
     assert not any(p.startswith("libpcre") for p in r_no)
 
 
-@pytest.mark.asyncio
-async def test_subfilter_c23_memchr_compat_patch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+def _init_subfilter_repo(
+    repo_dir: Path,
+    source_content: str | None = None,
+    symlink_to: Path | None = None,
 ) -> None:
     git_env = _hermetic_git_env()
-    user = os.environ.get("USER", "nobody")
+    repo_dir.mkdir(parents=True)
+    subprocess.run(
+        ["git", "init", str(repo_dir)], check=True, capture_output=True, env=git_env
+    )
+    (repo_dir / "config").write_text(
+        "ngx_addon_name=ngx_http_subs_filter_module\n", encoding="utf-8"
+    )
+    target = repo_dir / "ngx_http_subs_filter_module.c"
+    if symlink_to is not None:
+        target.symlink_to(symlink_to)
+    elif source_content is not None:
+        target.write_text(source_content, encoding="utf-8")
+    subprocess.run(
+        ["git", "-C", str(repo_dir), "add", "."],
+        check=True,
+        capture_output=True,
+        env=git_env,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ],
+        check=True,
+        capture_output=True,
+        env=git_env,
+    )
 
-    def _init_repo(
-        repo_dir: Path,
-        source_content: str | None = None,
-        symlink_to: Path | None = None,
-    ) -> None:
-        repo_dir.mkdir(parents=True)
-        subprocess.run(["git", "init", str(repo_dir)], check=True, capture_output=True, env=git_env)
-        (repo_dir / "config").write_text("ngx_addon_name=ngx_http_subs_filter_module\n", encoding="utf-8")
-        target = repo_dir / "ngx_http_subs_filter_module.c"
-        if symlink_to is not None:
-            target.symlink_to(symlink_to)
-        elif source_content is not None:
-            target.write_text(source_content, encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True, env=git_env)
-        subprocess.run(
-            ["git", "-C", str(repo_dir), "-c", "commit.gpgsign=false", "commit", "-m", "init"],
-            check=True,
-            capture_output=True,
-            env=git_env,
-        )
 
+@pytest.fixture
+def subfilter_sources() -> tuple[str, str]:
     unpatched_c = (
         "static void *\n"
         "subs_memmem(const void *l, size_t l_len, const void *s, size_t s_len)\n"
@@ -4136,7 +4152,7 @@ async def test_subfilter_c23_memchr_compat_patch(
         "        return memchr(l, (int)*cs, l_len);\n"
         "    }\n"
         "\n"
-        "    /* the last position where its possible to find \"s\" in \"l\" */\n"
+        '    /* the last position where its possible to find "s" in "l" */\n'
         "    last = (char *)cl + l_len - s_len;\n"
         "    return NULL;\n"
         "}\n"
@@ -4145,44 +4161,90 @@ async def test_subfilter_c23_memchr_compat_patch(
         "return memchr(l, (int)*cs, l_len);",
         "return (void *) memchr(l, (int)*cs, l_len);",
     )
-    drifted_c = unpatched_c.replace("if (s_len == 1)", "if (1 == s_len)")
+    return unpatched_c, already_fixed_c
 
-    # 1. Upstream unpatched checkout receives C23 const-cast compatibility patch (static & dynamic)
+
+@pytest.fixture
+def subfilter_repo(tmp_path: Path, subfilter_sources: tuple[str, str]) -> Path:
+    unpatched_c, _ = subfilter_sources
     repo_unpatched = tmp_path / "repo_unpatched"
-    _init_repo(repo_unpatched, source_content=unpatched_c)
-    for is_dynamic, expected_flag in ((False, "--add-module="), (True, "--add-dynamic-module=")):
-        mod = SubFilterInstaller(enabled=True, dynamic=is_dynamic, url=repo_unpatched.as_uri())
-        ws = tmp_path / f"ws_dyn_{is_dynamic}"
-        ws.mkdir()
-        ctx = Context(Config(installers=[mod]), ws, dry_run=False, verbose=False, quiet=True, user=user)
-        git_apply_users: list[str | None] = []
-        orig_run_cmd = ctx.run_cmd
+    _init_subfilter_repo(repo_unpatched, source_content=unpatched_c)
+    return repo_unpatched
 
-        async def _tracking_run_cmd(cmds, *args, _orig=orig_run_cmd, _users=git_apply_users, **kwargs):
-            if isinstance(cmds, list) and "apply" in cmds:
-                _users.append(kwargs.get("user"))
-            return await _orig(cmds, *args, **kwargs)
 
-        monkeypatch.setattr(ctx, "run_cmd", _tracking_run_cmd)
-        try:
-            await mod.prepare(ctx)
-            patched_file = ctx.modules_dir / mod.git_dest / "ngx_http_subs_filter_module.c"
-            assert patched_file.read_text(encoding="utf-8") == already_fixed_c
-            assert git_apply_users == [user, user]
-            assert any(
-                opt.startswith(expected_flag) and "substitution_filter" in opt
-                for opt in ctx.core.configure_opts
-            )
-        finally:
-            await ctx.aclose()
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("is_dynamic", "expected_flag"),
+    [(False, "--add-module="), (True, "--add-dynamic-module=")],
+)
+async def test_subfilter_c23_memchr_compat_patch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subfilter_repo: Path,
+    subfilter_sources: tuple[str, str],
+    is_dynamic: bool,
+    expected_flag: str,
+) -> None:
+    user = os.environ.get("USER", "nobody")
+    _, already_fixed_c = subfilter_sources
+    mod = SubFilterInstaller(
+        enabled=True, dynamic=is_dynamic, url=subfilter_repo.as_uri()
+    )
+    ws = tmp_path / f"ws_dyn_{is_dynamic}"
+    ws.mkdir()
+    ctx = Context(
+        Config(installers=[mod]),
+        ws,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
+    git_apply_users: list[str | None] = []
+    orig_run_cmd = ctx.run_cmd
 
+    async def _tracking_run_cmd(
+        cmds, *args, _orig=orig_run_cmd, _users=git_apply_users, **kwargs
+    ):
+        if isinstance(cmds, list) and "apply" in cmds:
+            _users.append(kwargs.get("user"))
+        return await _orig(cmds, *args, **kwargs)
+
+    monkeypatch.setattr(ctx, "run_cmd", _tracking_run_cmd)
+    try:
+        await mod.prepare(ctx)
+        patched_file = ctx.modules_dir / mod.git_dest / "ngx_http_subs_filter_module.c"
+        assert patched_file.read_text(encoding="utf-8") == already_fixed_c
+        assert git_apply_users == [user, user]
+        assert any(
+            opt.startswith(expected_flag) and "substitution_filter" in opt
+            for opt in ctx.core.configure_opts
+        )
+    finally:
+        await ctx.aclose()
+
+
+@pytest.mark.asyncio
+async def test_subfilter_fixed_and_drifted_sources(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, subfilter_sources: tuple[str, str]
+) -> None:
+    user = os.environ.get("USER", "nobody")
+    unpatched_c, already_fixed_c = subfilter_sources
+    drifted_c = unpatched_c.replace("if (s_len == 1)", "if (1 == s_len)")
     # 2. Already-fixed fork/upstream checkout succeeds quietly without warning
     repo_fixed = tmp_path / "repo_fixed"
-    _init_repo(repo_fixed, source_content=already_fixed_c)
+    _init_subfilter_repo(repo_fixed, source_content=already_fixed_c)
     mod2 = SubFilterInstaller(enabled=True, url=repo_fixed.as_uri())
     ws2 = tmp_path / "ws2"
     ws2.mkdir()
-    ctx2 = Context(Config(installers=[mod2]), ws2, dry_run=False, verbose=False, quiet=True, user=user)
+    ctx2 = Context(
+        Config(installers=[mod2]),
+        ws2,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
     ctx2.logger.addHandler(caplog.handler)
     try:
         caplog.clear()
@@ -4196,12 +4258,17 @@ async def test_subfilter_c23_memchr_compat_patch(
 
     # 3. Drifted/unmatched source variation logs a visible warning without failing
     repo_drifted = tmp_path / "repo_drifted"
-    _init_repo(repo_drifted, source_content=drifted_c)
+    _init_subfilter_repo(repo_drifted, source_content=drifted_c)
     mod_drift = SubFilterInstaller(enabled=True, url=repo_drifted.as_uri())
     ws_drift = tmp_path / "ws_drift"
     ws_drift.mkdir()
     ctx_drift = Context(
-        Config(installers=[mod_drift]), ws_drift, dry_run=False, verbose=False, quiet=True, user=user
+        Config(installers=[mod_drift]),
+        ws_drift,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
     )
     ctx_drift.logger.addHandler(caplog.handler)
     try:
@@ -4218,76 +4285,114 @@ async def test_subfilter_c23_memchr_compat_patch(
         ctx_drift.logger.removeHandler(caplog.handler)
         await ctx_drift.aclose()
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_stage", ["check_128", "apply_fail"])
+async def test_subfilter_patch_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    subfilter_repo: Path,
+    fail_stage: str,
+) -> None:
+    user = os.environ.get("USER", "nobody")
     # 4. Operational git apply --check failure (exit 128) and apply failure must propagate
     from nginx_install.context import Result
 
-    for fail_stage in ("check_128", "apply_fail"):
-        mod_err = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
-        ws_err = tmp_path / f"ws_{fail_stage}"
-        ws_err.mkdir()
-        ctx_err = Context(
-            Config(installers=[mod_err]), ws_err, dry_run=False, verbose=False, quiet=True, user=user
-        )
-        orig_run = ctx_err.run_cmd
+    mod_err = SubFilterInstaller(enabled=True, url=subfilter_repo.as_uri())
+    ws_err = tmp_path / f"ws_{fail_stage}"
+    ws_err.mkdir()
+    ctx_err = Context(
+        Config(installers=[mod_err]),
+        ws_err,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
+    orig_run = ctx_err.run_cmd
 
-        async def _faulty_run(cmds, *args, _orig=orig_run, _stage=fail_stage, **kwargs):
-            if isinstance(cmds, list) and "apply" in cmds:
-                if _stage == "check_128" and "--check" in cmds:
-                    return Result(128, io.StringIO(""), io.StringIO("fatal: git error"), cmds)
-                if _stage == "apply_fail" and "--check" not in cmds:
-                    return Result(1, io.StringIO(""), io.StringIO("error: apply failed"), cmds)
-            return await _orig(cmds, *args, **kwargs)
+    async def _faulty_run(cmds, *args, _orig=orig_run, _stage=fail_stage, **kwargs):
+        if isinstance(cmds, list) and "apply" in cmds:
+            if _stage == "check_128" and "--check" in cmds:
+                return Result(
+                    128, io.StringIO(""), io.StringIO("fatal: git error"), cmds
+                )
+            if _stage == "apply_fail" and "--check" not in cmds:
+                return Result(
+                    1, io.StringIO(""), io.StringIO("error: apply failed"), cmds
+                )
+        return await _orig(cmds, *args, **kwargs)
 
-        monkeypatch.setattr(ctx_err, "run_cmd", _faulty_run)
-        try:
-            with pytest.raises(subprocess.CalledProcessError) as exc_info:
-                await mod_err.prepare(ctx_err)
-            assert exc_info.value.returncode == (128 if fail_stage == "check_128" else 1)
-        finally:
-            await ctx_err.aclose()
+    monkeypatch.setattr(ctx_err, "run_cmd", _faulty_run)
+    try:
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            await mod_err.prepare(ctx_err)
+        assert exc_info.value.returncode == (128 if fail_stage == "check_128" else 1)
+    finally:
+        await ctx_err.aclose()
 
-    # 4b. Unreadable source file (git apply returns 1) must raise rather than warn as drift
-    if os.geteuid() != 0:
-        mod_unreadable = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
-        ws_unreadable = tmp_path / "ws_unreadable"
-        ws_unreadable.mkdir()
-        ctx_unreadable = Context(
-            Config(installers=[mod_unreadable]),
-            ws_unreadable,
-            dry_run=False,
-            verbose=False,
-            quiet=True,
-            user=user,
-        )
-        orig_git_clone = ctx_unreadable.git_clone
-        chmod_target: Path | None = None
 
-        async def _clone_and_make_unreadable(url, dest, **kwargs):
-            nonlocal chmod_target
-            out = await orig_git_clone(url, dest, **kwargs)
-            chmod_target = out / "ngx_http_subs_filter_module.c"
-            os.chmod(chmod_target, 0o000)
-            return out
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="Root can read mode 000 files")
+async def test_subfilter_unreadable_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subfilter_repo: Path
+) -> None:
+    user = os.environ.get("USER", "nobody")
+    mod_unreadable = SubFilterInstaller(enabled=True, url=subfilter_repo.as_uri())
+    ws_unreadable = tmp_path / "ws_unreadable"
+    ws_unreadable.mkdir()
+    ctx_unreadable = Context(
+        Config(installers=[mod_unreadable]),
+        ws_unreadable,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
+    orig_git_clone = ctx_unreadable.git_clone
+    chmod_target: Path | None = None
 
-        monkeypatch.setattr(ctx_unreadable, "git_clone", _clone_and_make_unreadable)
-        try:
-            with pytest.raises(subprocess.CalledProcessError) as exc_info:
-                await mod_unreadable.prepare(ctx_unreadable)
-            assert exc_info.value.returncode == 128
-        finally:
-            if chmod_target is not None and chmod_target.exists():
-                os.chmod(chmod_target, 0o644)
-            await ctx_unreadable.aclose()
+    async def _clone_and_make_unreadable(url, dest, **kwargs):
+        nonlocal chmod_target
+        out = await orig_git_clone(url, dest, **kwargs)
+        chmod_target = out / "ngx_http_subs_filter_module.c"
+        os.chmod(chmod_target, 0o000)
+        return out
 
+    monkeypatch.setattr(ctx_unreadable, "git_clone", _clone_and_make_unreadable)
+    try:
+        with pytest.raises(subprocess.CalledProcessError) as exc_info:
+            await mod_unreadable.prepare(ctx_unreadable)
+        assert exc_info.value.returncode == 128
+    finally:
+        if chmod_target is not None and chmod_target.exists():
+            os.chmod(chmod_target, 0o644)
+        await ctx_unreadable.aclose()
+
+
+@pytest.mark.asyncio
+async def test_subfilter_symlinks_and_dry_run(
+    tmp_path: Path, subfilter_repo: Path, subfilter_sources: tuple[str, str]
+) -> None:
+    user = os.environ.get("USER", "nobody")
+    unpatched_c, _ = subfilter_sources
+    repo_unpatched = subfilter_repo
     # 5. Symlinked source file pointing outside module dir must never be modified
     outside = tmp_path / "outside.c"
     outside.write_text(unpatched_c, encoding="utf-8")
     repo_sym = tmp_path / "repo_sym"
-    _init_repo(repo_sym, symlink_to=outside)
+    _init_subfilter_repo(repo_sym, symlink_to=outside)
     mod3 = SubFilterInstaller(enabled=True, url=repo_sym.as_uri())
     ws3 = tmp_path / "ws3"
     ws3.mkdir()
-    ctx3 = Context(Config(installers=[mod3]), ws3, dry_run=False, verbose=False, quiet=True, user=user)
+    ctx3 = Context(
+        Config(installers=[mod3]),
+        ws3,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
     try:
         await mod3.prepare(ctx3)
         assert outside.read_text(encoding="utf-8") == unpatched_c
@@ -4337,7 +4442,14 @@ async def test_subfilter_c23_memchr_compat_patch(
     mod4 = SubFilterInstaller(enabled=True, url=repo_unpatched.as_uri())
     ws4 = tmp_path / "ws4"
     ws4.mkdir()
-    ctx4 = Context(Config(installers=[mod4]), ws4, dry_run=True, verbose=False, quiet=True, user=user)
+    ctx4 = Context(
+        Config(installers=[mod4]),
+        ws4,
+        dry_run=True,
+        verbose=False,
+        quiet=True,
+        user=user,
+    )
     try:
         await mod4.prepare(ctx4)
         assert not (ctx4.modules_dir / mod4.git_dest).exists()

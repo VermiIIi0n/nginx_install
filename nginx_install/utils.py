@@ -26,7 +26,7 @@ def write_private_yaml(path: Path, model: BaseModel, *, replace: bool = False) -
         if replace:
             os.replace(name, path)
         else:
-            # The CLI creates a config only if the path is still unused after the prompt.
+            # The path must still be unused after the prompt.
             os.link(name, path)
     finally:
         Path(name).unlink(missing_ok=True)

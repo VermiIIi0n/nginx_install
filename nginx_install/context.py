@@ -120,7 +120,9 @@ def resolve_privileged_host_helper(
 
     Refuses to run a user-writable checkout or virtualenv copy of host.py.
     """
-    candidates = tuple(trusted_paths) if trusted_paths is not None else TRUSTED_HOST_HELPER_PATHS
+    candidates = (
+        tuple(trusted_paths) if trusted_paths is not None else TRUSTED_HOST_HELPER_PATHS
+    )
     for cand in candidates:
         if _is_root_protected_path(cand):
             return cand
@@ -136,13 +138,41 @@ def resolve_privileged_host_helper(
     )
 
 
+def _helper_destination(dest: Path | None, is_live_root: bool) -> Path:
+    if dest is None:
+        if (
+            is_live_root
+            and Path("/usr/local").exists()
+            and not _is_root_protected_dir(Path("/usr/local"))
+        ):
+            dest = FALLBACK_TRUSTED_HOST_HELPER_PATH
+        else:
+            dest = DEFAULT_TRUSTED_HOST_HELPER_PATH
+
+    if not dest.is_absolute() or ".." in dest.parts or dest == Path("/"):
+        raise ValueError(f"Invalid helper destination path: {dest!r}")
+    return dest
+
+
+def _verify_helper_parent(parent: Path) -> None:
+    """Require a root-protected ancestor before creating subdirectories."""
+    existing_anc = parent
+    while not existing_anc.exists() and existing_anc != Path("/"):
+        existing_anc = existing_anc.parent
+    if not _is_root_protected_dir(existing_anc):
+        raise PermissionError(
+            f"Refusing to install privileged host helper under non-root-protected "
+            f"directory {existing_anc}"
+        )
+
+
 def install_trusted_host_helper(
     dest: Path | None = None,
     *,
     root_dir: Path = Path("/"),
     source_path: Path | None = None,
 ) -> Path:
-    """Atomically install host.py into a root-protected directory (0755 dirs, 0644 file)."""
+    """Install host.py under a root-protected directory with mode 0644."""
     resolved_root = root_dir.resolve()
     is_live_root = resolved_root == Path("/")
     if is_live_root and os.geteuid() != 0:
@@ -151,15 +181,7 @@ def install_trusted_host_helper(
             "(run with: sudo nginx-install install-helper)"
         )
 
-    if dest is None:
-        if is_live_root and Path("/usr/local").exists() and not _is_root_protected_dir(Path("/usr/local")):
-            dest = FALLBACK_TRUSTED_HOST_HELPER_PATH
-        else:
-            dest = DEFAULT_TRUSTED_HOST_HELPER_PATH
-
-    if not dest.is_absolute() or ".." in dest.parts or dest == Path("/"):
-        raise ValueError(f"Invalid helper destination path: {dest!r}")
-
+    dest = _helper_destination(dest, is_live_root)
     src = source_path if source_path is not None else HOST_SCRIPT_PATH
     if not src.is_file():
         raise FileNotFoundError(f"Host helper source file not found: {src}")
@@ -168,16 +190,8 @@ def install_trusted_host_helper(
     norm_dest = os.path.normpath(str(dest))
     norm_parent = os.path.dirname(norm_dest)
 
-    # On live '/', verify existing ancestor chain is already root-protected before creating subdirs.
     if is_live_root:
-        existing_anc = Path(norm_parent)
-        while not existing_anc.exists() and existing_anc != Path("/"):
-            existing_anc = existing_anc.parent
-        if not _is_root_protected_dir(existing_anc):
-            raise PermissionError(
-                f"Refusing to install privileged host helper under non-root-protected "
-                f"directory {existing_anc}"
-            )
+        _verify_helper_parent(Path(norm_parent))
 
     parent_fd, newly_created = host._open_dest_dir_fd(
         resolved_root,
@@ -186,25 +200,26 @@ def install_trusted_host_helper(
         final_dest=norm_dest,
     )
     try:
-        if is_live_root and os.geteuid() == 0:
+        owner_id = 0 if is_live_root else None
+        if is_live_root:
             for created_dir in newly_created:
                 os.lchown(created_dir, 0, 0)
                 os.chmod(created_dir, 0o755)
-        uid = 0 if (is_live_root and os.geteuid() == 0) else None
-        gid = 0 if (is_live_root and os.geteuid() == 0) else None
         host._write_file_atomic_in_dir_fd(
             parent_fd,
             os.path.basename(norm_dest),
             data,
             0o644,
-            uid=uid,
-            gid=gid,
+            uid=owner_id,
+            gid=owner_id,
         )
     finally:
         os.close(parent_fd)
 
     installed_path = (
-        Path(norm_dest) if is_live_root else host._resolve_on_root(resolved_root, norm_dest)
+        Path(norm_dest)
+        if is_live_root
+        else host._resolve_on_root(resolved_root, norm_dest)
     )
     if is_live_root and not _is_root_protected_path(installed_path):
         raise PermissionError(
@@ -213,8 +228,145 @@ def install_trusted_host_helper(
     return installed_path
 
 
+def _command_argv(cmds: str | Sequence[str], shell: bool) -> list[str]:
+    if shell:
+        if not isinstance(cmds, str):
+            raise ValueError("shell=True requires a single command string")
+        raw_argv = ["/bin/bash", "-c", cmds]
+    else:
+        if isinstance(cmds, str):
+            raise ValueError(
+                "String commands require shell=True; pass an argument "
+                "sequence for shell=False"
+            )
+        raw_argv = [str(part) for part in cmds]
+        if not raw_argv:
+            raise ValueError("Command argument sequence must not be empty")
+    return raw_argv
+
+
+def _set_process_user(
+    user: str | None,
+    allow_root: bool,
+    popen_kw: dict[str, Any],
+    env: dict[str, str] | None,
+) -> dict[str, str]:
+    if user is None or (not allow_root and not user):
+        raise PermissionError(
+            "Refusing to execute build command as root; specify a non-root build user"
+        )
+    try:
+        pw = pwd.getpwnam(user)
+    except KeyError as exc:
+        if allow_root:
+            raise
+        raise PermissionError(f"Configured build user {user!r} does not exist") from exc
+    if not allow_root and pw.pw_uid == 0:
+        raise PermissionError(
+            f"Refusing to execute build command as root account {user!r}"
+        )
+    extra_groups = _safe_getgrouplist(pw.pw_name, pw.pw_gid)
+    popen_kw["user"] = pw.pw_uid
+    popen_kw["group"] = pw.pw_gid
+    popen_kw["extra_groups"] = extra_groups
+    base_env = dict(os.environ) if env is None else env
+    base_env["USER"] = pw.pw_name
+    base_env["LOGNAME"] = pw.pw_name
+    base_env["HOME"] = pw.pw_dir
+    return base_env
+
+
+def _sudo_argv(argv: list[str], user: str, allow_root: bool) -> list[str]:
+    if user == "root":
+        if not allow_root:
+            raise PermissionError("Refusing to execute unprivileged command as root")
+        return ["sudo", "--", *argv]
+    if not allow_root:
+        try:
+            target_pw = pwd.getpwnam(user)
+        except KeyError:
+            target_pw = None
+        if target_pw is not None and target_pw.pw_uid == 0:
+            raise PermissionError(
+                f"Refusing to execute unprivileged command as root account {user!r}"
+            )
+    return ["sudo", "-u", user, "--", *argv]
+
+
+def _drain_stream(
+    stream: Any, target: io.StringIO, mirror: bool, all_secrets: Sequence[str]
+) -> None:
+    line_buf = ""
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            text = (
+                chunk.decode("utf-8", errors="replace")
+                if isinstance(chunk, bytes)
+                else chunk
+            )
+            target.write(text)
+            if mirror:
+                line_buf += text
+                if "\n" in line_buf:
+                    completed, line_buf = line_buf.rsplit("\n", 1)
+                    print(
+                        redact_text(completed + "\n", all_secrets), end="", flush=True
+                    )
+        if mirror and line_buf:
+            print(redact_text(line_buf, all_secrets), end="", flush=True)
+    finally:
+        stream.close()
+
+
+def _capture_output(
+    proc: subprocess.Popen[bytes],
+    stdin_data: bytes | str | None,
+    mirror_stdout: bool,
+    all_secrets: Sequence[str],
+) -> tuple[io.StringIO, io.StringIO]:
+    out_io = io.StringIO()
+    err_io = io.StringIO()
+    if proc.stdout is None or proc.stderr is None:
+        raise RuntimeError("subprocess stdout or stderr pipe is unavailable")
+
+    t_out = threading.Thread(
+        target=_drain_stream,
+        args=(proc.stdout, out_io, mirror_stdout, all_secrets),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_stream,
+        args=(proc.stderr, err_io, False, all_secrets),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+
+    if stdin_data is not None and proc.stdin is not None:
+        raw_in = (
+            stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
+        )
+        try:
+            proc.stdin.write(raw_in)
+        except BrokenPipeError:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+
+    t_out.join()
+    t_err.join()
+    proc.wait()
+    return out_io, err_io
+
+
 class _ScopedCoreProxy:
-    """Per-installer view over ctx.core during parallel prepare to keep option ordering deterministic."""
+    """Collect per-installer flags for merging in configuration order."""
 
     def __init__(self, core: Any):
         object.__setattr__(self, "_core", core)
@@ -434,15 +586,7 @@ class Context:
 
         self._secrets_lock = threading.Lock()
         self._secrets: set[str] = set()
-        if cfg.network.proxy:
-            self.register_url_secrets(cfg.network.proxy)
-        for inst in cfg.installers:
-            url_val = getattr(inst, "url", None)
-            if isinstance(url_val, str) and url_val:
-                self.register_url_secrets(url_val)
-            lk_val = getattr(inst, "license_key", None)
-            if isinstance(lk_val, str) and lk_val:
-                self.register_secret(lk_val)
+        self._register_config_secrets(cfg)
 
         proxy = cfg.network.proxy
         sys_proxies = getproxies()
@@ -474,6 +618,17 @@ class Context:
         self._procs_lock = threading.Lock()
         self._active_procs: set[subprocess.Popen[Any]] = set()
 
+    def _register_config_secrets(self, cfg: Config) -> None:
+        if cfg.network.proxy:
+            self.register_url_secrets(cfg.network.proxy)
+        for inst in cfg.installers:
+            url_val = getattr(inst, "url", None)
+            if isinstance(url_val, str) and url_val:
+                self.register_url_secrets(url_val)
+            lk_val = getattr(inst, "license_key", None)
+            if isinstance(lk_val, str) and lk_val:
+                self.register_secret(lk_val)
+
     def register_secret(self, secret: str) -> None:
         if secret:
             with self._secrets_lock:
@@ -504,7 +659,7 @@ class Context:
             pass
 
     def ensure_build_dir_owned(self, path: Path) -> Path:
-        """Create a directory inside the build workspace and chown it to build_user when root."""
+        """Create a workspace directory owned by the build user."""
         missing: list[Path] = []
         cursor = path
         while not cursor.exists() and cursor != cursor.parent:
@@ -590,9 +745,20 @@ class Context:
         *args: Any,
         **kwargs: Any,
     ) -> _T:
-        """Run blocking work on this Context's dedicated executor so shutdown can join it."""
+        """Use the context executor so shutdown can join blocking tasks."""
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._executor, partial(func, *args, **kwargs))
+        return await loop.run_in_executor(
+            self._executor, partial(func, *args, **kwargs)
+        )
+
+    def register_process(self, proc: subprocess.Popen[Any]) -> None:
+        """Track a command or plugin worker for cancellation."""
+        with self._procs_lock:
+            self._active_procs.add(proc)
+
+    def unregister_process(self, proc: subprocess.Popen[Any]) -> None:
+        with self._procs_lock:
+            self._active_procs.discard(proc)
 
     def terminate_active_processes(self) -> None:
         with self._procs_lock:
@@ -605,7 +771,7 @@ class Context:
                 pass
 
     def stop_active_commands(self) -> None:
-        """Terminate any still-running background commands and wait for worker threads."""
+        """Stop active commands and wait for worker threads."""
         self.terminate_active_processes()
         self._executor.shutdown(wait=True)
 
@@ -660,6 +826,42 @@ class Context:
             ),
         )
 
+    def _command_identity(
+        self,
+        argv: list[str],
+        user: str | None,
+        allow_root: bool,
+        popen_kw: dict[str, Any],
+        env: dict[str, str] | None,
+    ) -> tuple[list[str], dict[str, str] | None]:
+        current_euid = os.geteuid()
+        try:
+            current_user = pwd.getpwuid(current_euid).pw_name
+        except KeyError:
+            current_user = ""
+
+        effective_user = user
+        if effective_user is None and current_euid == 0 and not allow_root:
+            effective_user = self.user
+        if current_euid == 0 and not allow_root:
+            env = _set_process_user(effective_user, False, popen_kw, env)
+        elif effective_user is not None and effective_user != current_user:
+            if current_euid == 0:
+                env = _set_process_user(effective_user, True, popen_kw, env)
+            else:
+                argv = _sudo_argv(argv, effective_user, allow_root)
+        return argv, env
+
+    def _command_secrets(
+        self, raw_argv: list[str], redact_secrets: Sequence[str]
+    ) -> tuple[str, ...]:
+        secrets_pool: list[str] = list(self.get_registered_secrets())
+        secrets_pool.extend(redact_secrets)
+        for part in raw_argv:
+            if "://" in part or "@" in part:
+                secrets_pool.extend(extract_url_secrets(part))
+        return tuple(sorted({s for s in secrets_pool if s}, key=len, reverse=True))
+
     def sync_run_cmd(
         self,
         cmds: str | Sequence[str],
@@ -677,25 +879,8 @@ class Context:
     ) -> Result:
         cwd_str = str(cwd) if isinstance(cwd, Path) else cwd
 
-        if shell:
-            if not isinstance(cmds, str):
-                raise ValueError("shell=True requires a single command string")
-            raw_argv = ["/bin/bash", "-c", cmds]
-        else:
-            if isinstance(cmds, str):
-                raise ValueError(
-                    "String commands require shell=True; pass an argument sequence for shell=False"
-                )
-            raw_argv = [str(part) for part in cmds]
-            if not raw_argv:
-                raise ValueError("Command argument sequence must not be empty")
-
-        secrets_pool: list[str] = list(self.get_registered_secrets())
-        secrets_pool.extend(redact_secrets)
-        for part in raw_argv:
-            if "://" in part or "@" in part:
-                secrets_pool.extend(extract_url_secrets(part))
-        all_secrets = tuple(sorted({s for s in secrets_pool if s}, key=len, reverse=True))
+        raw_argv = _command_argv(cmds, shell)
+        all_secrets = self._command_secrets(raw_argv, redact_secrets)
         safe_display_argv = redact_argv(raw_argv, all_secrets)
 
         rendered = shlex.join(safe_display_argv)
@@ -706,75 +891,11 @@ class Context:
         if self.dry_run and not run_in_dry:
             return Result(0, None, None, safe_display_argv, redact_secrets=all_secrets)
 
-        exec_argv = list(raw_argv)
         popen_kw: dict[str, Any] = dict(kw)
         proc_env: dict[str, str] | None = dict(env) if env is not None else None
-
-        current_euid = os.geteuid()
-        try:
-            current_user = pwd.getpwuid(current_euid).pw_name
-        except KeyError:
-            current_user = ""
-
-        effective_user = user
-        if effective_user is None and current_euid == 0 and not allow_root:
-            effective_user = self.user
-
-        if not allow_root:
-            if current_euid == 0:
-                if not effective_user:
-                    raise PermissionError(
-                        "Refusing to execute build command as root; specify a non-root build user"
-                    )
-                try:
-                    pw = pwd.getpwnam(effective_user)
-                except KeyError as exc:
-                    raise PermissionError(
-                        f"Configured build user {effective_user!r} does not exist"
-                    ) from exc
-                if pw.pw_uid == 0:
-                    raise PermissionError(
-                        f"Refusing to execute build command as root account {effective_user!r}"
-                    )
-                extra_groups = _safe_getgrouplist(pw.pw_name, pw.pw_gid)
-                popen_kw["user"] = pw.pw_uid
-                popen_kw["group"] = pw.pw_gid
-                popen_kw["extra_groups"] = extra_groups
-                base_env = dict(os.environ) if proc_env is None else proc_env
-                base_env["USER"] = pw.pw_name
-                base_env["LOGNAME"] = pw.pw_name
-                base_env["HOME"] = pw.pw_dir
-                proc_env = base_env
-            elif effective_user is not None and effective_user != current_user:
-                if effective_user == "root":
-                    raise PermissionError(
-                        "Refusing to execute unprivileged command as root"
-                    )
-                try:
-                    target_pw = pwd.getpwnam(effective_user)
-                except KeyError:
-                    target_pw = None
-                if target_pw is not None and target_pw.pw_uid == 0:
-                    raise PermissionError(
-                        f"Refusing to execute unprivileged command as root account {effective_user!r}"
-                    )
-                exec_argv = ["sudo", "-u", effective_user, "--", *exec_argv]
-        elif effective_user is not None and effective_user != current_user:
-            if current_euid == 0:
-                pw = pwd.getpwnam(effective_user)
-                extra_groups = _safe_getgrouplist(pw.pw_name, pw.pw_gid)
-                popen_kw["user"] = pw.pw_uid
-                popen_kw["group"] = pw.pw_gid
-                popen_kw["extra_groups"] = extra_groups
-                base_env = dict(os.environ) if proc_env is None else proc_env
-                base_env["USER"] = pw.pw_name
-                base_env["LOGNAME"] = pw.pw_name
-                base_env["HOME"] = pw.pw_dir
-                proc_env = base_env
-            elif effective_user == "root":
-                exec_argv = ["sudo", "--", *exec_argv]
-            else:
-                exec_argv = ["sudo", "-u", effective_user, "--", *exec_argv]
+        exec_argv, proc_env = self._command_identity(
+            raw_argv, user, allow_root, popen_kw, proc_env
+        )
 
         stdin_opt = subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL
         proc = subprocess.Popen(
@@ -787,62 +908,15 @@ class Context:
             env=proc_env,
             **popen_kw,
         )
-        with self._procs_lock:
-            self._active_procs.add(proc)
+        self.register_process(proc)
 
         try:
-            out_io = io.StringIO()
-            err_io = io.StringIO()
-            if proc.stdout is None or proc.stderr is None:
-                raise RuntimeError("subprocess stdout or stderr pipe is unavailable")
-
-            def _drain_stream(stream: io.BufferedReader | Any, target: io.StringIO, mirror: bool) -> None:
-                line_buf = ""
-                try:
-                    while True:
-                        chunk = stream.read(8192)
-                        if not chunk:
-                            break
-                        text = chunk.decode("utf-8", errors="replace") if isinstance(chunk, bytes) else chunk
-                        target.write(text)
-                        if mirror:
-                            line_buf += text
-                            if "\n" in line_buf:
-                                completed, line_buf = line_buf.rsplit("\n", 1)
-                                print(redact_text(completed + "\n", all_secrets), end="", flush=True)
-                    if mirror and line_buf:
-                        print(redact_text(line_buf, all_secrets), end="", flush=True)
-                finally:
-                    stream.close()
-
             mirror_stdout = self.verbose and not self.quiet and mirror_output
-            t_out = threading.Thread(
-                target=_drain_stream, args=(proc.stdout, out_io, mirror_stdout), daemon=True
+            out_io, err_io = _capture_output(
+                proc, stdin_data, mirror_stdout, all_secrets
             )
-            t_err = threading.Thread(
-                target=_drain_stream, args=(proc.stderr, err_io, False), daemon=True
-            )
-            t_out.start()
-            t_err.start()
-
-            if stdin_data is not None and proc.stdin is not None:
-                raw_in = stdin_data.encode("utf-8") if isinstance(stdin_data, str) else stdin_data
-                try:
-                    proc.stdin.write(raw_in)
-                except BrokenPipeError:
-                    pass
-                finally:
-                    try:
-                        proc.stdin.close()
-                    except BrokenPipeError:
-                        pass
-
-            t_out.join()
-            t_err.join()
-            proc.wait()
         finally:
-            with self._procs_lock:
-                self._active_procs.discard(proc)
+            self.unregister_process(proc)
 
         return Result(
             proc.returncode,
@@ -944,6 +1018,48 @@ class Context:
         finally:
             self.progress.remove_task(task)
 
+    async def _resolve_explicit_ref(
+        self, url: str, ref: str, url_secrets: Sequence[str]
+    ) -> tuple[str, str]:
+        clean_ref = validate_git_ref(ref)
+        if is_git_commit_sha(clean_ref):
+            return clean_ref.lower(), clean_ref.lower()
+        rs = await self.run_cmd(
+            [
+                "git",
+                "ls-remote",
+                "--",
+                url,
+                f"refs/tags/{clean_ref}^{{}}",
+                f"refs/tags/{clean_ref}",
+                f"refs/heads/{clean_ref}",
+                clean_ref,
+            ],
+            user=self.build_user,
+            redact_secrets=url_secrets,
+        )
+        rs.raise_for_returncode()
+        lines = [
+            line.strip().split("\t", 1)
+            for line in rs.get_output_str().splitlines()
+            if "\t" in line.strip()
+        ]
+        # Prefer peeled annotated tag, then lightweight tag, then branch/other ref
+        for suffix in (
+            f"refs/tags/{clean_ref}^{{}}",
+            f"refs/tags/{clean_ref}",
+            f"refs/heads/{clean_ref}",
+        ):
+            for sha, rname in lines:
+                if rname == suffix and is_git_commit_sha(sha):
+                    return clean_ref, sha.lower()
+        for sha, _ in lines:
+            if is_git_commit_sha(sha):
+                return clean_ref, sha.lower()
+        raise RuntimeError(
+            f"Could not resolve Git ref {clean_ref!r} in {redact_url(url)}"
+        )
+
     async def _resolve_git_target(
         self,
         url: str,
@@ -951,42 +1067,11 @@ class Context:
         ref: str | None = None,
         prefer_release_tag: bool = False,
     ) -> tuple[str, str]:
-        """Resolve `(ref_label, commit_sha)` from a remote Git repository via `git ls-remote`."""
+        """Resolve the remote Git ref and commit SHA."""
         self.register_url_secrets(url)
         url_secrets = extract_url_secrets(url)
         if ref is not None:
-            clean_ref = validate_git_ref(ref)
-            if is_git_commit_sha(clean_ref):
-                return clean_ref.lower(), clean_ref.lower()
-            rs = await self.run_cmd(
-                [
-                    "git",
-                    "ls-remote",
-                    "--",
-                    url,
-                    f"refs/tags/{clean_ref}^{{}}",
-                    f"refs/tags/{clean_ref}",
-                    f"refs/heads/{clean_ref}",
-                    clean_ref,
-                ],
-                user=self.build_user,
-                redact_secrets=url_secrets,
-            )
-            rs.raise_for_returncode()
-            lines = [
-                line.strip().split("\t", 1)
-                for line in rs.get_output_str().splitlines()
-                if "\t" in line.strip()
-            ]
-            # Prefer peeled annotated tag, then lightweight tag, then branch/other ref
-            for suffix in (f"refs/tags/{clean_ref}^{{}}", f"refs/tags/{clean_ref}", f"refs/heads/{clean_ref}"):
-                for sha, rname in lines:
-                    if rname == suffix and is_git_commit_sha(sha):
-                        return clean_ref, sha.lower()
-            for sha, _ in lines:
-                if is_git_commit_sha(sha):
-                    return clean_ref, sha.lower()
-            raise RuntimeError(f"Could not resolve Git ref {clean_ref!r} in {redact_url(url)}")
+            return await self._resolve_explicit_ref(url, ref, url_secrets)
 
         if prefer_release_tag:
             tags_rs = await self.run_cmd(
@@ -1000,7 +1085,16 @@ class Context:
                 return selected
 
         head_rs = await self.run_cmd(
-            ["git", "ls-remote", "--symref", "--", url, "HEAD", "refs/heads/main", "refs/heads/master"],
+            [
+                "git",
+                "ls-remote",
+                "--symref",
+                "--",
+                url,
+                "HEAD",
+                "refs/heads/main",
+                "refs/heads/master",
+            ],
             user=self.build_user,
             redact_secrets=url_secrets,
         )
@@ -1010,7 +1104,12 @@ class Context:
         for raw_line in head_rs.get_output_str().splitlines():
             line = raw_line.strip()
             if line.startswith("ref:") and "\tHEAD" in line:
-                symref_branch = line.split("\t", 1)[0].removeprefix("ref:").strip().removeprefix("refs/heads/")
+                symref_branch = (
+                    line.split("\t", 1)[0]
+                    .removeprefix("ref:")
+                    .strip()
+                    .removeprefix("refs/heads/")
+                )
             elif "\t" in line:
                 sha, rname = line.split("\t", 1)
                 if is_git_commit_sha(sha):
@@ -1053,7 +1152,8 @@ class Context:
         expected_origin = normalize_git_url(url)
         if actual_origin != expected_origin:
             raise RuntimeError(
-                f"Existing checkout at {path} has origin {redact_url(actual_origin)!r}, "
+                f"Existing checkout at {path} has origin "
+                f"{redact_url(actual_origin)!r}, "
                 f"expected {redact_url(expected_origin)!r}"
             )
 
@@ -1090,7 +1190,8 @@ class Context:
                     continue
                 if line[0] != " ":
                     raise RuntimeError(
-                        f"Existing checkout at {path} has uninitialized or modified submodule: {line}"
+                        f"Existing checkout at {path} has uninitialized "
+                        f"or modified submodule: {line}"
                     )
 
     async def git_clone(
@@ -1116,7 +1217,11 @@ class Context:
             target_desc = (
                 clean_ref
                 if clean_ref is not None
-                else ("latest release tag or default branch" if prefer_release_tag else "default branch")
+                else (
+                    "latest release tag or default branch"
+                    if prefer_release_tag
+                    else "default branch"
+                )
             )
             self.print(f"Git clone {safe_url} ({target_desc}) to {path}")
             return path
@@ -1155,7 +1260,16 @@ class Context:
             )
             if rs.failed:
                 fetch_rs = await self.run_cmd(
-                    ["git", "-C", str(path), "fetch", "--depth", "1", "origin", resolved_commit],
+                    [
+                        "git",
+                        "-C",
+                        str(path),
+                        "fetch",
+                        "--depth",
+                        "1",
+                        "origin",
+                        resolved_commit,
+                    ],
                     user=self.build_user,
                     redact_secrets=url_secrets,
                 )
@@ -1169,7 +1283,15 @@ class Context:
 
             if submodules:
                 sub_rs = await self.run_cmd(
-                    ["git", "-C", str(path), "submodule", "update", "--init", "--recursive"],
+                    [
+                        "git",
+                        "-C",
+                        str(path),
+                        "submodule",
+                        "update",
+                        "--init",
+                        "--recursive",
+                    ],
                     user=self.build_user,
                     redact_secrets=url_secrets,
                 )
@@ -1231,5 +1353,8 @@ class Context:
 
     async def has_core_built(self) -> bool:
         return await self.run_in_thread(
-            lambda: find_built_nginx_binary(self.nginx_src_dir, self.core.flavor) is not None
+            lambda: (
+                find_built_nginx_binary(self.nginx_src_dir, self.core.flavor)
+                is not None
+            )
         )

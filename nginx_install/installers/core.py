@@ -25,7 +25,9 @@ from .base import BuiltinInstaller
 
 
 _NGINX_TAR_RE = re.compile(r"(?:^|/)nginx-(\d+\.\d+\.\d+)\.tar\.gz$")
-_OPENRESTY_TAR_RE = re.compile(r"(?:^|/)(?:ngx_)?openresty-(\d+\.\d+\.\d+)\.(\d+)\.tar\.gz$")
+_OPENRESTY_TAR_RE = re.compile(
+    r"(?:^|/)(?:ngx_)?openresty-(\d+\.\d+\.\d+)\.(\d+)\.tar\.gz$"
+)
 _EXACT_VANILLA_RE = re.compile(r"^(\d+\.\d+\.\d+)$")
 _EXACT_OPENRESTY_DOT_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
 _EXACT_OPENRESTY_DASH_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)$")
@@ -35,6 +37,7 @@ _LEGACY_IGNORE_QUALIFIERS_RE = re.compile(r"(?<!\S)-Wno-ignore-qualifiers(?!\S)"
 
 def normalize_cc_opt(opt: str) -> str:
     return _LEGACY_IGNORE_QUALIFIERS_RE.sub("-Wno-ignored-qualifiers", opt)
+
 
 BUILD_APT_PACKAGES: tuple[str, ...] = (
     "build-essential",
@@ -142,17 +145,7 @@ class _OpenRestyDownloadParser(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag_l = tag.lower()
         attr_map = dict(attrs)
-        elem_id = (attr_map.get("id") or "").strip().lower()
-        if elem_id in ("latest-release", "lastest-release"):
-            self._section = "latest"
-        elif elem_id == "legacy-releases":
-            self._section = "legacy"
-        elif elem_id and tag_l in ("h1", "h2", "h3", "a") and self._section is not None:
-            if elem_id not in ("latest-release", "lastest-release", "legacy-releases"):
-                # Another top-level section anchor ends legacy list
-                if tag_l in ("h1", "h2") or "header-anchor" in (attr_map.get("class") or ""):
-                    self._section = None
-
+        self._select_section(tag_l, attr_map)
         if tag_l == "a" and self._section is not None:
             href = attr_map.get("href") or ""
             m = _OPENRESTY_TAR_RE.search(href)
@@ -162,6 +155,19 @@ class _OpenRestyDownloadParser(HTMLParser):
                     self.latest.append(ver)
                 elif self._section == "legacy":
                     self.legacies.append(ver)
+
+    def _select_section(self, tag_l: str, attr_map: dict[str, str | None]) -> None:
+        elem_id = (attr_map.get("id") or "").strip().lower()
+        if elem_id in ("latest-release", "lastest-release"):
+            self._section = "latest"
+        elif elem_id == "legacy-releases":
+            self._section = "legacy"
+        elif elem_id and tag_l in ("h1", "h2", "h3", "a") and self._section is not None:
+            # Another top-level section anchor ends the release list.
+            if tag_l in ("h1", "h2") or "header-anchor" in (
+                attr_map.get("class") or ""
+            ):
+                self._section = None
 
 
 def parse_vanilla_download_html(html: str) -> VersionSheet:
@@ -247,10 +253,13 @@ def _query_perl_install_dirs() -> tuple[list[str], list[str]]:
                 "-MConfig",
                 "-e",
                 (
-                    "for my $k (qw(installsitearch installarchlib installsitelib installprivlib)) "
-                    "{ print \"LIB:$Config{$k}\\n\" if defined $Config{$k} && length $Config{$k}; } "
+                    "for my $k (qw(installsitearch "
+                    "installarchlib installsitelib installprivlib)) "
+                    '{ print "LIB:$Config{$k}\\n" if '
+                    "defined $Config{$k} && length $Config{$k}; } "
                     "for my $k (qw(installsiteman3dir installman3dir)) "
-                    "{ print \"MAN:$Config{$k}\\n\" if defined $Config{$k} && length $Config{$k}; }"
+                    '{ print "MAN:$Config{$k}\\n" if '
+                    "defined $Config{$k} && length $Config{$k}; }"
                 ),
             ],
             capture_output=True,
@@ -348,7 +357,13 @@ class NginxInstaller(BuiltinInstaller):
     @field_validator("config_name")
     @classmethod
     def validate_config_name(cls, v: str) -> str:
-        if not v or "/" in v or "\\" in v or ".." in v or any(c in v for c in ("\n", "\r", "\x00")):
+        if (
+            not v
+            or "/" in v
+            or "\\" in v
+            or ".." in v
+            or any(c in v for c in ("\n", "\r", "\x00"))
+        ):
             raise ValueError(f"Invalid config_name: {v!r}")
         return v
 
@@ -388,7 +403,7 @@ class NginxInstaller(BuiltinInstaller):
         cc_parts: list[str] = []
         ld_parts: list[str] = []
 
-        # Derive omitted HTTP temp paths from cache_path while preserving explicit overrides.
+        # Derive omitted HTTP temp paths from cache_path.
         for flag, subdir in _DEFAULT_TEMP_PATH_OPTS:
             if not any(opt.startswith(f"{flag}=") for opt in self.configure_opts):
                 ret.append(f"{flag}={self.cache_path / subdir}")
@@ -431,7 +446,9 @@ class NginxInstaller(BuiltinInstaller):
         ret.append(f"--group={self.group}")
         return ret
 
-    async def get_versions(self, client: httpx.AsyncClient | None = None) -> VersionSheet:
+    async def get_versions(
+        self, client: httpx.AsyncClient | None = None
+    ) -> VersionSheet:
         if self.flavor == "vanilla":
             return await self.get_vanilla_versions(client)
         if self.flavor == "openresty":
@@ -476,7 +493,8 @@ class NginxInstaller(BuiltinInstaller):
         return (
             "[Unit]\n"
             "Description=The NGINX HTTP and reverse proxy server\n"
-            "After=syslog.target network-online.target remote-fs.target nss-lookup.target\n"
+            "After=syslog.target network-online.target "
+            "remote-fs.target nss-lookup.target\n"
             "Wants=network-online.target\n"
             "\n"
             "[Service]\n"
@@ -498,7 +516,9 @@ class NginxInstaller(BuiltinInstaller):
             return
         forbidden = {
             "NginxDevKitInstaller": "OpenResty already includes ngx_devel_kit",
-            "HeadersMoreInstaller": "OpenResty already includes headers-more-nginx-module",
+            "HeadersMoreInstaller": (
+                "OpenResty already includes headers-more-nginx-module"
+            ),
         }
         kept = []
         for mod in ctx.cfg.installers:
@@ -517,7 +537,7 @@ class NginxInstaller(BuiltinInstaller):
     async def resolve_release(
         self, ctx: Context
     ) -> tuple[str, str, str, str | None, str]:
-        """Dynamically resolve release URL and verification metadata (PGP by default)."""
+        """Resolve the release URL and verification metadata."""
         spec_str = self.nginx_version.strip()
 
         if self.flavor == "vanilla":
@@ -564,7 +584,11 @@ class NginxInstaller(BuiltinInstaller):
             ctx.print(
                 f"[dry-run] Would resolve {self.flavor} version {self.nginx_version!r} "
                 "from upstream release page and verify "
-                + ("SHA-256 digest" if self.sha256 else "PGP signature against bundled vendor keyring")
+                + (
+                    "SHA-256 digest"
+                    if self.sha256
+                    else "PGP signature against bundled vendor keyring"
+                )
             )
             ctx.progress.update(task, advance=1)
             await ctx.run_host_action(
@@ -574,9 +598,13 @@ class NginxInstaller(BuiltinInstaller):
             ctx.logger.info("Nginx dry-run preparation completed")
             return
 
-        semver_str, archive_name, download_url, expected_sha256, sig_url = (
-            await self.resolve_release(ctx)
-        )
+        (
+            semver_str,
+            archive_name,
+            download_url,
+            expected_sha256,
+            sig_url,
+        ) = await self.resolve_release(ctx)
         ctx.resolved_version = semver_str
         ctx.logger.info(
             "%s: Selected %s version %s (%s)",
@@ -610,18 +638,14 @@ class NginxInstaller(BuiltinInstaller):
         if ctx.nginx_src_dir.exists():
             shutil.rmtree(ctx.nginx_src_dir)
         ctx.ensure_build_dir_owned(ctx.build_dir)
-        extract_tmp = Path(
-            tempfile.mkdtemp(prefix="extract-", dir=str(ctx.build_dir))
-        )
+        extract_tmp = Path(tempfile.mkdtemp(prefix="extract-", dir=str(ctx.build_dir)))
         try:
             await ctx.extract_tar(tar_path, extract_tmp)
             extracted_src = extract_tmp / archive_name
             if not extracted_src.is_dir():
                 subdirs = [p for p in extract_tmp.iterdir() if p.is_dir()]
                 if len(subdirs) != 1:
-                    raise RuntimeError(
-                        f"Unexpected archive layout in {tar_path.name}"
-                    )
+                    raise RuntimeError(f"Unexpected archive layout in {tar_path.name}")
                 extracted_src = subdirs[0]
             shutil.move(str(extracted_src), str(ctx.nginx_src_dir))
         finally:
@@ -663,7 +687,7 @@ class NginxInstaller(BuiltinInstaller):
         ctx.progress.update(task, advance=1)
 
     def build_staged_policy(self, ctx: Context) -> dict[str, Any]:
-        """Derive permitted staged host destinations independently of build artifacts."""
+        """Derive permitted destinations independently of build artifacts."""
         allow_libmaxminddb = False
         libmaxminddb_prefix = "/usr/local"
         for inst in ctx.cfg.installers:
@@ -724,7 +748,7 @@ class NginxInstaller(BuiltinInstaller):
         return "pcre2"
 
     def get_build_apt_packages(self, ctx: Context) -> list[str]:
-        """Compute build Debian/Ubuntu packages matching configured PCRE and version flags."""
+        """Select build packages for the PCRE and NGINX versions."""
         pcre_pkgs = {"libpcre2-8-0", "libpcre2-dev", "libpcre3", "libpcre3-dev"}
         pkgs = [pkg for pkg in BUILD_APT_PACKAGES if pkg not in pcre_pkgs]
         pcre_req = self._pcre_requirement(ctx.resolved_version)
@@ -735,7 +759,7 @@ class NginxInstaller(BuiltinInstaller):
         return pkgs
 
     def _is_preservable_config_path(self, host_path: str) -> bool:
-        """Return True only for administrator configuration/content files, never runtime binaries/Lua."""
+        """Identify administrator content, excluding binaries and Lua."""
         norm = os.path.normpath(host_path)
         prefix = os.path.normpath(str(self.config_prefix))
         sbin = os.path.normpath(str(self.sbin_path))
@@ -755,7 +779,7 @@ class NginxInstaller(BuiltinInstaller):
         return not rel.startswith("sbin/")
 
     def _temp_path_parent_dirs(self) -> list[str]:
-        """Return parent directories needed for any explicit --http-*-temp-path overrides."""
+        """List parent directories of HTTP temporary path overrides."""
         temp_flags = tuple(f"{flag}=" for flag, _ in _DEFAULT_TEMP_PATH_OPTS)
         parents: list[str] = []
         for opt in self.configure_opts:
@@ -769,24 +793,21 @@ class NginxInstaller(BuiltinInstaller):
                     break
         return parents
 
-    def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
-        """Compute runtime Debian/Ubuntu packages needed by the configured/built NGINX."""
-        pkgs: list[str] = list(RUNTIME_APT_PACKAGES)
-        recorded = [validate_runtime_package_name(str(p)) for p in ctx.runtime_packages]
-        recorded_lower = {p.lower() for p in recorded}
-
-        pcre_req = self._pcre_requirement(ctx.resolved_version)
-        if pcre_req == "pcre1" and not any(
-            p.startswith("libpcre") for p in recorded_lower
-        ):
-            pkgs.append("libpcre3")
-        elif pcre_req == "pcre2" and not any(
-            p.startswith("libpcre") for p in recorded_lower
-        ):
-            pkgs.append("libpcre2-8-0")
+    def _default_runtime_packages(
+        self, ctx: Context, recorded_lower: set[str]
+    ) -> list[str]:
+        """Supply defaults for libraries absent from the build record."""
+        pkgs = list(RUNTIME_APT_PACKAGES)
+        if not any(p.startswith("libpcre") for p in recorded_lower):
+            pcre_req = self._pcre_requirement(ctx.resolved_version)
+            if pcre_req == "pcre1":
+                pkgs.append("libpcre3")
+            elif pcre_req == "pcre2":
+                pkgs.append("libpcre2-8-0")
 
         has_geoip = any(
-            opt in (
+            opt
+            in (
                 "--with-http_geoip_module",
                 "--with-http_geoip_module=dynamic",
                 "--with-stream_geoip_module",
@@ -803,7 +824,13 @@ class NginxInstaller(BuiltinInstaller):
         )
         if has_perl and not any(p.startswith("libperl") for p in recorded_lower):
             pkgs.append("perl")
+        return pkgs
 
+    def get_runtime_apt_packages(self, ctx: Context) -> list[str]:
+        """Select runtime packages for the configured build."""
+        recorded = [validate_runtime_package_name(str(p)) for p in ctx.runtime_packages]
+        recorded_lower = {p.lower() for p in recorded}
+        pkgs = self._default_runtime_packages(ctx, recorded_lower)
         pkgs.extend(recorded)
         for inst in ctx.cfg.installers:
             if inst.enabled:
@@ -823,9 +850,7 @@ class NginxInstaller(BuiltinInstaller):
         task = ctx.progress.add_task("Install core", total=3)
 
         runtime_pkgs = self.get_runtime_apt_packages(ctx)
-        await ctx.run_host_action(
-            "install_packages", {"packages": runtime_pkgs}
-        )
+        await ctx.run_host_action("install_packages", {"packages": runtime_pkgs})
         ctx.progress.update(task, advance=1)
 
         staged_files = ctx.staged_inventory or {}
@@ -890,7 +915,10 @@ class NginxInstaller(BuiltinInstaller):
 
         res = await ctx.run_host_action("deploy", deploy_payload)
         if deploy_payload["unit_path"] in (res.get("preserved_existing") or []):
-            ctx.print("Preserved the locally modified nginx.service. Check its paths before restarting.")
+            ctx.print(
+                "Preserved the locally modified nginx.service. "
+                "Check its paths before restarting."
+            )
         ctx.logger.info("Nginx deployment result: %s", res.get("status"))
         ctx.progress.update(task, advance=1)
 
@@ -901,11 +929,10 @@ class NginxInstaller(BuiltinInstaller):
         res = await ctx.run_host_action("uninstall", {})
         if res.get("status") == "no_manifest":
             ctx.logger.warning(
-                "No nginx_install installation manifest found; skipping host file deletion"
+                "No nginx_install installation manifest found; "
+                "skipping host file deletion"
             )
-            ctx.print(
-                "No nginx_install manifest found; no host files were removed."
-            )
+            ctx.print("No nginx_install manifest found; no host files were removed.")
         else:
             preserved = res.get("preserved_modified") or []
             if preserved:

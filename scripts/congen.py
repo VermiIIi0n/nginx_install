@@ -59,7 +59,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             loaded = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
             cfg = Config.model_validate(loaded if loaded is not None else {})
         except Exception as exc:
-            parser.error(f"Invalid configuration in {args.config}: {config_error_summary(exc)}")
+            parser.error(
+                f"Invalid configuration in {args.config}: {config_error_summary(exc)}"
+            )
     else:
         cfg = Config()
 

@@ -29,16 +29,18 @@ from .installers import (
 from .installers.base import is_builtin_module, parse_enabled_flag
 
 
-_VALID_LOG_LEVELS = frozenset({
-    "CRITICAL",
-    "FATAL",
-    "ERROR",
-    "WARNING",
-    "WARN",
-    "INFO",
-    "DEBUG",
-    "NOTSET",
-})
+_VALID_LOG_LEVELS = frozenset(
+    {
+        "CRITICAL",
+        "FATAL",
+        "ERROR",
+        "WARNING",
+        "WARN",
+        "INFO",
+        "DEBUG",
+        "NOTSET",
+    }
+)
 
 
 def _should_defer_external_plugins(info: ValidationInfo) -> bool:
@@ -64,7 +66,8 @@ class Config(BaseConfig):
             cleaned = v.strip().upper()
             if cleaned not in _VALID_LOG_LEVELS:
                 raise ValueError(
-                    f"Invalid logging level {v!r}; expected one of {sorted(_VALID_LOG_LEVELS)}"
+                    f"Invalid logging level {v!r}; expected one of "
+                    f"{sorted(_VALID_LOG_LEVELS)}"
                 )
             return cleaned
 
@@ -111,8 +114,7 @@ class Config(BaseConfig):
     def prepare_plugin_paths_for_enabled_plugins(
         cls, data: Any, info: ValidationInfo
     ) -> Any:
-        """Only append pymodule_paths to sys.path when an enabled external plugin is present
-        and plugins are being loaded directly in a non-root process."""
+        """Add search paths only for enabled plugins loaded directly without root."""
         if not isinstance(data, dict):
             return data
 
@@ -188,7 +190,7 @@ class Config(BaseConfig):
 
 
 def config_error_summary(exc: Exception) -> str:
-    """Describe validation failures without echoing input, snippets or validator messages."""
+    """Describe validation failures without including sensitive input."""
     if isinstance(exc, yaml.YAMLError):
         mark = getattr(exc, "problem_mark", None)
         if mark is not None:
@@ -197,12 +199,17 @@ def config_error_summary(exc: Exception) -> str:
     if isinstance(exc, ValidationError):
         # Locations may also contain arbitrary mapping keys. Only expose schema names.
         models: list[type[BaseModel]] = [
-            Config, Config.NetworkConfig, Config.LoggingConfig,
-            NginxInstaller, *_non_core_installer_types,
+            Config,
+            Config.NetworkConfig,
+            Config.LoggingConfig,
+            NginxInstaller,
+            *_non_core_installer_types,
         ]
         fields = {field for model in models for field in model.model_fields}
         problems = []
-        for error in exc.errors(include_input=False, include_context=False, include_url=False):
+        for error in exc.errors(
+            include_input=False, include_context=False, include_url=False
+        ):
             location = ".".join(
                 str(part) if isinstance(part, int) or part in fields else "?"
                 for part in error["loc"]
