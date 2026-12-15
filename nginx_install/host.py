@@ -438,6 +438,33 @@ def _ensure_state_dir(root_dir: Path) -> Path:
     return _resolve_on_root(root_dir, STATE_DIR_HOST)
 
 
+def write_helper_file(root_dir: Path, dest: str, data: bytes) -> Path:
+    """Install the helper atomically under a previously checked parent."""
+    norm = _validate_abs_host_path(dest)
+    parent_fd, created = _open_dest_dir_fd(
+        root_dir, os.path.dirname(norm), create_missing=True, final_dest=norm
+    )
+    try:
+        owner_id = None
+        if root_dir == Path("/"):
+            owner_id = 0
+            # Non-root clients must be able to locate the helper even when
+            # installed with a restrictive umask. Leave existing parents alone.
+            for directory in created:
+                fd, _ = _open_dest_dir_fd(root_dir, directory)
+                try:
+                    os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o755)
+                finally:
+                    os.close(fd)
+        _write_file_atomic_in_dir_fd(
+            parent_fd, os.path.basename(norm), data, 0o644, uid=owner_id, gid=owner_id
+        )
+    finally:
+        os.close(parent_fd)
+    return _resolve_on_root(root_dir, norm)
+
+
 def _write_file_atomic_in_dir_fd(
     parent_fd: int,
     filename: str,
@@ -1577,22 +1604,19 @@ def _library_link_target(root_dir: Path, norm_cur: str, target: str) -> str | No
         if ".." in Path(target).parts:
             return None
         return os.path.normpath(target)
-    else:
-        parent_parts = [
-            p for p in os.path.dirname(norm_cur).lstrip("/").split("/") if p
-        ]
-        for seg in target.split("/"):
-            if seg in ("", "."):
+    parent_parts = [p for p in os.path.dirname(norm_cur).lstrip("/").split("/") if p]
+    for seg in target.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if not parent_parts:
+                if root_dir != Path("/"):
+                    return None
                 continue
-            if seg == "..":
-                if not parent_parts:
-                    if root_dir != Path("/"):
-                        return None
-                    continue
-                parent_parts.pop()
-            else:
-                parent_parts.append(seg)
-        return "/" + "/".join(parent_parts)
+            parent_parts.pop()
+        else:
+            parent_parts.append(seg)
+    return "/" + "/".join(parent_parts)
 
 
 def _is_usable_library_entry(root_dir: Path, norm_dir: str, name: str) -> bool:
@@ -2127,8 +2151,10 @@ def _handle_deploy_locked(
     )
     os.chmod(verified_dir, 0o700)
     try:
-        deployment = _Deployment(payload, root_dir, state_dir, verified_dir, install_id)
-        return deployment.run()
+        plan = _DeploymentPlan(payload, root_dir, state_dir, verified_dir, install_id)
+        if plan.empty_merge():
+            return plan.unchanged_result()
+        return _Deployment(plan).run()
     finally:
         shutil.rmtree(verified_dir, ignore_errors=True)
 
@@ -2261,8 +2287,8 @@ def _directory_permissions(
     return dir_permissions
 
 
-class _Deployment:
-    """State of one deployment while the host lock is held."""
+class _DeploymentPlan:
+    """Verify incoming files and destinations before any host changes."""
 
     def __init__(
         self,
@@ -2276,52 +2302,37 @@ class _Deployment:
         self.root_dir = root_dir
         self.state_dir = state_dir
         self.manifest_path = state_dir / MANIFEST_NAME
-        self.tx_path = state_dir / TRANSACTION_NAME
-        self.backups_dir = state_dir / BACKUPS_DIR_NAME
-        self.verified_dir = verified_dir
         self.install_id = install_id
         self.prev_manifest = _read_json_if_exists(self.manifest_path)
         self.prev_files: dict[str, dict[str, Any]] = (
             dict(self.prev_manifest.get("files", {})) if self.prev_manifest else {}
         )
-        self.created_dirs: list[str] = (
-            list(self.prev_manifest.get("created_dirs", []))
-            if self.prev_manifest
-            else []
-        )
-
         self.merge_mode = bool(self.payload.get("merge", False))
         self.owner_tag = str(self.payload.get("owner", "core"))
-        active_owners_raw = self.payload.get("active_owners")
-        self.active_owners: set[str] | None = (
-            {str(o) for o in active_owners_raw}
-            if active_owners_raw is not None
-            else None
-        )
-
-    def verify(self) -> None:
-        """Check every file and destination before making any host changes."""
         self.staged_policy = _build_staged_policy(self.payload)
         self.verified_staged = _verify_staged_files(
-            self.payload, self.root_dir, self.verified_dir, self.staged_policy
+            self.payload, self.root_dir, verified_dir, self.staged_policy
         )
         self._verify_core_binary()
         _verify_runtime_shared_libraries(
             self.root_dir, self.verified_staged, self.payload, self.staged_policy
         )
         self.verified_extras = _verify_extra_files(
-            self.payload, self.root_dir, self.verified_dir
+            self.payload, self.root_dir, verified_dir
         )
         self.ensure_dirs: list[str] = [
             str(d) for d in (self.payload.get("ensure_dirs") or [])
         ]
-        for d in self.ensure_dirs:
-            _validate_dest_parent_no_symlinks(self.root_dir, d, is_dir=True)
         self.dir_permissions = _directory_permissions(self.payload, self.root_dir)
         self.log_files_norm: list[str] = [
             _validate_abs_host_path(str(raw_log))
             for raw_log in (self.payload.get("log_files") or [])
         ]
+        self._validate_destinations()
+
+    def _validate_destinations(self) -> None:
+        for d in self.ensure_dirs:
+            _validate_dest_parent_no_symlinks(self.root_dir, d, is_dir=True)
         for norm_log in self.log_files_norm:
             _validate_dest_parent_no_symlinks(self.root_dir, norm_log)
 
@@ -2354,7 +2365,7 @@ class _Deployment:
                     f"NGINX executable at {sbin_path!r}"
                 )
 
-    def _empty_merge(self) -> bool:
+    def empty_merge(self) -> bool:
         if not self.merge_mode or any(
             (
                 self.verified_staged,
@@ -2371,52 +2382,65 @@ class _Deployment:
             for entry in self.prev_files.values()
         )
 
-    def _service_snapshot(self) -> None:
-        # Rollback needs the current state. Uninstall needs the original state.
+    def unchanged_result(self) -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "install_id": self.install_id,
+            "installed_count": len(self.prev_files),
+            "preserved_existing": (
+                list(self.prev_manifest.get("preserved_existing", []))
+                if self.prev_manifest
+                else []
+            ),
+            "recovery_records": [],
+        }
+
+
+class _Deployment:
+    """Track the backups and manifest for one verified deployment."""
+
+    def __init__(self, plan: _DeploymentPlan):
+        self.plan = plan
+        self.root_dir = plan.root_dir
+        self.state_dir = plan.state_dir
+        self.manifest_path = plan.manifest_path
+        self.tx_path = self.state_dir / TRANSACTION_NAME
+        self.backups_dir = self.state_dir / BACKUPS_DIR_NAME
+        self.install_id = plan.install_id
+        self.payload = plan.payload
+        self.prev_manifest = plan.prev_manifest
+        self.prev_files = plan.prev_files
+        self.tx_targets: dict[str, dict[str, Any]] = {}
+        self.created_dirs: list[str] = (
+            list(self.prev_manifest.get("created_dirs", []))
+            if self.prev_manifest
+            else []
+        )
+
+        active_owners_raw = self.payload.get("active_owners")
+        self.active_owners: set[str] | None = (
+            {str(o) for o in active_owners_raw}
+            if active_owners_raw is not None
+            else None
+        )
+
         self.unit_name = str(self.payload.get("unit_name", "nginx.service"))
         self.unit_path = _validate_abs_host_path(
             str(self.payload.get("unit_path", "/etc/systemd/system/nginx.service"))
         )
         self.systemctl = _systemctl_bin(self.payload, self.root_dir)
-        self.enable_service = not self.merge_mode and self.payload.get(
+        self.enable_service = not self.plan.merge_mode and self.payload.get(
             "enable_service", True
         )
-        if self.prev_manifest and isinstance(self.prev_manifest.get("service"), dict):
-            self.service_state = dict(self.prev_manifest["service"])
-            self.service_before = (
-                _probe_service_state(
-                    self.root_dir, self.unit_name, self.unit_path, self.systemctl
-                )
-                if self.enable_service and self.systemctl
-                else None
-            )
-        else:
-            self.service_state = _probe_service_state(
-                self.root_dir, self.unit_name, self.unit_path, self.systemctl
-            )
-            self.service_before = self.service_state
-
+        self.service_state, self.service_before = self._service_snapshot()
         self.service_user = str(self.payload.get("service_user", "www-data"))
         self.service_group = str(self.payload.get("service_group", "www-data"))
 
-    def _plan_manifest(self) -> None:
-        self.preserve_existing_set = {
-            _canonicalize_host_dest(
-                self.root_dir,
-                _validate_abs_host_path(str(p)),
-                staged_policy=self.staged_policy,
-            )
-            for p in (self.payload.get("preserve_existing") or [])
-        }
-        # Displace and back up a pre-existing unit on first install, but preserve
-        # subsequent local edits to the managed unit just like nginx.conf edits.
-        if self.unit_path in self.prev_files:
-            self.preserve_existing_set.add(self.unit_path)
-
+        self.preserve_existing_set = self._preserved_paths()
         self.run_ldconfig_flag = bool(
             self.payload.get("run_ldconfig", False)
             or (
-                self.merge_mode
+                self.plan.merge_mode
                 and self.prev_manifest
                 and self.prev_manifest.get("run_ldconfig", False)
             )
@@ -2425,21 +2449,57 @@ class _Deployment:
         self.new_files = self._carried_files()
         self.preserved_existing: list[str] = (
             list(self.prev_manifest.get("preserved_existing", []))
-            if self.merge_mode and self.prev_manifest
+            if self.plan.merge_mode and self.prev_manifest
             else []
         )
+
+    def _service_snapshot(self) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        # Rollback needs the current state. Uninstall needs the original state.
+        if self.prev_manifest and isinstance(self.prev_manifest.get("service"), dict):
+            original = dict(self.prev_manifest["service"])
+            current = (
+                _probe_service_state(
+                    self.root_dir, self.unit_name, self.unit_path, self.systemctl
+                )
+                if self.enable_service and self.systemctl
+                else None
+            )
+        else:
+            original = _probe_service_state(
+                self.root_dir, self.unit_name, self.unit_path, self.systemctl
+            )
+            current = original
+        return original, current
+
+    def _preserved_paths(self) -> set[str]:
+        paths = {
+            _canonicalize_host_dest(
+                self.root_dir,
+                _validate_abs_host_path(str(p)),
+                staged_policy=self.plan.staged_policy,
+            )
+            for p in (self.payload.get("preserve_existing") or [])
+        }
+        # Displace and back up a pre-existing unit on first install, but preserve
+        # subsequent local edits to the managed unit just like nginx.conf edits.
+        if self.unit_path in self.prev_files:
+            paths.add(self.unit_path)
+        return paths
 
     def _carried_files(self) -> dict[str, dict[str, Any]]:
         """Keep other active owners' files and the original linker config."""
         files: dict[str, dict[str, Any]] = {}
-        if self.merge_mode:
+        if self.plan.merge_mode:
             for k, v in self.prev_files.items():
-                if v.get("owner", "core") != self.owner_tag:
+                if v.get("owner", "core") != self.plan.owner_tag:
                     files[k] = v
         elif self.active_owners is not None:
             for k, v in self.prev_files.items():
                 entry_owner = str(v.get("owner", "core"))
-                if entry_owner != self.owner_tag and entry_owner in self.active_owners:
+                if (
+                    entry_owner != self.plan.owner_tag
+                    and entry_owner in self.active_owners
+                ):
                     files[k] = v
 
         # Carry forward our managed linker-config record and its original backup across
@@ -2468,8 +2528,8 @@ class _Deployment:
         )
 
     def _planned_changes(self) -> tuple[set[str], set[str]]:
-        destinations = set(self.verified_staged)
-        destinations.update(str(item["dest"]) for item in self.verified_extras)
+        destinations = set(self.plan.verified_staged)
+        destinations.update(str(item["dest"]) for item in self.plan.verified_extras)
         planned_write_paths = {
             norm
             for norm in destinations
@@ -2496,7 +2556,6 @@ class _Deployment:
         return planned_write_paths, planned_all_paths
 
     def _backup_targets(self, planned_all_paths: set[str]) -> None:
-        self.tx_targets: dict[str, dict[str, Any]] = {}
         for norm in sorted(planned_all_paths):
             fs_target = _resolve_on_root(self.root_dir, norm)
             if fs_target.exists() or fs_target.is_symlink():
@@ -2517,19 +2576,19 @@ class _Deployment:
         """Persist recovery information before making the first host change."""
         planned_write_paths, planned_all_paths = self._planned_changes()
         self._backup_targets(planned_all_paths)
-        dir_candidates: list[str] = list(self.ensure_dirs) + [
-            dp["path"] for dp in self.dir_permissions
+        dir_candidates: list[str] = list(self.plan.ensure_dirs) + [
+            dp["path"] for dp in self.plan.dir_permissions
         ]
         for norm in sorted(planned_write_paths):
             dir_candidates.append(os.path.dirname(norm))
-        for norm_log in self.log_files_norm:
+        for norm_log in self.plan.log_files_norm:
             dir_candidates.append(os.path.dirname(norm_log))
         if self.payload.get("run_ldconfig"):
             dir_candidates.append("/etc/ld.so.conf.d")
         planned_created_dirs = _collect_missing_dirs(self.root_dir, dir_candidates)
         planned_created_logs = [
             norm_log
-            for norm_log in self.log_files_norm
+            for norm_log in self.plan.log_files_norm
             if not _resolve_on_root(self.root_dir, norm_log).exists()
         ]
 
@@ -2551,11 +2610,11 @@ class _Deployment:
         fresh_dirs: list[str] = []
         _ensure_dirs_tracked(
             self.root_dir,
-            self.ensure_dirs,
+            self.plan.ensure_dirs,
             fresh_dirs,
-            staged_policy=self.staged_policy,
+            staged_policy=self.plan.staged_policy,
         )
-        for dp in self.dir_permissions:
+        for dp in self.plan.dir_permissions:
             dp_path = str(dp["path"])
             dp_fd, newly_created = _open_dest_dir_fd(
                 self.root_dir, dp_path, create_missing=True, final_dest=dp_path
@@ -2603,7 +2662,7 @@ class _Deployment:
                 self.new_files[norm] = dict(self.prev_files[norm])
             return
         backup_rel, backup_meta = self._original_backup(norm, fs_target)
-        policy_arg = self.staged_policy if staged else None
+        policy_arg = self.plan.staged_policy if staged else None
         if item.get("kind") == "symlink":
             link_target = item.get("link_target")
             if not link_target:
@@ -2619,7 +2678,7 @@ class _Deployment:
                 "kind": "symlink",
                 "link_target": link_target,
                 "mode": 0o777,
-                "owner": self.owner_tag,
+                "owner": self.plan.owner_tag,
                 "backup_rel": backup_rel,
                 "backup_meta": backup_meta,
             }
@@ -2646,7 +2705,7 @@ class _Deployment:
                 "kind": "file",
                 "sha256": sha256,
                 "mode": mode & 0o777,
-                "owner": self.owner_tag,
+                "owner": self.plan.owner_tag,
                 "backup_rel": backup_rel,
                 "backup_meta": backup_meta,
             }
@@ -2698,7 +2757,7 @@ class _Deployment:
         log_uid, log_gid = _resolve_uid_gid(
             self.service_user, self.service_group, self.root_dir
         )
-        for norm_log in self.log_files_norm:
+        for norm_log in self.plan.log_files_norm:
             parent_fd, newly_created = _open_dest_dir_fd(
                 self.root_dir,
                 os.path.dirname(norm_log),
@@ -2762,7 +2821,7 @@ class _Deployment:
         # Save manifest atomically with mode 0600 (commit point).
         core_meta = (
             self.prev_manifest.get("core") or {}
-            if self.merge_mode and self.prev_manifest
+            if self.plan.merge_mode and self.prev_manifest
             else (self.payload.get("core_meta") or {})
         )
         manifest = {
@@ -2780,14 +2839,14 @@ class _Deployment:
         return manifest
 
     def _apply(self) -> list[str]:
-        if not self.merge_mode:
+        if not self.plan.merge_mode:
             _ensure_service_account(
                 self.service_user, self.service_group, self.root_dir
             )
         self._create_directories()
-        for norm, item in sorted(self.verified_staged.items()):
+        for norm, item in sorted(self.plan.verified_staged.items()):
             self._install_one(norm, item, staged=True)
-        for item in self.verified_extras:
+        for item in self.plan.verified_extras:
             self._install_one(str(item["dest"]), item, staged=False)
         records = self._remove_obsolete_files()
         self._create_logs()
@@ -2795,22 +2854,6 @@ class _Deployment:
         return records
 
     def run(self) -> dict[str, Any]:
-        self.verify()
-        if self._empty_merge():
-            return {
-                "status": "ok",
-                "install_id": self.install_id,
-                "installed_count": len(self.prev_files),
-                "preserved_existing": (
-                    list(self.prev_manifest.get("preserved_existing", []))
-                    if self.prev_manifest
-                    else []
-                ),
-                "recovery_records": [],
-            }
-
-        self._service_snapshot()
-        self._plan_manifest()
         tx_payload = self._begin_transaction()
         try:
             recovery_records = self._apply()

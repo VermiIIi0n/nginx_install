@@ -193,34 +193,7 @@ def install_trusted_host_helper(
     if is_live_root:
         _verify_helper_parent(Path(norm_parent))
 
-    parent_fd, newly_created = host._open_dest_dir_fd(
-        resolved_root,
-        norm_parent,
-        create_missing=True,
-        final_dest=norm_dest,
-    )
-    try:
-        owner_id = 0 if is_live_root else None
-        if is_live_root:
-            for created_dir in newly_created:
-                os.lchown(created_dir, 0, 0)
-                os.chmod(created_dir, 0o755)
-        host._write_file_atomic_in_dir_fd(
-            parent_fd,
-            os.path.basename(norm_dest),
-            data,
-            0o644,
-            uid=owner_id,
-            gid=owner_id,
-        )
-    finally:
-        os.close(parent_fd)
-
-    installed_path = (
-        Path(norm_dest)
-        if is_live_root
-        else host._resolve_on_root(resolved_root, norm_dest)
-    )
+    installed_path = host.write_helper_file(resolved_root, norm_dest, data)
     if is_live_root and not _is_root_protected_path(installed_path):
         raise PermissionError(
             f"Installed helper at {installed_path} failed root-protection verification"
