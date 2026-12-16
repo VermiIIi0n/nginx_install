@@ -100,7 +100,7 @@ class Config(BaseConfig):
         )
         extra: dict[str, Any] = Field(default_factory=dict)
 
-    version: str = "0.2.0"
+    version: str = "0.2.1"
     network: NetworkConfig = Field(default_factory=NetworkConfig)
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     pymodule_paths: list[Path] = Field(default_factory=list)

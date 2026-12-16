@@ -47,7 +47,7 @@ The setup command runs the selected installation as root. Only run it from an en
 
 1. Use Python 3.12 or newer, upgrade the package and install the helper as shown above.
 2. Back up your existing configuration and service unit. Review `nginx-install install --dry -c config.yaml` before deploying. Protect any existing config that contains credentials with `chmod 600 config.yaml`.
-3. Choose a new, empty build directory for your first managed build. Version 0.2.0 leaves old workspaces alone. Uninstall relies on the new deployment manifest and skips host files when there is no manifest.
+3. Choose a new, empty build directory for your first managed build. The installer leaves old workspaces alone. Uninstall relies on the new deployment manifest and skips host files when there is no manifest.
 
 ## Quick Start
 
