@@ -290,6 +290,9 @@ async def test_foreign_build_wraps_only_configure(
     assert configure[3:] == cfg.core.build_options
     assert configure_kw["user"] == ctx.build_user
     assert runner.call("make")[0] == ["make", "-j", str(ctx.jobs)]
+    # The compiler is resolved from the directory configure and make run in.
+    cwds = {runner.call(k)[1]["cwd"] for k in ("resolve", "configure", "make")}
+    assert cwds == {ctx.nginx_src_dir}
     assert runner.call("install")[0][0] == "make"
     assert ctx.configure_cpu_shim is True
     # The stand-ins were checked as the build user with the same PATH.
@@ -357,6 +360,89 @@ async def test_foreign_build_fails_when_build_user_cannot_use_shim(
         await cfg.core.build(ctx)
     assert runner.kinds() == ["resolve", "verify"]
     assert list(systmp.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["{bin}:bin", "{bin}::{bin}", "{bin}:", ":{bin}", "{bin}:."],
+    ids=["relative", "empty-middle", "empty-end", "empty-start", "dot"],
+)
+async def test_foreign_build_refuses_relative_build_user_path(
+    template: str,
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    systmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    bin_dir = _fake_user_bin(tmp_path, runner)
+    runner.user_path = template.format(bin=bin_dir)
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match="relative entries"):
+        await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve"]
+    assert list(systmp.iterdir()) == []
+
+
+async def test_native_build_ignores_relative_build_user_path(
+    make_ctx: MakeCtx, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isa(monkeypatch, {"sse2"}, {"sse2"})
+    runner.user_path = "bin::/usr/bin"
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve", "configure", "make", "install"]
+
+
+async def test_foreign_build_refuses_compiler_mismatch(
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    systmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    probes = _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    bin_dir = _fake_user_bin(tmp_path, runner)
+    # The build user's shell found another cc than this process finds on the
+    # same PATH (e.g. different lookup rules); the stand-in would exec the wrong one.
+    other = tmp_path / "other" / "cc"
+    other.parent.mkdir()
+    other.write_text(f"#!{sys.executable}\n")
+    other.chmod(0o755)
+    runner.compilers["cc"] = str(other)
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match="different compiler") as exc:
+        await cfg.core.build(ctx)
+    assert str(other) in str(exc.value) and str(bin_dir / "cc") in str(exc.value)
+    assert [cc for cc, _ in probes] == [str(other)] * 2
+    assert runner.kinds() == ["resolve"]
+    assert list(systmp.iterdir()) == []
+
+
+async def test_foreign_build_accepts_symlinked_compiler(
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    systmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    bin_dir = _fake_user_bin(tmp_path, runner)
+    # /usr/bin/cc -> gcc-14 style: the shell reports the link target's other
+    # name, which is the same file.
+    real = tmp_path / "real" / "gcc-14"
+    real.parent.mkdir()
+    (bin_dir / "cc").replace(real)
+    (bin_dir / "cc").symlink_to(real)
+    runner.compilers["cc"] = str(real)
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve", "verify", "configure", "make", "install"]
 
 
 async def test_build_fails_when_compiler_not_found_for_build_user(

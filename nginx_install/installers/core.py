@@ -824,6 +824,9 @@ class NginxInstaller(BuiltinInstaller):
                 )
                 missing = await self._missing_target_features(ctx, opts, cc_path)
                 if missing:
+                    self._check_shim_compiler(
+                        opts, missing, user_path, cc_name, cc_path
+                    )
                     shim_dir, shimmed = self._make_cpu_shim(opts, missing, user_path)
                     await self._verify_cpu_shim(ctx, shim_dir, shimmed, user_path)
                     # An argv prefix, not env=: commands may run through
@@ -920,6 +923,52 @@ class NginxInstaller(BuiltinInstaller):
         host = await ctx.run_in_thread(cpu.host_isa_features, cc)
         return sorted(target - host)
 
+    def _check_shim_compiler(
+        self,
+        opts: list[str],
+        missing: list[str],
+        user_path: str,
+        cc_name: str,
+        cc_path: str,
+    ) -> None:
+        """Refuse a foreign build whose stand-in cannot apply or might exec
+        another compiler.
+
+        The stand-ins look the compiler up again from this process, so the
+        lookup must not depend on the working directory, and it must find the
+        executable the build user's shell resolved and the probes used.
+        """
+        why = (
+            f"target CPU {self.effective_target_cpu} needs instructions this "
+            f"machine lacks ({', '.join(missing)}), so ./configure must use a "
+            "compiler stand-in"
+        )
+        for opt in opts:
+            if opt.startswith("--with-cc=") and "/" in opt.removeprefix("--with-cc="):
+                raise RuntimeError(
+                    f"{why}, but {opt} names the compiler by path, which a "
+                    "stand-in on PATH cannot replace; use a compiler name found "
+                    "on PATH, or build on a machine with those instructions"
+                )
+        relative = [e for e in user_path.split(os.pathsep) if not e.startswith("/")]
+        if relative:
+            raise RuntimeError(
+                f"{why}, but the build user's PATH ({user_path}) has empty or "
+                f"relative entries {relative}, which make the compiler "
+                "ambiguous; use only absolute directories in the build user's PATH"
+            )
+        found = shutil.which(cc_name, path=user_path)
+        try:
+            same = found is not None and os.path.samefile(found, cc_path)
+        except OSError:
+            same = False
+        if not same:
+            raise RuntimeError(
+                f"{why}, but {cc_name!r} on the build user's PATH is {cc_path} "
+                f"while this process finds {found or 'nothing'}; the stand-in "
+                "would run a different compiler than the one probed"
+            )
+
     def _make_cpu_shim(
         self, opts: list[str], missing: list[str], search_path: str
     ) -> tuple[Path, list[str]]:
@@ -927,15 +976,6 @@ class NginxInstaller(BuiltinInstaller):
 
         Returns the directory, which the caller removes, and the names written.
         """
-        for opt in opts:
-            if opt.startswith("--with-cc=") and "/" in opt.removeprefix("--with-cc="):
-                raise RuntimeError(
-                    f"target CPU {self.effective_target_cpu} needs instructions this "
-                    f"machine lacks ({', '.join(missing)}), and {opt} names the "
-                    "compiler by path, so ./configure test programs cannot be "
-                    "built for this machine; use a compiler name found on PATH, "
-                    "or build on a machine with those instructions"
-                )
         compilers = ["cc", "gcc"]
         with_cc = self._bare_with_cc(opts)
         if with_cc and with_cc not in compilers:
