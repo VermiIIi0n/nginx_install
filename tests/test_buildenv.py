@@ -549,6 +549,7 @@ _SKIPPED = "prebuilt checks were skipped in the dry run"
         pytest.param("unreadable_meta", marks=_AS_ROOT),
         pytest.param("unreadable_staged_binary", marks=_AS_ROOT),
         pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
+        pytest.param("unreadable_stage_root", marks=_AS_ROOT),
         "invalid_marker",
         "dangling_generation",
         "elf_read_error",
@@ -573,6 +574,7 @@ async def test_dry_run_read_failures_warn_and_continue(
         "unreadable_meta": gen.meta_path,
         "unreadable_staged_binary": gen.stage_dir / "usr" / "sbin" / "nginx",
         "unreadable_stage_dir": gen.stage_dir / "usr" / "sbin",
+        "unreadable_stage_root": gen.stage_dir,
     }.get(failure)
     if failure == "invalid_marker":
         (ws_dir / workspace.WORKSPACE_MARKER).write_text("{", encoding="utf-8")
@@ -598,7 +600,14 @@ async def test_dry_run_read_failures_warn_and_continue(
             unreadable.chmod(mode)
 
 
-@pytest.mark.parametrize("failure", ["dangling_generation", "elf_read_error"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "dangling_generation",
+        "elf_read_error",
+        pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
+    ],
+)
 async def test_read_failures_still_refuse_a_real_install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
@@ -607,17 +616,92 @@ async def test_read_failures_still_refuse_a_real_install(
     assert gen is not None
     host_actions = _record_host_actions(monkeypatch)
     monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+    locked = gen.stage_dir / "usr" / "sbin"
     if failure == "dangling_generation":
         shutil.rmtree(gen.root)
-    else:
+    elif failure == "elf_read_error":
 
         def _unreadable_elf(path: Path) -> int:
             raise PermissionError(13, "Permission denied", str(path))
 
         monkeypatch.setattr(buildenv, "elf_machine", _unreadable_elf)
+    else:
+        locked.chmod(0)
     argv = ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"]
-    assert await cli.main(argv) == 1
+    try:
+        assert await cli.main(argv) == 1
+    finally:
+        if failure == "unreadable_stage_dir":
+            locked.chmod(0o755)
     assert host_actions == []
+
+
+@pytest.mark.parametrize("entry", ["malformed_path", "symlinked_parent"])
+async def test_dry_run_invalid_inventory_still_refuses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    entry: str,
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    # Outside the stage directory and unreadable: following the entry must
+    # not turn the refusal into a skipped check.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "f").write_bytes(b"x")
+    meta = gen.load_meta()
+    record = {"kind": "file", "sha256": "0" * 64, "size": 1}
+    if entry == "malformed_path":
+        # stage -> gen -> generations -> prebuilt_ws -> tmp_path
+        meta["staged_files"]["../../../../outside/f"] = record
+        expected = "Invalid host path"
+    else:
+        (gen.stage_dir / "usr" / "evil").symlink_to(outside)
+        meta["staged_files"]["/usr/evil/f"] = record
+        expected = "symlinked"
+    gen.save_meta(meta)
+    _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+
+    outside.chmod(0)
+    try:
+        for extra in (["--dry"], ["--keep-build"]):
+            argv = ["install", str(ws_dir), "--no-build", *extra, "-c", str(cfg_path), "-q"]
+            assert await cli.main(argv) == 1
+            err = capsys.readouterr().err
+            assert expected in err
+            assert _SKIPPED not in err
+    finally:
+        outside.chmod(0o755)
+
+
+def test_verify_staged_inventory_separates_read_failures(tmp_path: Path) -> None:
+    stage = tmp_path / "stage"
+    (stage / "usr" / "sbin").mkdir(parents=True)
+    _elf(stage / "usr" / "sbin", 62)
+    inventory = collect_staged_inventory(stage)
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (stage / "usr" / "evil").symlink_to(outside)
+    bad = {**inventory, "/usr/evil/f": {"kind": "file", "sha256": "0" * 64, "size": 1}}
+    with pytest.raises(WorkspaceError, match="symlinked") as exc_info:
+        workspace.verify_staged_inventory(stage, bad)
+    assert not isinstance(exc_info.value, workspace.WorkspaceReadError)
+    (stage / "usr" / "evil").unlink()
+
+    if os.geteuid() == 0:
+        return  # root ignores file permissions
+    for locked in (stage / "usr" / "sbin", stage / "usr", stage / "usr" / "sbin" / "nginx"):
+        mode = locked.stat().st_mode
+        locked.chmod(0)
+        try:
+            with pytest.raises(workspace.WorkspaceReadError):
+                workspace.verify_staged_inventory(stage, inventory)
+        finally:
+            locked.chmod(mode)
 
 
 @pytest.mark.parametrize("failure", ["inventory", "fingerprint", "os"])

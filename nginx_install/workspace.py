@@ -49,6 +49,10 @@ class WorkspaceError(RuntimeError):
     """Raised when a build directory fails ownership, integrity, or compatibility checks."""
 
 
+class WorkspaceReadError(WorkspaceError):
+    """A workspace path passed its checks but could not be read, so it was not verified."""
+
+
 def _get_thread_lock(ws_root: Path) -> threading.RLock:
     resolved = ws_root.resolve()
     with _THREAD_LOCKS_GUARD:
@@ -241,12 +245,27 @@ def _safe_generation_path(workspace_root: Path, gen_id: str) -> Path:
     return gen_dir
 
 
+def _lstat_checked(path: Path) -> os.stat_result | None:
+    """lstat a path whose parents passed their checks; None if it is missing."""
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise WorkspaceReadError(f"Cannot read {path}: {exc}") from exc
+
+
 def _assert_no_symlink_components(base: Path, target: Path) -> None:
+    # Top-down, so a component is only examined once every parent is known
+    # not to be a symlink.
     rel = target.relative_to(base)
     cursor = base
     for part in rel.parts:
         cursor = cursor / part
-        if cursor.is_symlink():
+        st = _lstat_checked(cursor)
+        if st is None:
+            return
+        if stat.S_ISLNK(st.st_mode):
             raise WorkspaceError(f"Refusing to follow symlinked managed path: {cursor}")
 
 
@@ -366,26 +385,35 @@ def verify_staged_inventory(stage_dir: Path, expected_inventory: dict[str, dict[
             raise WorkspaceError(f"Staged path escapes stage directory: {host_path!r}")
 
         kind = entry.get("kind")
+        if kind not in ("symlink", "file"):
+            raise WorkspaceError(f"Unknown staged entry kind {kind!r} for {host_path}")
+        # The path and its parents are checked; failing to read it from here
+        # on is a read failure, not a verdict on its contents.
+        st = _lstat_checked(staged_path)
         if kind == "symlink":
-            if not staged_path.is_symlink():
+            if st is None or not stat.S_ISLNK(st.st_mode):
                 raise WorkspaceError(f"Expected staged symlink missing: {host_path}")
-            actual_target = os.readlink(staged_path)
+            try:
+                actual_target = os.readlink(staged_path)
+            except OSError as exc:
+                raise WorkspaceReadError(f"Cannot read staged {host_path}: {exc}") from exc
             if actual_target != entry.get("link_target"):
                 raise WorkspaceError(
                     f"Staged symlink target mismatch for {host_path}: "
                     f"expected {entry.get('link_target')!r}, got {actual_target!r}"
                 )
-        elif kind == "file":
-            if not staged_path.is_file() or staged_path.is_symlink():
+        else:
+            if st is None or not stat.S_ISREG(st.st_mode):
                 raise WorkspaceError(f"Expected staged file missing: {host_path}")
-            actual_sha = sha256_file(staged_path)
+            try:
+                actual_sha = sha256_file(staged_path)
+            except OSError as exc:
+                raise WorkspaceReadError(f"Cannot read staged {host_path}: {exc}") from exc
             if actual_sha != entry.get("sha256"):
                 raise WorkspaceError(
                     f"Staged file digest mismatch for {host_path}: "
                     f"expected {entry.get('sha256')}, got {actual_sha}"
                 )
-        else:
-            raise WorkspaceError(f"Unknown staged entry kind {kind!r} for {host_path}")
 
 
 def _resolve_soname_paths_via_ldconfig() -> dict[str, list[str]]:
