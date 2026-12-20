@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import dataclasses
+import errno
 from getpass import getuser
 import os
 from pathlib import Path
@@ -636,7 +637,9 @@ async def test_read_failures_still_refuse_a_real_install(
     assert host_actions == []
 
 
-@pytest.mark.parametrize("entry", ["malformed_path", "symlinked_parent"])
+@pytest.mark.parametrize(
+    "entry", ["malformed_path", "symlinked_parent", "overlong_name", "overlong_dir"]
+)
 async def test_dry_run_invalid_inventory_still_refuses(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -657,10 +660,16 @@ async def test_dry_run_invalid_inventory_still_refuses(
         # stage -> gen -> generations -> prebuilt_ws -> tmp_path
         meta["staged_files"]["../../../../outside/f"] = record
         expected = "Invalid host path"
-    else:
+    elif entry == "symlinked_parent":
         (gen.stage_dir / "usr" / "evil").symlink_to(outside)
         meta["staged_files"]["/usr/evil/f"] = record
         expected = "symlinked"
+    elif entry == "overlong_name":
+        meta["staged_files"]["/usr/" + "x" * 300] = record
+        expected = "too long"
+    else:
+        meta["staged_files"]["/usr/" + "x" * 300 + "/f"] = record
+        expected = "too long"
     gen.save_meta(meta)
     _record_host_actions(monkeypatch)
     monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
@@ -691,6 +700,12 @@ def test_verify_staged_inventory_separates_read_failures(tmp_path: Path) -> None
         workspace.verify_staged_inventory(stage, bad)
     assert not isinstance(exc_info.value, workspace.WorkspaceReadError)
     (stage / "usr" / "evil").unlink()
+
+    for name in ("/usr/" + "x" * 300, "/usr/" + "x" * 300 + "/f"):
+        overlong = {**inventory, name: {"kind": "file", "sha256": "0" * 64, "size": 1}}
+        with pytest.raises(WorkspaceError, match="too long") as exc_info:
+            workspace.verify_staged_inventory(stage, overlong)
+        assert not isinstance(exc_info.value, workspace.WorkspaceReadError)
 
     if os.geteuid() == 0:
         return  # root ignores file permissions
@@ -845,3 +860,45 @@ def test_cpu_check_uses_flags_common_to_all_processors(
     host = buildenv.current_host_facts(dry=True)
     with pytest.raises(WorkspaceError, match="lacks avx2 required"):
         buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host)
+
+
+def _raise_eio(*_: Any, **__: Any) -> Any:
+    raise OSError(errno.EIO, "Input/output error")
+
+
+@pytest.mark.parametrize("where", ["marker", "meta", "staged_file", "elf_header", "root"])
+async def test_dry_run_other_os_errors_refuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    where: str,
+) -> None:
+    """Only a permission problem lets --dry skip the checks; other OS errors refuse."""
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+    build_dir = ws_dir
+    expected = "Input/output error"
+    if where in ("marker", "meta"):
+        name = workspace.WORKSPACE_MARKER if where == "marker" else workspace.META_FILENAME
+        real_read_text = Path.read_text
+
+        def _read_text(self: Path, *a: Any, **k: Any) -> str:
+            if self.name == name:
+                _raise_eio()
+            return real_read_text(self, *a, **k)
+
+        monkeypatch.setattr(Path, "read_text", _read_text)
+    elif where == "staged_file":
+        monkeypatch.setattr(workspace, "sha256_file", _raise_eio)
+    elif where == "elf_header":
+        monkeypatch.setattr(buildenv, "elf_machine", _raise_eio)
+    else:
+        build_dir = tmp_path / ("x" * 300)
+        expected = "too long"
+
+    argv = ["install", str(build_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
+    assert await cli.main(argv) == 1
+    err = capsys.readouterr().err
+    assert expected in err
+    assert _SKIPPED not in err

@@ -50,7 +50,8 @@ class WorkspaceError(RuntimeError):
 
 
 class WorkspaceReadError(WorkspaceError):
-    """A workspace path passed its checks but could not be read, so it was not verified."""
+    """Permission to read a workspace path that passed its checks was denied,
+    so it was not verified."""
 
 
 def _get_thread_lock(ws_root: Path) -> threading.RLock:
@@ -245,6 +246,12 @@ def _safe_generation_path(workspace_root: Path, gen_id: str) -> Path:
     return gen_dir
 
 
+def _checked_path_error(what: object, exc: OSError) -> WorkspaceError:
+    """Only a permission problem is a read failure; any other error refuses."""
+    cls = WorkspaceReadError if isinstance(exc, PermissionError) else WorkspaceError
+    return cls(f"Cannot read {what}: {exc}")
+
+
 def _lstat_checked(path: Path) -> os.stat_result | None:
     """lstat a path whose parents passed their checks; None if it is missing."""
     try:
@@ -252,7 +259,7 @@ def _lstat_checked(path: Path) -> os.stat_result | None:
     except (FileNotFoundError, NotADirectoryError):
         return None
     except OSError as exc:
-        raise WorkspaceReadError(f"Cannot read {path}: {exc}") from exc
+        raise _checked_path_error(path, exc) from exc
 
 
 def _assert_no_symlink_components(base: Path, target: Path) -> None:
@@ -396,7 +403,7 @@ def verify_staged_inventory(stage_dir: Path, expected_inventory: dict[str, dict[
             try:
                 actual_target = os.readlink(staged_path)
             except OSError as exc:
-                raise WorkspaceReadError(f"Cannot read staged {host_path}: {exc}") from exc
+                raise _checked_path_error(f"staged {host_path}", exc) from exc
             if actual_target != entry.get("link_target"):
                 raise WorkspaceError(
                     f"Staged symlink target mismatch for {host_path}: "
@@ -408,7 +415,7 @@ def verify_staged_inventory(stage_dir: Path, expected_inventory: dict[str, dict[
             try:
                 actual_sha = sha256_file(staged_path)
             except OSError as exc:
-                raise WorkspaceReadError(f"Cannot read staged {host_path}: {exc}") from exc
+                raise _checked_path_error(f"staged {host_path}", exc) from exc
             if actual_sha != entry.get("sha256"):
                 raise WorkspaceError(
                     f"Staged file digest mismatch for {host_path}: "
