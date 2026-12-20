@@ -1,0 +1,601 @@
+"""Self-describing build bundles: one gzip tarball that carries a built generation.
+
+A bundle is written on the build machine (write_bundle) and extracted on the
+server (extract_bundle) before the usual prebuilt validation. Its members, all
+relative:
+
+- bundle.json: format, package_version, created_at, generation, and the
+  SHA-256 of the packed meta.json and marker;
+- workspace/<marker>: rewritten to publish only that generation;
+- workspace/generations/<id>/meta.json, stage/... and logs/...
+
+Nothing else goes in: no lock files, no config and no secrets.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tarfile
+from typing import IO, Any
+import zlib
+
+from . import __version__
+from .workspace import (
+    FORMAT_VERSION,
+    GENERATIONS_DIR,
+    META_FILENAME,
+    WORKSPACE_MARKER,
+    Generation,
+    Workspace,
+    WorkspaceError,
+    _safe_generation_path,
+    _validate_gen_id,
+)
+
+
+BUNDLE_FORMAT = 1
+MANIFEST_NAME = "bundle.json"
+WORKSPACE_DIR = "workspace"
+
+_STAGE = "stage"
+_LOGS = "logs"
+_FILE_TYPES = (tarfile.REGTYPE, tarfile.AREGTYPE)
+_ALLOWED_TYPES = (*_FILE_TYPES, tarfile.DIRTYPE, tarfile.SYMTYPE)
+_TYPE_NAMES = {
+    tarfile.LNKTYPE: "hard link",
+    tarfile.CHRTYPE: "character device",
+    tarfile.BLKTYPE: "block device",
+    tarfile.FIFOTYPE: "FIFO",
+    tarfile.CONTTYPE: "contiguous file",
+}
+_ONLY_PLAIN = "only regular files, directories and symlinks can be in a bundle"
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_CHUNK = 1 << 20
+# bundle.json, the marker and meta.json are read whole; a real meta.json is
+# well under a megabyte.
+_MAX_JSON_BYTES = 64 << 20
+
+Parts = tuple[str, ...]
+
+
+class BundleError(WorkspaceError):
+    """A bundle cannot be written, or is malformed, corrupt or unsafe to extract."""
+
+
+def _gen_parts(gen_id: str) -> Parts:
+    return (WORKSPACE_DIR, GENERATIONS_DIR, gen_id)
+
+
+def _marker_name() -> str:
+    return f"{WORKSPACE_DIR}/{WORKSPACE_MARKER}"
+
+
+def _meta_name(gen_id: str) -> str:
+    return "/".join((*_gen_parts(gen_id), META_FILENAME))
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _json_bytes(payload: dict[str, Any]) -> bytes:
+    return (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _symlink_in_inventory(
+    staged_files: dict[str, Any], host_path: str, link_target: str
+) -> bool:
+    entry = staged_files.get(host_path)
+    return (
+        isinstance(entry, dict)
+        and entry.get("kind") == "symlink"
+        and entry.get("link_target") == link_target
+    )
+
+
+def _staged_files(meta: Any) -> dict[str, Any]:
+    staged = meta.get("staged_files") if isinstance(meta, dict) else None
+    if not isinstance(staged, dict):
+        raise BundleError("meta.json has no staged_files inventory")
+    return staged
+
+
+# --- writing -----------------------------------------------------------------
+
+
+def _read_regular(path: Path) -> bytes:
+    """Read a file through one open that refuses a symlink or a non-regular file."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise BundleError(f"Cannot pack {path}: not a regular file")
+        return fh.read()
+
+
+def _collect_tree(top: Path, name: str, out: list[tuple[str, Path, os.stat_result]]) -> None:
+    """Append top and everything under it, never following a symlink."""
+    st = os.lstat(top)
+    out.append((name, top, st))
+    if stat.S_ISDIR(st.st_mode):
+        with os.scandir(top) as it:
+            for entry in it:
+                _collect_tree(Path(entry.path), f"{name}/{entry.name}", out)
+
+
+def _tarinfo(
+    name: str,
+    kind: bytes,
+    mode: int,
+    mtime: float,
+    *,
+    size: int = 0,
+    linkname: str = "",
+) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.mode = mode
+    info.mtime = int(mtime)
+    info.size = size
+    info.linkname = linkname
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
+# A member to write: its TarInfo, plus the bytes or the file that holds its data.
+_Pending = tuple[tarfile.TarInfo, bytes | Path | None]
+
+
+def _pending_tree(gen: Generation, staged_files: dict[str, Any]) -> list[_Pending]:
+    prefix = "/".join(_gen_parts(gen.gen_id))
+    found: list[tuple[str, Path, os.stat_result]] = []
+    for sub, required in ((_STAGE, True), (_LOGS, False)):
+        top = gen.root / sub
+        try:
+            st = os.lstat(top)
+        except FileNotFoundError:
+            if required:
+                raise BundleError(f"Generation {gen.gen_id} has no {sub} directory") from None
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            raise BundleError(f"Generation {sub} path is not a directory: {top}")
+        _collect_tree(top, f"{prefix}/{sub}", found)
+
+    pending: list[_Pending] = []
+    stage_prefix = f"{prefix}/{_STAGE}/"
+    for name, path, st in found:
+        if stat.S_ISDIR(st.st_mode):
+            pending.append((_tarinfo(name, tarfile.DIRTYPE, 0o755, st.st_mtime), None))
+        elif stat.S_ISREG(st.st_mode):
+            # The size is taken from the open file when it is added.
+            info = _tarinfo(name, tarfile.REGTYPE, st.st_mode & 0o777, st.st_mtime)
+            pending.append((info, path))
+        elif stat.S_ISLNK(st.st_mode):
+            target = os.readlink(path)
+            if not name.startswith(stage_prefix):
+                raise BundleError(
+                    f"Cannot pack symlink {path}: it is outside stage/, "
+                    "the only place a bundle may hold symlinks"
+                )
+            host_path = "/" + name[len(stage_prefix):]
+            if not _symlink_in_inventory(staged_files, host_path, target):
+                raise BundleError(
+                    f"Cannot pack symlink {path} -> {target}: it is not in staged_files"
+                )
+            info = _tarinfo(name, tarfile.SYMTYPE, 0o777, st.st_mtime, linkname=target)
+            pending.append((info, None))
+        else:
+            raise BundleError(f"Cannot pack {path}: {_ONLY_PLAIN}")
+    return pending
+
+
+def _add_member(tf: tarfile.TarFile, info: tarfile.TarInfo, source: bytes | Path | None) -> None:
+    if source is None:
+        tf.addfile(info)
+    elif isinstance(source, bytes):
+        info.size = len(source)
+        tf.addfile(info, io.BytesIO(source))
+    else:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                raise BundleError(f"Cannot pack {source}: not a regular file")
+            info.size = st.st_size
+            tf.addfile(info, fh)
+
+
+def write_bundle(workspace: Workspace, generation: Generation, out_path: Path) -> Path:
+    """Pack generation into a gzip tarball at out_path (mode 0644) and return out_path.
+
+    The bundle holds bundle.json, a marker that publishes only this
+    generation, and the generation's meta.json, stage/ and logs/. Members are
+    added in sorted order and owned by 0:0. The file is written to
+    "<out_path>.part" and renamed into place; the .part file is removed on
+    any failure.
+    """
+    gen_id = _validate_gen_id(generation.gen_id)
+    if Path(generation.workspace_root).resolve() != workspace.root:
+        raise BundleError(
+            f"Generation {gen_id} does not belong to workspace {workspace.root}"
+        )
+    gen = Generation(workspace.root, gen_id)
+    gen_dir = _safe_generation_path(workspace.root, gen_id)
+    out_path = Path(out_path)
+    if out_path.resolve().is_relative_to(gen_dir.resolve()):
+        raise BundleError(
+            f"Refusing to write the bundle inside the generation it packs: {out_path}"
+        )
+
+    meta_bytes = _read_regular(gen.meta_path)
+    try:
+        meta = json.loads(meta_bytes.decode("utf-8"))
+    except ValueError as exc:
+        raise BundleError(f"Invalid generation metadata at {gen.meta_path}: {exc}") from exc
+    pending = _pending_tree(gen, _staged_files(meta))
+
+    now_utc = datetime.now(timezone.utc)
+    now, created_at = now_utc.timestamp(), now_utc.isoformat()
+    marker_bytes = _json_bytes(
+        {
+            "owner": "nginx_install",
+            "format_version": FORMAT_VERSION,
+            "created_at": created_at,
+            "current": gen_id,
+            "generations": [gen_id],
+        }
+    )
+    manifest_bytes = _json_bytes(
+        {
+            "format": BUNDLE_FORMAT,
+            "package_version": __version__,
+            "created_at": created_at,
+            "generation": gen_id,
+            "meta_sha256": _sha256(meta_bytes),
+            "marker_sha256": _sha256(marker_bytes),
+        }
+    )
+    for parts in (_gen_parts(gen_id)[:n] for n in (1, 2, 3)):
+        pending.append((_tarinfo("/".join(parts), tarfile.DIRTYPE, 0o755, now), None))
+    pending.append((_tarinfo(MANIFEST_NAME, tarfile.REGTYPE, 0o644, now), manifest_bytes))
+    pending.append((_tarinfo(_marker_name(), tarfile.REGTYPE, 0o644, now), marker_bytes))
+    meta_info = _tarinfo(_meta_name(gen_id), tarfile.REGTYPE, 0o644, now)
+    pending.append((meta_info, meta_bytes))
+    pending.sort(key=lambda item: item[0].name)
+
+    part = out_path.with_name(out_path.name + ".part")
+    try:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as raw:
+            with tarfile.open(fileobj=raw, mode="w:gz") as tf:
+                for info, source in pending:
+                    _add_member(tf, info, source)
+            raw.flush()
+            os.fsync(raw.fileno())
+            os.fchmod(raw.fileno(), 0o644)
+        os.replace(part, out_path)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+    return out_path
+
+
+# --- reading -----------------------------------------------------------------
+
+
+@contextmanager
+def _open_bundle(
+    bundle_path: Path,
+) -> Iterator[tuple[tarfile.TarFile, dict[str, tarfile.TarInfo]]]:
+    """Open the bundle and index every member by name, refusing duplicates.
+
+    Reading the whole index up front means a truncated bundle fails here,
+    before anything is extracted. Corruption found later, while a member's
+    data is read inside the with block, is reported the same way.
+    """
+    try:
+        with tarfile.open(bundle_path, "r:gz") as tf:
+            index: dict[str, tarfile.TarInfo] = {}
+            for member in tf.getmembers():
+                # tarfile has already dropped a directory's trailing slash.
+                if member.name in index:
+                    raise BundleError(f"Bundle has a duplicate member: {member.name!r}")
+                index[member.name] = member
+            yield tf, index
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise BundleError(f"bundle is corrupt or truncated: {bundle_path}: {exc}") from exc
+
+
+def _read_member(
+    tf: tarfile.TarFile, index: dict[str, tarfile.TarInfo], name: str, what: str
+) -> bytes:
+    member = index.get(name)
+    if member is None:
+        raise BundleError(f"Bundle has no {what} ({name})")
+    if member.type not in _FILE_TYPES:
+        raise BundleError(f"Bundle {what} is not a regular file: {name}")
+    if member.size > _MAX_JSON_BYTES:
+        raise BundleError(f"Bundle {what} is too large: {member.size} bytes")
+    fileobj = tf.extractfile(member)
+    if fileobj is None:  # pragma: no cover - regular members always have data
+        raise BundleError(f"Bundle {what} has no data: {name}")
+    return fileobj.read()
+
+
+def _load_json(data: bytes, what: str) -> Any:
+    try:
+        return json.loads(data.decode("utf-8"))
+    except ValueError as exc:
+        raise BundleError(f"Bundle {what} is not valid JSON: {exc}") from exc
+
+
+def _load_manifest(tf: tarfile.TarFile, index: dict[str, tarfile.TarInfo]) -> dict[str, Any]:
+    manifest = _load_json(_read_member(tf, index, MANIFEST_NAME, MANIFEST_NAME), MANIFEST_NAME)
+    if not isinstance(manifest, dict):
+        raise BundleError(f"Bundle {MANIFEST_NAME} is not a JSON object")
+    fmt = manifest.get("format")
+    if type(fmt) is not int or fmt != BUNDLE_FORMAT:
+        raise BundleError(
+            f"unsupported bundle format {fmt!r}; this nginx_install reads format {BUNDLE_FORMAT}"
+        )
+    gen_id = manifest.get("generation")
+    try:
+        if not isinstance(gen_id, str) or "\x00" in gen_id:
+            raise WorkspaceError(f"Invalid generation identifier: {gen_id!r}")
+        _validate_gen_id(gen_id)
+    except WorkspaceError as exc:
+        raise BundleError(f"Bundle {MANIFEST_NAME} names an invalid generation: {exc}") from exc
+    for key in ("meta_sha256", "marker_sha256"):
+        value = manifest.get(key)
+        if not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
+            raise BundleError(f"Bundle {MANIFEST_NAME} has an invalid {key}: {value!r}")
+    return manifest
+
+
+def _load_checked(
+    tf: tarfile.TarFile,
+    index: dict[str, tarfile.TarInfo],
+    manifest: dict[str, Any],
+    name: str,
+    what: str,
+    key: str,
+) -> Any:
+    data = _read_member(tf, index, name, what)
+    if _sha256(data) != manifest[key]:
+        raise BundleError(f"Bundle {what} does not match {key} in {MANIFEST_NAME}")
+    return _load_json(data, what)
+
+
+def _load_meta(
+    tf: tarfile.TarFile, index: dict[str, tarfile.TarInfo], manifest: dict[str, Any]
+) -> dict[str, Any]:
+    meta_name = _meta_name(manifest["generation"])
+    meta = _load_checked(tf, index, manifest, meta_name, "meta.json", "meta_sha256")
+    if not isinstance(meta, dict):
+        raise BundleError("Bundle meta.json is not a JSON object")
+    return meta
+
+
+def _check_marker(
+    tf: tarfile.TarFile, index: dict[str, tarfile.TarInfo], manifest: dict[str, Any]
+) -> None:
+    gen_id = manifest["generation"]
+    marker = _load_checked(
+        tf, index, manifest, _marker_name(), "workspace marker", "marker_sha256"
+    )
+    if not (
+        isinstance(marker, dict)
+        and marker.get("owner") == "nginx_install"
+        and marker.get("format_version") == FORMAT_VERSION
+        and marker.get("current") == gen_id
+        and marker.get("generations") == [gen_id]
+    ):
+        raise BundleError(
+            f"Bundle workspace marker is invalid or does not publish only generation {gen_id!r}"
+        )
+
+
+def read_bundle_manifest(bundle_path: Path) -> dict[str, Any]:
+    """Return the parsed bundle.json after checking its format and fields."""
+    with _open_bundle(bundle_path) as (tf, index):
+        return _load_manifest(tf, index)
+
+
+def read_bundle_meta(bundle_path: Path) -> dict[str, Any]:
+    """Return the generation's meta.json after checking it against meta_sha256."""
+    with _open_bundle(bundle_path) as (tf, index):
+        return _load_meta(tf, index, _load_manifest(tf, index))
+
+
+# --- extracting --------------------------------------------------------------
+
+
+def _member_parts(name: str) -> Parts:
+    if name.startswith("/"):
+        raise BundleError(f"absolute member path in bundle: {name!r}")
+    parts = tuple(name.split("/"))
+    if "\x00" in name or any(part in ("", ".", "..") for part in parts):
+        raise BundleError(f"unsafe member path in bundle: {name!r}")
+    return parts
+
+
+def _check_location(parts: Parts, member: tarfile.TarInfo, gen_id: str) -> None:
+    """Allow only the manifest, the marker and this generation's meta.json, stage/ and logs/."""
+    name = member.name
+    gen = _gen_parts(gen_id)
+    if parts[:2] == gen[:2] and len(parts) >= 3 and parts[2] != gen_id:
+        raise BundleError(
+            f"Bundle member {name!r} belongs to generation {parts[2]!r}, "
+            f"not to the bundled generation {gen_id!r}"
+        )
+    fixed_dirs = {gen[:1], gen[:2], gen, (*gen, _STAGE), (*gen, _LOGS)}
+    fixed_files = {(MANIFEST_NAME,), (WORKSPACE_DIR, WORKSPACE_MARKER), (*gen, META_FILENAME)}
+    if parts in fixed_dirs:
+        if not member.isdir():
+            raise BundleError(f"Bundle member {name!r} must be a directory")
+    elif parts in fixed_files:
+        if member.type not in _FILE_TYPES:
+            raise BundleError(f"Bundle member {name!r} must be a regular file")
+    else:
+        inside = parts[: len(gen) + 1] in ((*gen, _STAGE), (*gen, _LOGS))
+        if not inside or len(parts) == len(gen) + 1:
+            raise BundleError(f"unexpected bundle member {name!r}")
+
+
+def _plan(
+    members: Iterable[tarfile.TarInfo], gen_id: str, staged_files: dict[str, Any]
+) -> list[tuple[Parts, tarfile.TarInfo]]:
+    """Check every member before anything is written, and return those to extract.
+
+    A member's parents must all be directories: directory members, or
+    directories implied by an earlier member's path. A later member may not
+    turn one of those directories into a file or a symlink.
+    """
+    stage = (*_gen_parts(gen_id), _STAGE)
+    is_dir: dict[Parts, bool] = {}
+    plan: list[tuple[Parts, tarfile.TarInfo]] = []
+    for member in members:
+        name = member.name
+        parts = _member_parts(name)
+        if member.type not in _ALLOWED_TYPES:
+            kind = _TYPE_NAMES.get(member.type, f"member of type {member.type!r}")
+            raise BundleError(f"Bundle member {name!r} is a {kind}; {_ONLY_PLAIN}")
+        if member.issym():
+            if len(parts) <= len(stage) or parts[: len(stage)] != stage:
+                raise BundleError(f"Bundle symlink {name!r} is outside stage/")
+            host_path = "/" + "/".join(parts[len(stage):])
+            if (
+                not member.linkname
+                or "\x00" in member.linkname
+                or not _symlink_in_inventory(staged_files, host_path, member.linkname)
+            ):
+                raise BundleError(
+                    f"Bundle symlink {name!r} -> {member.linkname!r} "
+                    "does not match staged_files"
+                )
+        _check_location(parts, member, gen_id)
+
+        for n in range(1, len(parts)):
+            if not is_dir.setdefault(parts[:n], True):
+                raise BundleError(
+                    f"Bundle member {name!r} is under {'/'.join(parts[:n])!r}, "
+                    "which is not a directory"
+                )
+        if is_dir.get(parts) and not member.isdir():
+            raise BundleError(
+                f"Bundle member {name!r} would replace the directory that holds earlier members"
+            )
+        is_dir[parts] = member.isdir()
+        if parts != (MANIFEST_NAME,):
+            plan.append((parts, member))
+    return plan
+
+
+def _write_error(parts: Parts, exc: OSError) -> BundleError:
+    return BundleError(f"Cannot extract bundle member {'/'.join(parts)!r}: {exc}")
+
+
+def _make_dir(dest_root: Path, parts: Parts, created: set[Parts]) -> None:
+    """Create one directory, whose parent this extraction made, without following symlinks."""
+    path = dest_root.joinpath(*parts)
+    try:
+        os.mkdir(path, 0o755)  # fails on anything already there, a symlink included
+        if not stat.S_ISDIR(os.lstat(path).st_mode):
+            raise BundleError(f"Extracted directory is not a directory: {path}")
+        os.chmod(path, 0o755)  # undo the umask
+    except OSError as exc:
+        raise _write_error(parts, exc) from exc
+    created.add(parts)
+
+
+def _write_all(fd: int, data: bytes, parts: Parts) -> None:
+    view = memoryview(data)
+    while view:
+        try:
+            written = os.write(fd, view)
+        except OSError as exc:
+            raise _write_error(parts, exc) from exc
+        view = view[written:]
+
+
+def _write_file(dest_root: Path, parts: Parts, src: IO[bytes], mode: int) -> None:
+    path = dest_root.joinpath(*parts)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, mode)
+    except OSError as exc:
+        raise _write_error(parts, exc) from exc
+    try:
+        # A read error here is a corrupt bundle; _open_bundle reports it.
+        while chunk := src.read(_CHUNK):
+            _write_all(fd, chunk, parts)
+        try:
+            os.fchmod(fd, mode)  # undo the umask
+        except OSError as exc:
+            raise _write_error(parts, exc) from exc
+    finally:
+        os.close(fd)
+
+
+def extract_bundle(bundle_path: Path, dest_dir: Path) -> Path:
+    """Extract a bundle into dest_dir and return the workspace root, dest_dir / "workspace".
+
+    dest_dir must be an existing, private directory, such as a fresh temp
+    dir. The caller owns it and its cleanup: when this raises, a partly
+    extracted dest_dir may remain.
+
+    Every member is treated as hostile. Every refusal raises BundleError, and
+    nothing is ever written outside dest_dir. These checks cover the whole
+    archive before the first write:
+    - bundle.json must be format 1, and the marker and meta.json must match
+      its hashes; the marker must publish only the bundled generation;
+    - names must be relative, with no "..", "." or empty component;
+    - only the marker and the bundled generation's meta.json, stage/ and
+      logs/ may appear under workspace/, and no member may appear twice;
+    - only regular files, directories and symlinks are allowed, and a symlink
+      only under stage/, exactly as meta.json's staged_files lists it;
+    - every parent of a member must be a directory: a directory member, or
+      one implied by an earlier member's path, never a file or a symlink.
+    While writing, each directory is made with os.mkdir under a parent this
+    extraction made, and each file with O_EXCL and O_NOFOLLOW, so anything
+    already in the way (in dest_dir from before, say) is refused, never
+    followed or overwritten. Files lose setuid, setgid and sticky bits;
+    directories are 0755. Ownership in the archive is ignored.
+    """
+    dest_root = Path(dest_dir)
+    with _open_bundle(bundle_path) as (tf, index):
+        manifest = _load_manifest(tf, index)
+        meta = _load_meta(tf, index, manifest)
+        _check_marker(tf, index, manifest)
+        plan = _plan(index.values(), manifest["generation"], _staged_files(meta))
+
+        created: set[Parts] = set()
+        for parts, member in plan:
+            for n in range(1, len(parts)):
+                if parts[:n] not in created:
+                    _make_dir(dest_root, parts[:n], created)
+            if member.isdir():
+                if parts not in created:
+                    _make_dir(dest_root, parts, created)
+            elif member.issym():
+                try:
+                    os.symlink(member.linkname, dest_root.joinpath(*parts))
+                except OSError as exc:
+                    raise _write_error(parts, exc) from exc
+            else:
+                src = tf.extractfile(member)
+                if src is None:  # pragma: no cover - regular members always have data
+                    raise BundleError(f"Bundle member {member.name!r} has no data")
+                # 0o777 drops the setuid, setgid and sticky bits.
+                _write_file(dest_root, parts, src, member.mode & 0o777)
+    return dest_root / WORKSPACE_DIR
