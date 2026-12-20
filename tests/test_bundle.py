@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import dataclasses
 from dataclasses import dataclass
 import errno
 import hashlib
@@ -9,12 +10,16 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
 import tarfile
+import tempfile
+from typing import Any
 
 import pytest
 
-from nginx_install import bundle, cli
+from nginx_install import buildenv, bundle, cli, workspace
 from nginx_install.bundle import (
     BUNDLE_FORMAT,
     BundleError,
@@ -24,6 +29,8 @@ from nginx_install.bundle import (
     write_bundle,
 )
 from nginx_install.config import Config
+from nginx_install.context import Context, config_secrets
+from nginx_install.installers import GeoIP2Installer, NginxInstaller
 from nginx_install.utils import model_dump_yaml
 from nginx_install.workspace import (
     FORMAT_VERSION,
@@ -1068,3 +1075,392 @@ def test_secret_scan_reads_every_file_before_writing(
     monkeypatch.setattr(os, "open", no_part_before_the_scan)
     with pytest.raises(BundleError, match="configure.log: it contains"):
         write_bundle(built.ws, built.gen, out, forbidden_values=[SECRET])
+
+
+# --- the pack action and install --no-build FILE -----------------------------
+
+
+@pytest.fixture
+def scratch_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """An empty directory that tempfile uses, so any leftover temp dir shows."""
+    root = tmp_path / "t"
+    root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(root))
+    return root
+
+
+def _record_host_actions(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    host_actions: list[tuple[str, dict[str, Any]]] = []
+
+    async def _fail_prepare(self: Any, ctx: Context) -> None:
+        raise AssertionError("prepare() must not run for install --no-build")
+
+    async def _fail_build(self: Any, ctx: Context) -> None:
+        raise AssertionError("build() must not run for install --no-build")
+
+    async def _fake_host_action(self: Any, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        host_actions.append((action, payload))
+        return {"status": "ok"}
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _fail_prepare)
+    monkeypatch.setattr(NginxInstaller, "build", _fail_build)
+    monkeypatch.setattr(Context, "run_host_action", _fake_host_action)
+    return host_actions
+
+
+def _file_state(path: Path) -> tuple[str, int, int, int]:
+    st = path.stat()
+    return (_sha256(path.read_bytes()), st.st_ino, st.st_mtime_ns, stat.S_IMODE(st.st_mode))
+
+
+def _snapshot(root: Path, skip: Path | None = None) -> dict[str, tuple[int, int, int]]:
+    state: dict[str, tuple[int, int, int]] = {}
+    for path in sorted(root.rglob("*")):
+        if skip is not None and path.is_relative_to(skip):
+            continue
+        st = path.lstat()
+        state[str(path.relative_to(root))] = (st.st_size, st.st_mtime_ns, st.st_mode)
+    return state
+
+
+def _forbid(what: str) -> Callable[..., Any]:
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"{what}: {args} {kwargs}")
+
+    return forbidden
+
+
+async def _pack(built: Built, out: Path, *extra: str) -> int:
+    argv = ["pack", str(built.ws.root), "-c", str(built.cfg_path), "-o", str(out), *extra]
+    return await cli.main(argv)
+
+
+async def _install(bundle_file: Path, built: Built, *extra: str) -> int:
+    argv = ["install", str(bundle_file), "--no-build", "-c", str(built.cfg_path), "-q", *extra]
+    return await cli.main(argv)
+
+
+def _set_build_env(built: Built, **env: str) -> None:
+    meta = built.gen.load_meta()
+    meta["build_env"] = env
+    built.gen.save_meta(meta)
+
+
+async def test_pack_then_install_from_file(
+    built: Built,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    marker = built.ws.root / WORKSPACE_MARKER
+    before = (marker.read_bytes(), built.gen.meta_path.read_bytes())
+    out = tmp_path / "server.tar.gz"
+
+    with monkeypatch.context() as m:
+        # Inside a Rosetta container the host facts describe the wrong CPU.
+        m.setattr(buildenv, "check_host_matches_build", _forbid("pack ran the server checks"))
+        m.setattr(buildenv, "current_host_facts", _forbid("pack read the host facts"))
+        assert await _pack(built, out) == 0
+    assert str(out) in capsys.readouterr().out
+    assert (marker.read_bytes(), built.gen.meta_path.read_bytes()) == before
+    built.ws.acquire_operation_lock().release()  # pack released its lock
+    assert stat.S_IMODE(out.stat().st_mode) == 0o644
+    assert list(scratch_root.iterdir()) == []
+
+    # The server has only the bundle: no workspace to fall back on.
+    shutil.rmtree(built.ws.root)
+    os.chmod(out, 0o444)  # the bundle is only ever read
+    state = _file_state(out)
+    host_actions = _record_host_actions(monkeypatch)
+    modes: list[int] = []
+    real_extract = cli.extract_bundle
+
+    def spy(bundle_file: Path, dest: Path) -> Path:
+        assert dest.parent == scratch_root and list(dest.iterdir()) == []
+        modes.append(stat.S_IMODE(dest.stat().st_mode))
+        return real_extract(bundle_file, dest)
+
+    monkeypatch.setattr(cli, "extract_bundle", spy)
+
+    assert await _install(out, built) == 0
+
+    assert modes == [0o700]
+    deploys = [payload for action, payload in host_actions if action == "deploy"]
+    assert deploys
+    assert all(Path(p["stage_dir"]).is_relative_to(scratch_root) for p in deploys)
+    assert _file_state(out) == state
+    assert list(scratch_root.iterdir()) == []
+
+
+async def test_pack_requires_output_and_built_generation(
+    built: Built, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    out = tmp_path / "server.tar.gz"
+    cfg = str(built.cfg_path)
+
+    assert await cli.main(["pack", str(built.ws.root), "-c", cfg]) == 1
+    assert "-o" in capsys.readouterr().err
+    assert await cli.main(["pack", "-c", cfg, "-o", str(out)]) == 1
+    assert "No build directory" in capsys.readouterr().err
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert await cli.main(["pack", str(plain), "-c", cfg, "-o", str(out)]) == 1
+    assert "not a managed nginx_install workspace" in capsys.readouterr().err
+    assert list(plain.iterdir()) == []
+
+    inside = built.ws.root / "server.tar.gz"
+    assert await _pack(built, inside) == 1
+    assert "inside the workspace" in capsys.readouterr().err
+    assert not inside.exists()
+
+    gen = built.ws.create_generation({"config_fingerprint": cli._config_fingerprint(built.cfg)})
+    meta = gen.load_meta()
+    meta["state"] = "prepared"
+    gen.save_meta(meta)
+    built.ws.publish_generation(gen.gen_id)
+    assert await _pack(built, out) == 1
+    err = capsys.readouterr().err
+    assert "state is 'prepared'; only a 'built' generation can be packed" in err
+    assert not out.exists()
+    built.ws.acquire_operation_lock().release()  # released on refusal too
+    assert list(tmp_path.glob("*.part")) == []
+
+
+async def test_pack_dry_run_writes_nothing(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    before = _snapshot(tmp_path)
+    monkeypatch.setattr(workspace.fcntl, "flock", _forbid("pack --dry locked the workspace"))
+    monkeypatch.setattr(workspace.WorkspaceLock, "acquire", _forbid("pack --dry took the lock"))
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out, "--dry") == 0
+
+    assert "[dry-run]" in capsys.readouterr().out
+    assert _snapshot(tmp_path) == before
+
+    # The dry run validates as the real pack does.
+    (built.gen.stage_dir / "usr" / "sbin" / "nginx").write_bytes(b"tampered-nginx")
+    assert await _pack(built, out, "--dry") == 1
+    assert "mismatch" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def _use_geoip2_credentials(built: Built, *, license_key: str = "", account_id: str = "") -> None:
+    """Enable GeoIP2 in the config, and record the new fingerprint in the build."""
+    cfg = Config()
+    cfg.core.sbin_path = Path("/usr/sbin/nginx")
+    geoip2 = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geoip2.enabled = True
+    geoip2.license_key = license_key
+    geoip2.account_id = account_id
+    cfg.installers = [geoip2]
+    built.cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
+    meta = built.gen.load_meta()
+    meta["config_fingerprint"] = cli._config_fingerprint(
+        cli._load_and_validate_config(built.cfg_path)
+    )
+    built.gen.save_meta(meta)
+
+
+def _stage_text(built: Built, text: str) -> None:
+    (built.gen.stage_dir / "etc" / "nginx" / "geoip.conf").write_text(text, encoding="utf-8")
+    meta = built.gen.load_meta()
+    meta["staged_files"] = collect_staged_inventory(built.gen.stage_dir)
+    built.gen.save_meta(meta)
+
+
+@pytest.mark.parametrize("source", ["config_license_key", "env_maxmind_key"])
+async def test_pack_refuses_a_staged_secret(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    if source == "config_license_key":
+        _use_geoip2_credentials(built, license_key=SECRET)
+    else:
+        monkeypatch.setenv("MAXMIND_KEY", SECRET)
+    _stage_text(built, f"LicenseKey {SECRET}\n")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == 1
+
+    captured = capsys.readouterr()
+    assert "Refusing to pack" in captured.err and "geoip.conf" in captured.err
+    assert SECRET not in captured.err + captured.out
+    assert not out.exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+
+async def test_pack_allows_the_maxmind_account_id(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A short numeric id would refuse binaries that happen to contain it.
+    _use_geoip2_credentials(built, account_id="424242")
+    monkeypatch.setenv("MAXMIND_ID", "424242")
+    monkeypatch.delenv("MAXMIND_KEY", raising=False)
+    _stage_text(built, "AccountID 424242\n")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == 0
+    assert read_bundle_manifest(out)["generation"] == built.gen.gen_id
+
+
+async def test_config_secrets_is_the_list_context_registers(tmp_path: Path) -> None:
+    cfg = Config()
+    cfg.network.proxy = "http://proxy-user:proxy-pass@proxy.example:3128"
+    geoip2 = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geoip2.license_key = "lk-Zq7xK2"
+    geoip2.account_id = "424242"
+
+    secrets = config_secrets(cfg)
+
+    assert {"lk-Zq7xK2", "proxy-pass"} <= secrets
+    assert "424242" not in secrets
+    assert "" not in secrets
+    ctx = Context(cfg, tmp_path, dry_run=True, verbose=False, quiet=True, user="nobody")
+    try:
+        assert set(ctx.get_registered_secrets()) == secrets
+    finally:
+        await ctx.aclose()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("content", ["truncated", "not_a_bundle"])
+async def test_install_from_truncated_bundle_fails_before_host_change(
+    built: Built,
+    bundle_path: Path,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    content: str,
+    dry: bool,
+) -> None:
+    data = bundle_path.read_bytes()
+    bad = tmp_path / "bad.tar.gz"
+    bad.write_bytes(data[: len(data) // 2] if content == "truncated" else b"keep")
+    state = _file_state(bad)
+    host_actions = _record_host_actions(monkeypatch)
+
+    # --dry refuses it too: a regular file is never a legacy build directory.
+    assert await _install(bad, built, *(["--dry"] if dry else [])) == 1
+
+    assert host_actions == []
+    assert "corrupt or truncated" in capsys.readouterr().err
+    assert _file_state(bad) == state
+    assert list(scratch_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("case", ["tampered_file", "other_os"])
+async def test_refused_bundle_leaves_no_temp_files(
+    built: Built,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    dry: bool,
+) -> None:
+    # Both bundles extract cleanly, so the refusal comes with files in the temp dir.
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    if case == "other_os":
+        _set_build_env(built, os_id="ubuntu", os_version_id="24.04")
+        bad = write_bundle(built.ws, built.gen, out_dir / "bundle.tar.gz")
+        expected = "built on ubuntu 24.04"
+    else:
+        good = write_bundle(built.ws, built.gen, out_dir / "bundle.tar.gz")
+        nginx = f"{built.prefix}/stage/usr/sbin/nginx"
+        bad = _tamper(good, lambda entries: _replace(entries, nginx, b"evil-nginx"))
+        expected = "mismatch"
+    state = _file_state(bad)
+    host_actions = _record_host_actions(monkeypatch)
+
+    assert await _install(bad, built, *(["--dry"] if dry else [])) == 1
+
+    assert expected in capsys.readouterr().err
+    assert host_actions == []
+    assert _file_state(bad) == state
+    assert list(scratch_root.iterdir()) == []
+
+
+async def test_bundle_install_needs_no_build_user(
+    built: Built,
+    bundle_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+
+    rc = await _install(bundle_path, built)
+
+    assert "Refusing to run build stages directly as root" not in capsys.readouterr().err
+    assert rc == 0
+    assert any(action == "deploy" for action, _ in host_actions)
+    assert list(scratch_root.iterdir()) == []
+
+
+async def test_bundle_dry_run_writes_only_its_temp_dir(
+    built: Built,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _set_build_env(built, os_id="debian", os_version_id="13")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    out = write_bundle(built.ws, built.gen, out_dir / "server.tar.gz")
+    before = _snapshot(tmp_path, skip=scratch_root)
+
+    host = buildenv.HostFacts(
+        os_id="debian", os_version_id="13", dpkg_arch=None, machine="", cpu_flags=frozenset()
+    )
+    calls: list[dict[str, Any]] = []
+
+    def host_facts(**kwargs: Any) -> buildenv.HostFacts:
+        calls.append(kwargs)
+        return host
+
+    monkeypatch.setattr(buildenv, "current_host_facts", host_facts)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    monkeypatch.setattr(os, "execlpe", _forbid("Unexpected process execution during dry run"))
+    monkeypatch.setattr(subprocess, "Popen", _forbid("Unexpected process execution during dry run"))
+    monkeypatch.setattr(workspace.fcntl, "flock", _forbid("--dry locked a workspace"))
+    monkeypatch.setattr(workspace.WorkspaceLock, "acquire", _forbid("--dry took a lock"))
+    real_scratch = cli._WorkspaceSession.scratch
+    left_at_dry: list[list[str]] = []
+
+    def scratch(self: Any, purpose: str, owner: str | None = None) -> Path:
+        if purpose == "dry":  # the extraction is gone before the dry run goes on
+            left_at_dry.append([p.name for p in scratch_root.iterdir()])
+        return real_scratch(self, purpose, owner)
+
+    monkeypatch.setattr(cli._WorkspaceSession, "scratch", scratch)
+
+    assert await _install(out, built, "--dry") == 0
+    assert calls == [{"dry": True}]
+    assert left_at_dry == [[]]
+    assert list(scratch_root.iterdir()) == []
+
+    # The host check really ran.
+    host = dataclasses.replace(host, os_id="ubuntu", os_version_id="24.04")
+    assert await _install(out, built, "--dry") == 1
+    err = capsys.readouterr().err
+    assert "built on debian 13, this server is ubuntu 24.04" in err
+    assert "Unexpected process execution" not in err
+
+    assert _snapshot(tmp_path, skip=scratch_root) == before
+    assert list(scratch_root.iterdir()) == []

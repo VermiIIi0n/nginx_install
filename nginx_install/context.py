@@ -57,6 +57,27 @@ TRUSTED_HOST_HELPER_PATHS: tuple[Path, ...] = (
 _T = TypeVar("_T")
 
 
+def config_secrets(cfg: Config) -> set[str]:
+    """The secrets a config holds: license keys, and credentials in the proxy and installer URLs.
+
+    Context redacts these from logs and output, and pack refuses a bundle that
+    contains one. A MaxMind account_id is not a secret here: it is a short
+    numeric id that could match unrelated bytes.
+    """
+    found: set[str] = set()
+    if cfg.network.proxy:
+        found.update(extract_url_secrets(cfg.network.proxy))
+    for inst in cfg.installers:
+        url_val = getattr(inst, "url", None)
+        if isinstance(url_val, str) and url_val:
+            found.update(extract_url_secrets(url_val))
+        lk_val = getattr(inst, "license_key", None)
+        if isinstance(lk_val, str) and lk_val:
+            found.add(lk_val)
+    found.discard("")
+    return found
+
+
 def _is_root_protected_stat(st: os.stat_result) -> bool:
     if st.st_uid != 0:
         return False
@@ -598,15 +619,8 @@ class Context:
         self._active_procs: set[subprocess.Popen[Any]] = set()
 
     def _register_config_secrets(self, cfg: Config) -> None:
-        if cfg.network.proxy:
-            self.register_url_secrets(cfg.network.proxy)
-        for inst in cfg.installers:
-            url_val = getattr(inst, "url", None)
-            if isinstance(url_val, str) and url_val:
-                self.register_url_secrets(url_val)
-            lk_val = getattr(inst, "license_key", None)
-            if isinstance(lk_val, str) and lk_val:
-                self.register_secret(lk_val)
+        with self._secrets_lock:
+            self._secrets.update(config_secrets(cfg))
 
     def register_secret(self, secret: str) -> None:
         if secret:

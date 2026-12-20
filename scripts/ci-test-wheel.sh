@@ -51,6 +51,15 @@ echo "::group::Separate build and install"
 "$cli" clean "$work/build" -c "$work/config.yaml"
 echo "::endgroup::"
 
+echo "::group::Pack and install from a bundle"
+# The group above cleaned the workspace, so build it again to pack it.
+"$cli" build "$work/build" -c "$work/config.yaml"
+"$cli" pack "$work/build" -o "$work/bundle.tar.gz" -c "$work/config.yaml"
+"$cli" install "$work/bundle.tar.gz" --no-build -c "$work/config.yaml"
+"$cli" uninstall -c "$work/config.yaml"
+"$cli" clean "$work/build" -c "$work/config.yaml"
+echo "::endgroup::"
+
 echo "::group::Combined build and install"
 "$cli" install -c "$work/config.yaml"
 "$cli" uninstall -c "$work/config.yaml"

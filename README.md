@@ -76,7 +76,7 @@ nginx-install uninstall
 ### Installed by `pip`
 
 ```bash
-nginx-install { prepare | build | install | uninstall | clean } [build_dir]
+nginx-install { prepare | build | install | uninstall | clean | pack } [build_dir]
 ```
 
 When you first run the script, you will be asked to create a `config.yaml` under the current directory. You can also specify the file using the `-c`/`--config` option.
@@ -107,7 +107,24 @@ nginx-install install
 
 **Workspace safety:** Configuration is validated before any workspace changes occur. Managed workspaces publish new build generations atomically on success and clean only recorded generations; unrelated directories or existing files outside managed generations are never erased. Use `--keep-build` to preserve the managed workspace after `install` or `uninstall`.
 
-Currently only partial support for cross-compiling. If your target system matches the build system, you can copy the managed build workspace to the target system and run `install --no-build` there.
+Currently only partial support for cross-compiling. If your target system matches the build system, you can copy the managed build workspace to the target system and run `install --no-build` there, or pack it into one file as described below.
+
+### Build on one machine, install on another
+
+Build on a fast machine, pack the build into one bundle file, copy the bundle to the server and install it there:
+
+```bash
+# On the build machine
+nginx-install build ./build
+nginx-install pack ./build -o server.tar.gz
+
+# On the server, after copying server.tar.gz and config.yaml
+nginx-install install server.tar.gz --no-build -c config.yaml
+```
+
+`pack` needs a workspace whose current build has finished and still passes validation against the config. It does not change the workspace. The bundle is a gzip tarball (mode 0644) that holds the staged files, the build metadata and the build logs. It never holds the config, and `pack` refuses to write one that contains a license key, a credential from a URL in the config, or `MAXMIND_KEY`.
+
+The server's config must match the build's config, apart from the MaxMind credentials (`account_id` and `license_key`), which are used only at install time. Before changing anything on the host, `install` refuses a bundle that is damaged, was built from a different config, or was built for a different OS, architecture or CPU. It extracts the bundle into a private temporary directory, which is always removed, and never modifies the bundle file. `--dry` runs the same checks.
 
 **Set `core.target_cpu` in `config.yaml` if you are installing on systems with different CPUs**
 

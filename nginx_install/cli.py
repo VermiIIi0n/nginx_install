@@ -20,11 +20,13 @@ import yaml
 from . import __version__, buildenv
 from ._plugin_worker import run_plugin_validate_in_worker
 from .buildenv import collect_build_env
+from .bundle import BundleError, extract_bundle, write_bundle
 from .config import Config, config_error_summary
 from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
     Context,
     _ScopedPrepareContext,
+    config_secrets,
     install_trusted_host_helper,
 )
 from .installers.base import (
@@ -57,7 +59,7 @@ from .workspace import (
 
 
 ActionType = Literal[
-    "prepare", "build", "install", "uninstall", "clean", "install-helper"
+    "prepare", "build", "install", "uninstall", "clean", "install-helper", "pack"
 ]
 
 _OPENRESTY_FORBIDDEN_INSTALLERS = frozenset(
@@ -105,12 +107,23 @@ def build_parser() -> argparse.ArgumentParser:
         "action",
         type=str,
         help="Action to perform",
-        choices=["prepare", "build", "install", "uninstall", "clean", "install-helper"],
+        choices=[
+            "prepare",
+            "build",
+            "install",
+            "uninstall",
+            "clean",
+            "install-helper",
+            "pack",
+        ],
     )
     parser.add_argument(
         "build_dir",
         type=str,
-        help="Directory to build in",
+        help=(
+            "Directory to build in; for install --no-build, also a bundle file "
+            "written by pack"
+        ),
         nargs="?",
         default=None,
     )
@@ -133,6 +146,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         help="Unprivileged user for building and owning build_dir",
         default=None,
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="Bundle file to write (pack)",
     )
     parser.add_argument(
         "-q",
@@ -721,6 +742,92 @@ def _validate_prebuilt(
     return meta
 
 
+def _pack_secrets(config: Config) -> set[str]:
+    """Values pack refuses to write: the config's secrets and the MaxMind key.
+
+    The MaxMind account id is left out: a short number would match
+    unrelated bytes in binaries.
+    """
+    values = config_secrets(config)
+    maxmind_key = os.environ.get("MAXMIND_KEY", "")
+    if maxmind_key:
+        values.add(maxmind_key)
+    return values
+
+
+def _packable_generation(
+    root: Path, generation: Generation | None, config: Config
+) -> Generation:
+    """Require a published generation in state built that passes _validate_prebuilt.
+
+    Pack never runs the server checks: in a container under emulation the
+    host facts describe the machine running the container, not the target.
+    """
+    if generation is None:
+        raise WorkspaceError(f"Workspace {root} has no published build to pack")
+    meta = generation.load_meta()
+    if meta.get("state") != "built":
+        raise WorkspaceError(
+            f"Workspace {root} current generation state is {meta.get('state')!r}; "
+            "only a 'built' generation can be packed (run build first)"
+        )
+    _validate_prebuilt(generation, config, meta)
+    return generation
+
+
+def _pack(args: argparse.Namespace, config: Config) -> int:
+    """Write the workspace's published build to one bundle file.
+
+    The workspace is only read: pack holds the operation lock while it
+    validates and packs, and never changes the marker or a generation.
+    With --dry it validates without the lock and writes nothing.
+    """
+    if args.build_dir is None:
+        sys.stderr.write("No build directory specified for pack\n")
+        return 1
+    if not args.output:
+        sys.stderr.write("No bundle file specified for pack; pass -o FILE\n")
+        return 1
+    root = Path(args.build_dir).resolve()
+    out = Path(args.output)
+    forbidden = _pack_secrets(config)
+    lock: WorkspaceLock | None = None
+    try:
+        if not is_managed_workspace(root):
+            raise WorkspaceError(
+                f"Refusing to pack {root}: not a managed nginx_install workspace"
+            )
+        if out.resolve().is_relative_to(root):
+            raise WorkspaceError(
+                f"Refusing to write the bundle inside the workspace it packs: {out}"
+            )
+        if args.dry:
+            generation = _packable_generation(
+                root, read_current_generation(root), config
+            )
+            if not args.quiet:
+                print(f"[dry-run] Pack generation {generation.gen_id} into {out}")
+            return 0
+        workspace = Workspace.open_or_create(root, allow_create=False)
+        lock = workspace.acquire_operation_lock()
+        generation = _packable_generation(
+            root, workspace.get_current_generation(), config
+        )
+        written = write_bundle(workspace, generation, out, forbidden_values=forbidden)
+    except (WorkspaceError, OSError) as exc:
+        # write_bundle keeps secrets out of its own errors; this covers the rest.
+        sys.stderr.write(
+            f"An error occurred: {redact_text(str(exc), sorted(forbidden))}\n"
+        )
+        return 1
+    finally:
+        if lock is not None:
+            lock.release()
+    if not args.quiet:
+        print(f"Wrote bundle {written}")
+    return 0
+
+
 def _legacy_version(
     src: Path, root: Path, config: Config, allow_unverified: bool
 ) -> str | None:
@@ -789,6 +896,8 @@ class _WorkspaceSession:
         self.args = args
         self.config = config
         self.root = Path(args.build_dir).resolve() if args.build_dir else None
+        # A regular file is a bundle from pack, never a legacy build directory.
+        self.bundle = self.root if self.root is not None and self.root.is_file() else None
         self.workspace: Workspace | None = None
         self.lock: WorkspaceLock | None = None
         self.generation: Generation | None = None
@@ -807,6 +916,8 @@ class _WorkspaceSession:
             return False
         if self.args.action != "install":
             return self.args.action in ("prepare", "build")
+        if self.args.no_build and self.bundle is not None:
+            return False  # a bundle is only installed, never built
         return not self.args.no_build or (
             self.root is not None and not is_managed_workspace(self.root)
         )
@@ -838,6 +949,35 @@ class _WorkspaceSession:
         path = self.open_existing(root)
         self.log_dir = self.scratch("clean-log")
         return path
+
+    def extract(self, bundle_path: Path) -> Path:
+        """Extract a bundle into a fresh private temp dir and return its workspace root.
+
+        The bundle file is only read. The temp dir (0700, from mkdtemp) is
+        removed when the session closes, whatever the outcome.
+        """
+        root = extract_bundle(bundle_path, self.scratch("bundle"))
+        # extract_bundle requires the marker; never let a bundle reach the
+        # legacy build-directory path.
+        if not is_managed_workspace(root):
+            raise BundleError(f"Bundle {bundle_path} holds no managed workspace")
+        return root
+
+    def for_bundle(self, bundle_path: Path) -> Path:
+        """Install from a bundle: extract it, then validate it as any prebuilt workspace."""
+        return self.for_prebuilt(self.extract(bundle_path))
+
+    def dry_check_bundle(self, bundle_path: Path) -> None:
+        """Run the bundle checks for --dry, writing only inside a private temp dir.
+
+        Extracts, validates and runs the host check (dry host facts, so no
+        subprocess) without any lock, then removes the extraction.
+        """
+        root = self.extract(bundle_path)
+        try:
+            self.check_prebuilt(root, read_current_generation(root))
+        finally:
+            shutil.rmtree(root.parent, ignore_errors=True)
 
     def for_prebuilt(self, root: Path) -> Path:
         if not is_managed_workspace(root):
@@ -942,7 +1082,10 @@ class _WorkspaceSession:
         root = self.root
         if self.args.dry:
             if self.args.action == "install" and self.args.no_build and root is not None:
-                self.dry_check_prebuilt(root)
+                if self.bundle is not None:
+                    self.dry_check_bundle(self.bundle)
+                else:
+                    self.dry_check_prebuilt(root)
             return self.scratch("dry", owner)
         if self.args.action == "uninstall":
             scratch = self.scratch("uninstall", owner)
@@ -957,6 +1100,8 @@ class _WorkspaceSession:
                 raise WorkspaceError(
                     "No build directory specified for --no-build install"
                 )
+            if self.bundle is not None:
+                return self.for_bundle(self.bundle)
             return self.for_prebuilt(root)
         return self.for_build(user)
 
@@ -987,7 +1132,12 @@ class _WorkspaceSession:
                     self.workspace.remove_generation(self.generation.gen_id)
                 except OSError:
                     pass
-            if self.workspace and is_managed_workspace(self.workspace.root):
+            # An extracted bundle is a temp dir about to be removed.
+            if (
+                self.workspace
+                and self.bundle is None
+                and is_managed_workspace(self.workspace.root)
+            ):
                 self.assign_owner(user)
         finally:
             if self.lock is not None:
@@ -1286,6 +1436,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
         )
         sys.stderr.write(err_msg)
         return 1
+    if action == "pack":
+        return _pack(args, config)
     return await _execute(args, config)
 
 

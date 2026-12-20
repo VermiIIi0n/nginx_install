@@ -753,7 +753,9 @@ async def test_dry_run_validation_failures_still_refuse(
     assert _SKIPPED not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("kind", ["legacy_dir", "missing_dir", "regular_file"])
+# A regular file is a bundle from pack, checked in --dry as in a real run:
+# see tests/test_bundle.py::test_install_from_truncated_bundle_fails_before_host_change.
+@pytest.mark.parametrize("kind", ["legacy_dir", "missing_dir"])
 async def test_dry_run_on_readable_dir_without_marker_is_silent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -764,9 +766,6 @@ async def test_dry_run_on_readable_dir_without_marker_is_silent(
     if kind == "legacy_dir":
         build_dir.mkdir()
         (build_dir / "keep.bin").write_bytes(b"keep")
-    elif kind == "regular_file":
-        # Opening the marker under it gives ENOTDIR: still "no marker here".
-        build_dir.write_bytes(b"keep")
     cfg = Config()
     cfg.installers = []
     cfg_path = tmp_path / "config.yaml"
