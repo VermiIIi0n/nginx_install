@@ -15,7 +15,7 @@ Nothing else goes in: no lock files, no config and no secrets.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 import gzip
 import hashlib
@@ -113,6 +113,50 @@ def _staged_files(meta: Any) -> dict[str, Any]:
 # --- writing -----------------------------------------------------------------
 
 
+class _SecretScanner:
+    """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces."""
+
+    def __init__(self, values: Iterable[str]) -> None:
+        self._values = tuple(dict.fromkeys(value for value in values if value))
+        self._needles = tuple(value.encode("utf-8") for value in self._values)
+        # A value split across two reads starts in the last len - 1 bytes of the first.
+        self.overlap = max((len(needle) for needle in self._needles), default=1) - 1
+
+    def found(self, data: bytes) -> bool:
+        return any(needle in data for needle in self._needles)
+
+    def found_in_text(self, text: str) -> bool:
+        return self.found(text.encode("utf-8", "surrogateescape"))
+
+    def refusal(self, name: str, what: str) -> BundleError:
+        """The error for a member holding a value; it never contains the value."""
+        for value in self._values:
+            name = name.replace(value, "[redacted]")
+        return BundleError(
+            f"Refusing to pack {name}: {what} a value that must not leave this "
+            "machine (a secret from the config)"
+        )
+
+
+class _ScanningReader:
+    """Pass a file's bytes to tarfile, refusing a forbidden value even across reads."""
+
+    def __init__(self, raw: IO[bytes], scanner: _SecretScanner, name: str) -> None:
+        self._raw = raw
+        self._scanner = scanner
+        self._name = name
+        self._tail = b""
+
+    def read(self, size: int = -1, /) -> bytes:
+        data = self._raw.read(size)
+        window = self._tail + data
+        if self._scanner.found(window):
+            raise self._scanner.refusal(self._name, "it contains")
+        keep = self._scanner.overlap
+        self._tail = window[-keep:] if keep else b""
+        return data
+
+
 def _read_regular(path: Path) -> bytes:
     """Read a file through one open that refuses a symlink or a non-regular file."""
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -124,12 +168,14 @@ def _read_regular(path: Path) -> bytes:
 
 def _collect_tree(top: Path, name: str, out: list[tuple[str, Path, os.stat_result]]) -> None:
     """Append top and everything under it, never following a symlink."""
-    st = os.lstat(top)
-    out.append((name, top, st))
-    if stat.S_ISDIR(st.st_mode):
-        with os.scandir(top) as it:
-            for entry in it:
-                _collect_tree(Path(entry.path), f"{name}/{entry.name}", out)
+    todo = [(top, name)]
+    while todo:
+        path, arcname = todo.pop()
+        st = os.lstat(path)
+        out.append((arcname, path, st))
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(path) as it:
+                todo.extend((Path(entry.path), f"{arcname}/{entry.name}") for entry in it)
 
 
 def _tarinfo(
@@ -199,7 +245,34 @@ def _pending_tree(gen: Generation, staged_files: dict[str, Any]) -> list[_Pendin
     return pending
 
 
-def _add_member(tf: tarfile.TarFile, info: tarfile.TarInfo, source: bytes | Path | None) -> None:
+def _check_before_writing(pending: list[_Pending], scanner: _SecretScanner) -> None:
+    """Refuse forbidden values in paths, symlink targets and in-memory members,
+    and JSON members a reader would refuse as too large. Files are scanned as
+    they are written."""
+    for info, _ in pending:
+        if scanner.found_in_text(info.name):
+            raise scanner.refusal(info.name, "its path contains")
+    for info, _ in pending:
+        if info.issym() and scanner.found_in_text(info.linkname):
+            raise scanner.refusal(info.name, "its symlink target contains")
+    for info, source in pending:
+        if not isinstance(source, bytes):
+            continue
+        if len(source) > _MAX_JSON_BYTES:
+            raise BundleError(
+                f"Cannot pack {info.name}: it is too large ({len(source)} bytes; "
+                f"a bundle may hold at most {_MAX_JSON_BYTES})"
+            )
+        if scanner.found(source):
+            raise scanner.refusal(info.name, "it contains")
+
+
+def _add_member(
+    tf: tarfile.TarFile,
+    info: tarfile.TarInfo,
+    source: bytes | Path | None,
+    scanner: _SecretScanner,
+) -> None:
     if source is None:
         tf.addfile(info)
     elif isinstance(source, bytes):
@@ -212,18 +285,43 @@ def _add_member(tf: tarfile.TarFile, info: tarfile.TarInfo, source: bytes | Path
             if not stat.S_ISREG(st.st_mode):
                 raise BundleError(f"Cannot pack {source}: not a regular file")
             info.size = st.st_size
-            tf.addfile(info, fh)
+            tf.addfile(info, _ScanningReader(fh, scanner, info.name))
 
 
-def write_bundle(workspace: Workspace, generation: Generation, out_path: Path) -> Path:
+def _unlink_if_same(path: Path, created: os.stat_result) -> None:
+    """Remove path only while it is still the file this call created."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if (st.st_dev, st.st_ino) == (created.st_dev, created.st_ino):
+        with suppress(OSError):
+            os.unlink(path)
+
+
+def write_bundle(
+    workspace: Workspace,
+    generation: Generation,
+    out_path: Path,
+    *,
+    forbidden_values: Iterable[str] = (),
+) -> Path:
     """Pack generation into a gzip tarball at out_path (mode 0644) and return out_path.
 
     The bundle holds bundle.json, a marker that publishes only this
     generation, and the generation's meta.json, stage/ and logs/. Members are
-    added in sorted order and owned by 0:0. The file is written to
-    "<out_path>.part" and renamed into place; the .part file is removed on
-    any failure.
+    added in sorted order and owned by 0:0.
+
+    forbidden_values are secrets (empty strings are ignored). If any member's
+    bytes, path or symlink target contain one as UTF-8, BundleError names the
+    member, never the value, and nothing is published.
+
+    The file is written to "<out_path>.part", created exclusively (an
+    existing one is a BundleError) and private until it is complete, then
+    renamed into place. On failure only the .part file this call created is
+    removed.
     """
+    scanner = _SecretScanner(forbidden_values)
     gen_id = _validate_gen_id(generation.gen_id)
     if Path(generation.workspace_root).resolve() != workspace.root:
         raise BundleError(
@@ -240,7 +338,7 @@ def write_bundle(workspace: Workspace, generation: Generation, out_path: Path) -
     meta_bytes = _read_regular(gen.meta_path)
     try:
         meta = json.loads(meta_bytes.decode("utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise BundleError(f"Invalid generation metadata at {gen.meta_path}: {exc}") from exc
     pending = _pending_tree(gen, _staged_files(meta))
 
@@ -272,20 +370,32 @@ def write_bundle(workspace: Workspace, generation: Generation, out_path: Path) -
     meta_info = _tarinfo(_meta_name(gen_id), tarfile.REGTYPE, 0o644, now)
     pending.append((meta_info, meta_bytes))
     pending.sort(key=lambda item: item[0].name)
+    _check_before_writing(pending, scanner)
 
     part = out_path.with_name(out_path.name + ".part")
     try:
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    except FileExistsError as exc:
+        raise BundleError(
+            f"Temporary bundle file {part} already exists: another pack may be "
+            "writing it; remove it if none is"
+        ) from exc
+    try:
+        created = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
         with os.fdopen(fd, "wb") as raw:
             with tarfile.open(fileobj=raw, mode="w:gz") as tf:
                 for info, source in pending:
-                    _add_member(tf, info, source)
+                    _add_member(tf, info, source, scanner)
             raw.flush()
             os.fsync(raw.fileno())
             os.fchmod(raw.fileno(), 0o644)
         os.replace(part, out_path)
     except BaseException:
-        part.unlink(missing_ok=True)
+        _unlink_if_same(part, created)
         raise
     return out_path
 
@@ -299,9 +409,11 @@ def _open_bundle(
 ) -> Iterator[tuple[tarfile.TarFile, dict[str, tarfile.TarInfo]]]:
     """Open the bundle and index every member by name, refusing duplicates.
 
-    Reading the whole index up front means a truncated bundle fails here,
-    before anything is extracted. Corruption found later, while a member's
-    data is read inside the with block, is reported the same way.
+    The whole gzip stream is read up front, through its trailer, so a
+    truncated or damaged bundle fails here, before anything is extracted.
+    Corruption found later, while a member's data is read inside the with
+    block, is reported the same way, and any other error reading the bundle
+    is a BundleError too; each keeps the original error as its cause.
     """
     try:
         with tarfile.open(bundle_path, "r:gz") as tf:
@@ -311,9 +423,15 @@ def _open_bundle(
                 if member.name in index:
                     raise BundleError(f"Bundle has a duplicate member: {member.name!r}")
                 index[member.name] = member
+            # getmembers() stops at the tar end-of-archive blocks, before the
+            # gzip trailer; reading on to EOF checks the CRC and length too.
+            while tf.fileobj.read(_CHUNK):
+                pass
             yield tf, index
     except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise BundleError(f"bundle is corrupt or truncated: {bundle_path}: {exc}") from exc
+    except OSError as exc:
+        raise BundleError(f"Cannot read bundle {bundle_path}: {exc}") from exc
 
 
 def _read_member(
@@ -335,7 +453,7 @@ def _read_member(
 def _load_json(data: bytes, what: str) -> Any:
     try:
         return json.loads(data.decode("utf-8"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise BundleError(f"Bundle {what} is not valid JSON: {exc}") from exc
 
 
@@ -536,15 +654,21 @@ def _write_file(dest_root: Path, parts: Parts, src: IO[bytes], mode: int) -> Non
     except OSError as exc:
         raise _write_error(parts, exc) from exc
     try:
-        # A read error here is a corrupt bundle; _open_bundle reports it.
+        # A read error here is a bundle error; _open_bundle reports it.
         while chunk := src.read(_CHUNK):
             _write_all(fd, chunk, parts)
         try:
             os.fchmod(fd, mode)  # undo the umask
         except OSError as exc:
             raise _write_error(parts, exc) from exc
-    finally:
-        os.close(fd)
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+    try:
+        os.close(fd)  # can report a deferred write error
+    except OSError as exc:
+        raise _write_error(parts, exc) from exc
 
 
 def extract_bundle(bundle_path: Path, dest_dir: Path) -> Path:

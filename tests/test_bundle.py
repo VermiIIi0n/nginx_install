@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import errno
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tarfile
 
@@ -347,7 +349,8 @@ def test_write_failure_removes_part_file(
     out.write_bytes(b"previous bundle")
 
     def fail(fd: int) -> None:
-        assert (tmp_path / "bundle.tar.gz.part").is_file()
+        part = tmp_path / "bundle.tar.gz.part"
+        assert stat.S_IMODE(part.stat().st_mode) == 0o600
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "fsync", fail)
@@ -671,3 +674,260 @@ def test_extract_refuses_to_overwrite(bundle_path: Path, sandbox: Sandbox) -> No
 
     sandbox.assert_untouched()
     assert list((sandbox.dest / "workspace").iterdir()) == []
+
+
+# --- fix round 1: secrets, the exception contract, gzip trailer, limits, .part --
+
+
+SECRET = "mm-license-Zq7xK2pLw9"
+
+
+def _exception_texts(exc: BaseException | None) -> list[str]:
+    texts: list[str] = []
+    while exc is not None:
+        texts += [str(exc), repr(exc)]
+        exc = exc.__cause__ or exc.__context__
+    return texts
+
+
+@pytest.mark.parametrize(
+    "where", ["staged_file", "split_across_reads", "log_file", "symlink_target", "meta", "path"]
+)
+def test_write_refuses_forbidden_values(built: Built, tmp_path: Path, where: str) -> None:
+    gen, stage = built.gen, built.gen.stage_dir
+    member = f"{built.prefix}/stage/etc/nginx/geoip.conf"
+    if where == "staged_file":
+        (stage / "etc" / "nginx" / "geoip.conf").write_text(f"LicenseKey {SECRET}\n")
+    elif where == "split_across_reads":
+        # tarfile copies a member in 16 KiB reads; the value straddles the first boundary.
+        member = f"{built.prefix}/stage/usr/sbin/data.bin"
+        (stage / "usr" / "sbin" / "data.bin").write_bytes(
+            b"a" * (16 * 1024 - 5) + SECRET.encode() + b"b" * 100
+        )
+    elif where == "log_file":
+        member = f"{built.prefix}/logs/configure.log"
+        (gen.logs_dir / "configure.log").write_text(f"MAXMIND_LICENSE_KEY={SECRET}\n")
+    elif where == "symlink_target":
+        # Listed in staged_files, so meta.json holds the value too; the symlink is named.
+        member = f"{built.prefix}/stage/usr/local/lib/libgeo.so"
+        target = f"/opt/{SECRET}/libgeo.so"
+        os.symlink(target, stage / "usr" / "local" / "lib" / "libgeo.so")
+        meta = gen.load_meta()
+        meta["staged_files"]["/usr/local/lib/libgeo.so"] = {
+            "kind": "symlink",
+            "link_target": target,
+        }
+        gen.save_meta(meta)
+    elif where == "meta":
+        member = f"{built.prefix}/meta.json"
+        meta = gen.load_meta()
+        meta["note"] = SECRET
+        gen.save_meta(meta)
+    else:
+        member = f"{built.prefix}/stage/usr/sbin/"
+        (stage / "usr" / "sbin" / f"{SECRET}.txt").write_text("x")
+    out = tmp_path / "bundle.tar.gz"
+
+    with pytest.raises(BundleError, match=re.escape(member)) as excinfo:
+        write_bundle(
+            built.ws, gen, out, forbidden_values=iter(["", "absent-value", SECRET])
+        )
+
+    assert not any(SECRET in text for text in _exception_texts(excinfo.value))
+    assert not out.exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_write_ignores_empty_and_absent_forbidden_values(
+    built: Built, tmp_path: Path, sandbox: Sandbox
+) -> None:
+    out = write_bundle(
+        built.ws, built.gen, tmp_path / "b.tar.gz", forbidden_values=["", "absent-value"]
+    )
+
+    extract_bundle(out, sandbox.dest)
+
+
+def test_scanning_reader_finds_a_value_split_across_small_reads() -> None:
+    scanner = bundle._SecretScanner([SECRET])
+    reader = bundle._ScanningReader(
+        io.BytesIO(b"xx" + SECRET.encode() + b"yy"), scanner, "some/member"
+    )
+
+    with pytest.raises(BundleError, match="some/member"):
+        while reader.read(3):
+            pass
+    clean = bundle._ScanningReader(io.BytesIO(SECRET.encode()[:-1] * 3), scanner, "m")
+    assert clean.read(4) and clean.read() is not None
+
+
+# Deep enough to exhaust the parser's stack on 3.12 (a recursion limit) and on
+# 3.14+ (a stack-size limit), and still far below the 64 MiB member limit.
+_NESTED = b"[" * 2_000_000 + b"]" * 2_000_000
+
+
+@pytest.fixture
+def nested_json_overflows() -> None:
+    try:
+        json.loads(_NESTED)
+    except RecursionError:
+        return
+    pytest.skip("this interpreter parses the nested JSON without a RecursionError")
+
+
+@pytest.mark.usefixtures("nested_json_overflows")
+@pytest.mark.parametrize("which", ["manifest", "meta", "marker"])
+def test_deeply_nested_json_is_a_bundle_error(
+    built: Built, bundle_path: Path, sandbox: Sandbox, which: str
+) -> None:
+    if which == "manifest":
+        # Keep a valid format so the manifest itself is what fails to parse.
+        bad = _tamper(
+            bundle_path, lambda e: _replace(e, "bundle.json", _NESTED), rehash=False
+        )
+        reader = read_bundle_manifest
+    else:
+        name = f"{built.prefix}/meta.json" if which == "meta" else f"workspace/{WORKSPACE_MARKER}"
+        bad = _tamper(bundle_path, lambda e: _replace(e, name, _NESTED))
+        reader = read_bundle_meta if which == "meta" else read_bundle_manifest
+
+    if which != "marker":
+        with pytest.raises(BundleError, match="not valid JSON") as excinfo:
+            reader(bad)
+        assert isinstance(excinfo.value.__cause__, RecursionError)
+    _assert_rejected(bad, sandbox, "not valid JSON")
+
+
+@pytest.mark.usefixtures("nested_json_overflows")
+def test_write_refuses_deeply_nested_meta(built: Built, tmp_path: Path) -> None:
+    built.gen.meta_path.write_bytes(_NESTED)
+
+    with pytest.raises(BundleError, match="Invalid generation metadata") as excinfo:
+        write_bundle(built.ws, built.gen, tmp_path / "b.tar.gz")
+    assert isinstance(excinfo.value.__cause__, RecursionError)
+
+
+def test_deferred_close_error_is_a_bundle_error(
+    bundle_path: Path, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_close = os.close
+
+    def close_then_fail(fd: int) -> None:
+        real_close(fd)
+        raise OSError(errno.EIO, "deferred write error")
+
+    monkeypatch.setattr(os, "close", close_then_fail)
+    with pytest.raises(
+        BundleError, match="Cannot extract bundle member .*deferred write error"
+    ) as excinfo:
+        extract_bundle(bundle_path, sandbox.dest)
+    monkeypatch.undo()
+
+    assert isinstance(excinfo.value.__cause__, OSError)
+    assert excinfo.value.__cause__.errno == errno.EIO
+    sandbox.assert_untouched()
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory"])
+def test_unreadable_bundle_is_a_bundle_error(
+    tmp_path: Path, sandbox: Sandbox, kind: str
+) -> None:
+    path = tmp_path / "bundle.tar.gz"
+    if kind == "directory":
+        path.mkdir()
+
+    for call in (read_bundle_manifest, read_bundle_meta):
+        with pytest.raises(BundleError, match="Cannot read bundle") as excinfo:
+            call(path)
+        assert isinstance(excinfo.value.__cause__, OSError)
+    _assert_rejected(path, sandbox, "Cannot read bundle")
+
+
+def test_read_error_inside_bundle_is_a_bundle_error(
+    bundle_path: Path, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FailingReader(io.RawIOBase):
+        def readable(self) -> bool:
+            return True
+
+        def readinto(self, buffer: object) -> int:
+            raise OSError(errno.EIO, "media error")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractfile", lambda self, member: FailingReader())
+
+    with pytest.raises(BundleError, match="Cannot read bundle.*media error") as excinfo:
+        read_bundle_manifest(bundle_path)
+    assert isinstance(excinfo.value.__cause__, OSError)
+    _assert_rejected(bundle_path, sandbox, "Cannot read bundle")
+
+
+@pytest.mark.parametrize("damage", ["no_trailer", "no_isize", "bad_crc"])
+def test_damaged_gzip_trailer_rejected(
+    bundle_path: Path, sandbox: Sandbox, tmp_path: Path, damage: str
+) -> None:
+    # An interrupted finalisation leaves complete tar data but no gzip trailer.
+    raw = bytearray(bundle_path.read_bytes())
+    if damage == "no_trailer":
+        raw = raw[:-8]
+    elif damage == "no_isize":
+        raw = raw[:-4]
+    else:
+        raw[-8] ^= 0xFF
+    bad = tmp_path / "damaged.tar.gz"
+    bad.write_bytes(bytes(raw))
+    with tarfile.open(bad, "r:gz") as tf:
+        assert len(tf.getmembers()) == len(_read_entries(bundle_path))
+
+    for call in (read_bundle_manifest, read_bundle_meta):
+        with pytest.raises(BundleError, match="corrupt or truncated"):
+            call(bad)
+    _assert_rejected(bad, sandbox, "corrupt or truncated")
+
+
+def test_writer_applies_the_reader_json_limit(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = len(built.gen.meta_path.read_bytes())
+    assert limit > 2000  # meta.json is the largest JSON member
+
+    monkeypatch.setattr(bundle, "_MAX_JSON_BYTES", limit)
+    at_limit = write_bundle(built.ws, built.gen, tmp_path / "at-limit.tar.gz")
+    assert read_bundle_meta(at_limit) == built.gen.load_meta()
+
+    monkeypatch.setattr(bundle, "_MAX_JSON_BYTES", limit - 1)
+    over = tmp_path / "over.tar.gz"
+    with pytest.raises(BundleError, match="too large"):
+        write_bundle(built.ws, built.gen, over)
+    assert not over.exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_existing_part_file_is_refused(built: Built, tmp_path: Path) -> None:
+    out = tmp_path / "bundle.tar.gz"
+    part = tmp_path / "bundle.tar.gz.part"
+    part.write_bytes(b"another pack's output")
+
+    with pytest.raises(BundleError, match=re.escape(str(part))):
+        write_bundle(built.ws, built.gen, out)
+
+    assert part.read_bytes() == b"another pack's output"
+    assert not out.exists()
+
+
+def test_failure_cleanup_spares_a_part_file_it_did_not_create(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundle.tar.gz"
+    part = tmp_path / "bundle.tar.gz.part"
+
+    def swap_then_fail(fd: int) -> None:
+        part.rename(tmp_path / "moved")
+        part.write_bytes(b"someone else's file")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", swap_then_fail)
+    with pytest.raises(OSError, match="disk full"):
+        write_bundle(built.ws, built.gen, out)
+
+    assert part.read_bytes() == b"someone else's file"
+    assert not out.exists()
