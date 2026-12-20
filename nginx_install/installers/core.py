@@ -822,6 +822,7 @@ class NginxInstaller(BuiltinInstaller):
                 user_path, cc_path = await self._resolve_build_compiler(
                     ctx, cc_name
                 )
+                ctx.build_compiler = cc_path
                 missing = await self._missing_target_features(ctx, opts, cc_path)
                 if missing:
                     self._check_shim_compiler(

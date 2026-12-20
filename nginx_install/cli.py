@@ -19,6 +19,7 @@ import yaml
 
 from . import __version__
 from ._plugin_worker import run_plugin_validate_in_worker
+from .buildenv import collect_build_env
 from .config import Config, config_error_summary
 from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
@@ -1002,6 +1003,7 @@ async def _build(ctx: Context, session: _WorkspaceSession) -> None:
         built_meta["staged_files"] = inventory
         built_meta["required_shared_libs"] = rt_reqs["shared_libraries"]
         built_meta["runtime_packages"] = rt_reqs["runtime_packages"]
+        built_meta["build_env"] = await ctx.run_in_thread(collect_build_env, ctx)
         active_gen.save_meta(built_meta)
         if workspace is not None:
             workspace.publish_generation(active_gen.gen_id, prune_previous=True)
