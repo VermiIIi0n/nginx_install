@@ -134,6 +134,27 @@ To switch an existing config to `target_cpu`, first remove `-march=` from `core.
 
 Builds with Cloudflare zlib need a CPU with SSE4.2.
 
+### Build in a container (macOS or Linux)
+
+`build --container IMAGE` builds inside a throwaway Docker or Podman container and writes the same bundle file as `pack`, without root on the build machine. On an Apple Silicon Mac, Colima runs `linux/amd64` containers with Rosetta:
+
+```bash
+# On the build machine
+colima start --vm-type vz --vz-rosetta --arch aarch64 --cpu 8 --memory 10
+nginx-install build --container debian:13 -c server.yaml -o server.tar.gz
+
+# On the server, after copying server.tar.gz and server.yaml
+nginx-install install server.tar.gz --no-build -c server.yaml
+```
+
+- **`core.target_cpu` is required.** A container build refuses an unset `target_cpu` (which means `native`) or `-march=native`: inside a container, `native` is the build VM's CPU, not the server's. Set it to the server's CPU (for example `skylake-avx512`) or to `x86-64-v2`.
+- The image must run the server's OS: `debian:13`, `ubuntu:24.04` or `ubuntu:26.04`. Other images are refused.
+- Options: `--platform` (default `linux/amd64`), `--engine docker|podman` (default `docker`) and `-j N`/`--jobs N` (parallel make jobs; the default is the number of CPUs, here those of the build VM). Without `-o`, the bundle is written to `<config name>-<UTC time>.tar.gz` in the current directory. An existing file is never overwritten.
+- The builder image, `nginx-install-builder:<image>-<arch>`, holds the build packages and this nginx-install version, never a config. It is cached between builds.
+- Only a copy of the config goes into the container, with the MaxMind `account_id` and `license_key` removed, and any other field named like a secret (`password`, `token`, `api_key` and so on). The build's fingerprint still matches the server's config. The proxy and source URLs stay, with any credentials in them, because the build downloads through them. Files move with `docker cp` (or `podman cp`), never through a bind mount, and no environment variable is passed in. The container is removed after the build, whether it succeeds, fails or is interrupted.
+- Before writing the bundle, nginx-install checks it and refuses one that holds a secret from the config or `MAXMIND_KEY`.
+- With `--keep-failed-logs`, a failed build first copies the build's files, logs included, to `<output>.logs`.
+
 ### Installed by `git clone`
 
 If you cloned the repository, run:

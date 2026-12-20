@@ -78,6 +78,22 @@ def config_secrets(cfg: Config) -> set[str]:
     return found
 
 
+def env_secrets() -> set[str]:
+    """The secret known before any config is loaded: MAXMIND_KEY from the environment."""
+    maxmind_key = os.environ.get("MAXMIND_KEY", "")
+    return {maxmind_key} if maxmind_key else set()
+
+
+def withheld_secrets(cfg: Config) -> set[str]:
+    """Values that never leave this machine: the config's secrets and the MaxMind key.
+
+    pack, and a container build on the host, refuse a bundle holding one, and
+    messages redact them. The MaxMind account id is left out: a short number
+    would match unrelated bytes.
+    """
+    return config_secrets(cfg) | env_secrets()
+
+
 def _is_root_protected_stat(st: os.stat_result) -> bool:
     if st.st_uid != 0:
         return False

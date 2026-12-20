@@ -782,6 +782,62 @@ def test_scanning_reader_finds_a_value_split_across_small_reads() -> None:
     assert clean.read(4) and clean.read() is not None
 
 
+@pytest.mark.parametrize(
+    "where",
+    [
+        "data",
+        "split_across_reads",
+        "path",
+        "symlink_target",
+        "hard_link_target",
+        "pax_record",
+        "owner_name",
+    ],
+)
+def test_scan_bundle_for_secrets_names_the_member(tmp_path: Path, where: str) -> None:
+    member = "workspace/generations/g/stage/etc/nginx/geoip.conf"
+    entry = _member(member, data=b"no secret here\n")
+    if where == "data":
+        entry = _member(member, data=f"LicenseKey {SECRET}\n".encode())
+    elif where == "split_across_reads":
+        # The scan reads 1 MiB at a time; the value straddles the first boundary.
+        data = b"a" * ((1 << 20) - 5) + SECRET.encode() + b"b" * 100
+        entry = _member(member, data=data)
+    elif where == "path":
+        entry = _member(f"workspace/{SECRET}.conf", data=b"x")
+        member = "workspace/***.conf"
+    elif where == "symlink_target":
+        entry = _member(member, tarfile.SYMTYPE, linkname=f"/opt/{SECRET}/geoip.conf")
+    elif where == "hard_link_target":
+        entry = _member(member, tarfile.LNKTYPE, linkname=f"workspace/{SECRET}")
+    elif where == "pax_record":
+        entry[0].pax_headers = {"comment": SECRET}
+    else:
+        entry[0].uname = SECRET
+    bad = _write_entries(
+        tmp_path / "bad.tar.gz", [_member("bundle.json", data=b"{}"), entry]
+    )
+
+    with pytest.raises(BundleError, match=re.escape(member)) as excinfo:
+        bundle.scan_bundle_for_secrets(bad, forbidden_values=["", "absent-value", SECRET])
+
+    assert not any(SECRET in text for text in _exception_texts(excinfo.value))
+
+
+def test_scan_bundle_for_secrets_passes_a_clean_bundle_and_refuses_garbage(
+    bundle_path: Path, tmp_path: Path
+) -> None:
+    bundle.scan_bundle_for_secrets(bundle_path, forbidden_values=["", "absent-value"])
+    bundle.scan_bundle_for_secrets(tmp_path / "missing", forbidden_values=[""])  # nothing to find
+
+    garbage = tmp_path / "garbage.tar.gz"
+    garbage.write_bytes(b"not a bundle")
+    with pytest.raises(BundleError, match="corrupt or truncated"):
+        bundle.scan_bundle_for_secrets(garbage, forbidden_values=[SECRET])
+    with pytest.raises(BundleError, match="Cannot read bundle"):
+        bundle.scan_bundle_for_secrets(tmp_path / "missing", forbidden_values=[SECRET])
+
+
 # Deep enough to exhaust the parser's stack on 3.12 (a recursion limit) and on
 # 3.14+ (a stack-size limit), and still far below the 64 MiB member limit.
 _NESTED = b"[" * 2_000_000 + b"]" * 2_000_000

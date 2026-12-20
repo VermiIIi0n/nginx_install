@@ -1,26 +1,44 @@
-"""Preparation for container builds: config sanitising, refusals and the builder image context."""
+"""Container builds: config sanitising, refusals, the builder image context, and
+the run itself, which builds in a throwaway Docker or Podman container and
+writes a bundle on the host."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
 from importlib import metadata
+import os
 from pathlib import Path
 import re
+import secrets
+import shlex
 import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+from types import FrameType, TracebackType
 from typing import Any
 
 from pydantic import BaseModel
 
 import nginx_install
 
+from .buildenv import SUPPORTED_OS, parse_os_release
+from .bundle import BundleError, read_bundle_meta, scan_bundle_for_secrets
 from .config import (
     GEOIP2_RUNTIME_ONLY_FIELDS,
     SENSITIVE_FIELD_NAMES,
     Config,
 )
+from .context import withheld_secrets
 from .installers import ExternalPluginInstaller, GeoIP2Installer
 from .installers.base import is_builtin_module
 from .installers.core import BUILD_APT_PACKAGES
+from .sources import redact_text
+from .utils import write_private_yaml
 
 BUILDER_PACKAGES: tuple[str, ...] = (
     *BUILD_APT_PACKAGES,
@@ -209,3 +227,351 @@ def image_tag(base_image: str, platform: str) -> str:
     base = re.sub(r"[^a-z0-9_.-]", "-", base_image.lower())
     arch = re.sub(r"[^a-z0-9_.-]", "-", platform.lower().rsplit("/", 1)[-1])
     return f"nginx-install-builder:{base}-{arch}"
+
+
+# --- running a container build -------------------------------------------------
+
+_BUNDLE_IN = f"{OUT_DIR}/bundle.tar.gz"
+# No engine process gets these, so no engine setting (podman's env_host, say)
+# can hand the MaxMind credentials to a container.
+_ENGINE_ENV_DROP = frozenset({"MAXMIND_KEY", "MAXMIND_ID"})
+_START_HINTS = {
+    "docker": "start Colima or Docker Desktop",
+    "podman": "start it with podman machine start",
+}
+
+
+class _StepFailed(Exception):
+    """A step of a container build failed; the message says which and why."""
+
+
+def _run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run one engine command with stdin closed and without the MaxMind
+    credentials in its environment; capture keeps its output off the terminal."""
+    env = {key: value for key, value in os.environ.items() if key not in _ENGINE_ENV_DROP}
+    return subprocess.run(
+        argv,
+        stdin=subprocess.DEVNULL,
+        capture_output=capture,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
+
+
+def _step(argv: list[str], what: str, *, capture: bool = True) -> subprocess.CompletedProcess[str]:
+    """Run an engine command that must succeed."""
+    proc = _run(argv, capture=capture)
+    if proc.returncode != 0:
+        output = "\n".join(s.strip() for s in (proc.stdout, proc.stderr) if s and s.strip())
+        raise _StepFailed(
+            f"{what} failed (exit status {proc.returncode})" + (f":\n{output}" if output else "")
+        )
+    return proc
+
+
+def _engine_is_running(engine: str) -> bool:
+    try:
+        return _run([engine, "version"], capture=True).returncode == 0
+    except OSError:  # not installed
+        return False
+
+
+def _default_output(config_path: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return Path.cwd() / f"{config_path.stem}-{stamp}.tar.gz"
+
+
+def _output_refusal(out: Path, beside: Sequence[Path]) -> str | None:
+    """Why nothing should be built for out: its directory must exist and be
+    writable, and neither out nor the files written beside it may exist."""
+    if not os.path.isdir(out.parent) or not os.access(out.parent, os.W_OK):
+        return f"The output directory {out.parent} does not exist or is not writable"
+    for path in (out, *beside):
+        if os.path.lexists(path):
+            return f"{path} already exists; refusing to overwrite it"
+    return None
+
+
+def _check_image_os(engine: str, platform: str, tag: str, image: str) -> None:
+    proc = _step(
+        [engine, "run", "--rm", "--platform", platform, "--entrypoint", "cat", tag,
+         "/etc/os-release"],
+        f"Reading /etc/os-release from {image}",
+    )
+    osr = parse_os_release(proc.stdout)
+    found = (osr.get("ID", ""), osr.get("VERSION_ID", ""))
+    if found not in SUPPORTED_OS:
+        supported = ", ".join(f"{os_id} {version}" for os_id, version in sorted(SUPPORTED_OS))
+        raise _StepFailed(
+            f"Image {image} runs {' '.join(filter(None, found)) or 'an unknown OS'}; "
+            f"container builds support {supported}"
+        )
+
+
+def _build_command(jobs: int | None, quiet: bool) -> list[str]:
+    """build, then pack, run as root by sh -c in the container, every argument quoted."""
+    python = [f"{VENV}/bin/python", "-I", "-m", "nginx_install"]
+    build = [*python, "build", WORK, "--user", BUILD_USER, "-c", CONFIG_IN]
+    if jobs is not None:
+        build += ["--jobs", str(jobs)]
+    pack = [*python, "pack", WORK, "-c", CONFIG_IN, "-o", _BUNDLE_IN]
+    if quiet:
+        build.append("-q")
+        pack.append("-q")
+    return ["sh", "-c", " && ".join(shlex.join(cmd) for cmd in (build, pack))]
+
+
+def _keep_failed_logs(engine: str, name: str, logs: Path) -> str:
+    """Copy a failed build's generations out to logs; returns what happened."""
+    if os.path.lexists(logs):
+        return f"Not copying the build files: {logs} already exists"
+    try:
+        proc = _run([engine, "cp", f"{name}:{WORK}/generations/.", str(logs)], capture=True)
+    except OSError as exc:
+        return f"Could not copy the build files out of the container: {exc}"
+    if proc.returncode != 0:
+        return f"Could not copy the build files out of the container: {proc.stderr.strip()}"
+    return f"Copied the build files to {logs}"
+
+
+def _accept_bundle(part: Path, withheld: Sequence[str]) -> tuple[dict[str, Any], int]:
+    """Check what the container wrote before it is published; return its meta.json and size.
+
+    The container saw only the sanitised config, so its own pack could not
+    refuse this machine's secrets. They are searched for first, so no later
+    error can quote one; then the bundle is validated.
+    """
+    st = os.lstat(part)
+    if not stat.S_ISREG(st.st_mode):
+        raise BundleError(f"The container did not write a regular file: {part}")
+    scan_bundle_for_secrets(part, forbidden_values=withheld)
+    meta = read_bundle_meta(part)
+    os.chmod(part, 0o644)
+    return meta, st.st_size
+
+
+def _clean_up(
+    engine: str,
+    tmp: tempfile.TemporaryDirectory[str] | None,
+    part: Path,
+    container: str | None,
+    warn: Callable[[str], None],
+) -> bool:
+    """Remove the temp directory, the .part file and the container; True when all are gone.
+
+    The container is removed even if removing the files is interrupted.
+    """
+    ok = True
+    try:
+        if tmp is not None:
+            try:
+                tmp.cleanup()  # a no-op if the run already removed it
+            except OSError as exc:
+                warn(f"Could not remove the temporary directory {tmp.name}: {exc}")
+                ok = False
+        try:
+            os.unlink(part)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            warn(f"Could not remove {part}: {exc.strerror}")
+            ok = False
+    finally:
+        if container is not None:
+            try:
+                removed = _run([engine, "rm", "-f", container], capture=True).returncode == 0
+            except OSError:
+                removed = False
+            if not removed:
+                warn(
+                    "Could not remove the build container; remove it with: "
+                    f"{engine} rm -f {container}"
+                )
+                ok = False
+    return ok
+
+
+def _summary(out: Path, meta: dict[str, Any], size: int, config_path: Path) -> str:
+    raw_env = meta.get("build_env")
+    env: dict[str, Any] = raw_env if isinstance(raw_env, dict) else {}
+    target = env.get("target_cpu")
+    features = env.get("required_cpu_features")
+    if isinstance(features, list):
+        features_text = " ".join(str(feature) for feature in features) or "none"
+    else:
+        features_text = "unknown"
+    os_parts = (env.get("os_id"), env.get("os_version_id"))
+    os_text = " ".join(p for p in os_parts if isinstance(p, str) and p) or "unknown"
+    command = (
+        f"nginx-install install {shlex.quote(out.name)} --no-build "
+        f"-c {shlex.quote(config_path.name)}"
+    )
+    return "\n".join(
+        [
+            f"Wrote bundle {out} ({size / 1_000_000:.1f} MB)",
+            f"  target_cpu: {target if isinstance(target, str) and target else 'unknown'}",
+            f"  required CPU features: {features_text}",
+            f"  OS: {os_text}",
+            "Install it on the server with:",
+            f"  {command}",
+        ]
+    )
+
+
+class _Sigterm:
+    """While a container build runs, SIGTERM raises SystemExit(143), so the
+    clean-up still runs. From hold() on, during that clean-up, a SIGTERM is
+    only noted, and raised as SystemExit(143) once the clean-up is done.
+
+    Only the main thread may set signal handlers; in any other thread this
+    does nothing. The previous handler is always restored.
+    """
+
+    def __init__(self) -> None:
+        self._main = threading.current_thread() is threading.main_thread()
+        self._previous: Any = None
+        self._noted = False
+
+    def __enter__(self) -> _Sigterm:
+        if self._main:
+            self._previous = signal.signal(signal.SIGTERM, self._exit)
+        return self
+
+    def hold(self) -> None:
+        if self._main:
+            signal.signal(signal.SIGTERM, self._note)
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if not self._main:
+            return
+        # None: the previous handler was not set from Python.
+        signal.signal(
+            signal.SIGTERM, signal.SIG_DFL if self._previous is None else self._previous
+        )
+        if self._noted and exc_type is None:
+            raise SystemExit(143)
+
+    def _note(self, signum: int, frame: FrameType | None) -> None:
+        self._noted = True
+
+    def _exit(self, signum: int, frame: FrameType | None) -> None:
+        self._noted = True
+        self.hold()  # a second SIGTERM must not cut the clean-up short
+        raise SystemExit(143)  # 128 + SIGTERM, as a shell reports it
+
+
+def run_container_build(
+    *,
+    config: Config,
+    config_path: Path,
+    image: str,
+    output: Path | None,
+    platform: str,
+    engine: str,
+    jobs: int | None,
+    keep_failed_logs: bool,
+    quiet: bool,
+) -> int:
+    """Build config in a throwaway container from image, and write the bundle to output.
+
+    Returns the exit status. Only a sanitised copy of the config enters the
+    container, by "<engine> cp" from a private temp directory that is removed
+    once it is copied in: no bind mount and no environment variable. The
+    bundle comes back the same way to "<output>.part", and is published only
+    once it reads as a bundle and holds none of this machine's secrets. On
+    every path the temp directory, the .part file and the container are
+    removed; SIGTERM then exits with status 143. output defaults to
+    "<config stem>-<UTC time>.tar.gz" in the current directory, and nothing
+    is overwritten.
+    """
+    withheld = sorted(withheld_secrets(config))
+
+    def tell(message: str) -> None:
+        if not quiet:
+            print(redact_text(message, withheld), flush=True)
+
+    def warn(message: str) -> None:
+        sys.stderr.write(f"{redact_text(message, withheld)}\n")
+        sys.stderr.flush()
+
+    try:
+        check_container_config(config)
+        out = (_default_output(config_path) if output is None else output).absolute()
+    except (ContainerConfigError, OSError) as exc:
+        warn(f"Cannot build in a container: {exc}")
+        return 1
+    part, logs = Path(f"{out}.part"), Path(f"{out}.logs")
+    refusal = _output_refusal(out, [part, logs] if keep_failed_logs else [part])
+    if refusal is not None:
+        warn(refusal)
+        return 1
+    if not _engine_is_running(engine):
+        hint = _START_HINTS.get(engine, _START_HINTS["docker"])
+        warn(f"{engine} is not running or not installed ({hint})")
+        return 1
+    tell(f"Building in a {platform} container from {image} with {engine}")
+
+    name = f"nginx-install-{secrets.token_hex(4)}"
+    tmp: tempfile.TemporaryDirectory[str] | None = None
+    created: str | None = None  # the container to remove, once one may exist
+    published: tuple[dict[str, Any], int] | None = None
+    cleaned = False
+    with _Sigterm() as sigterm:
+        try:
+            tmp = tempfile.TemporaryDirectory(prefix="nginx-install-")
+            tag = image_tag(image, platform)
+            context = prepare_build_context(Path(tmp.name) / "context", image)
+            _step(
+                [engine, "build", "--platform", platform, "-t", tag, str(context)],
+                f"Building the builder image from {image}",
+                capture=quiet,
+            )
+            _check_image_os(engine, platform, tag, image)
+            config_copy = Path(tmp.name) / "config.yaml"
+            write_private_yaml(config_copy, sanitize_config(config))
+            tty = ["-t"] if sys.stdout.isatty() else []
+            create = [engine, "create", "--name", name, "--platform", platform, *tty, tag]
+            created = name  # a create cut short may still leave a container
+            try:
+                _step([*create, *_build_command(jobs, quiet)], "Creating the build container")
+            except _StepFailed:
+                created = None
+                raise
+            _step(
+                [engine, "cp", str(config_copy), f"{name}:{CONFIG_IN}"],
+                "Copying the config into the container",
+            )
+            tmp.cleanup()  # the config copy now exists only in the container
+            status = _run([engine, "start", "-a", name]).returncode
+            if status != 0:
+                if keep_failed_logs:
+                    warn(_keep_failed_logs(engine, name, logs))
+                raise _StepFailed(f"The build in the container failed (exit status {status})")
+            _step(
+                [engine, "cp", f"{name}:{_BUNDLE_IN}", str(part)],
+                "Copying the bundle out of the container",
+            )
+            meta, size = _accept_bundle(part, withheld)
+            if os.path.lexists(out):
+                raise _StepFailed(f"{out} already exists; refusing to overwrite it")
+            os.replace(part, out)
+            published = (meta, size)
+        except _StepFailed as exc:
+            warn(str(exc))
+        except (BundleError, ValueError, OSError) as exc:
+            warn(f"An error occurred: {exc}")
+        finally:
+            sigterm.hold()
+            cleaned = _clean_up(engine, tmp, part, created, warn)
+    if published is None:
+        return 1
+    tell(_summary(out, *published, config_path))
+    # A container that could not be removed fails the build, bundle or not.
+    return 0 if cleaned else 1

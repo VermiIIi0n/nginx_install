@@ -20,7 +20,7 @@ from typing import Any, Literal, cast
 from semantic_version import SimpleSpec, Version
 import yaml
 
-from . import __version__, buildenv
+from . import __version__, buildenv, container
 from ._plugin_worker import run_plugin_validate_in_worker
 from .buildenv import collect_build_env
 from .bundle import BundleError, extract_bundle, write_bundle
@@ -34,8 +34,9 @@ from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
     Context,
     _ScopedPrepareContext,
-    config_secrets,
+    env_secrets as _env_secrets,
     install_trusted_host_helper,
+    withheld_secrets as _withheld_secrets,
 )
 from .installers.base import (
     BaseInstaller,
@@ -132,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar="FILE",
-        help="Bundle file to write (pack)",
+        help="Bundle file to write (pack, build --container)",
     )
     parser.add_argument(
         "-q",
@@ -184,6 +185,33 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="N",
         help="Parallel make jobs (default: number of CPUs)",
+    )
+    parser.add_argument(
+        "--container",
+        type=str,
+        default=None,
+        metavar="IMAGE",
+        help=(
+            "build only: build inside a throwaway Docker or Podman container from "
+            "IMAGE (debian:13, ubuntu:24.04 or ubuntu:26.04) and write a bundle file"
+        ),
+    )
+    parser.add_argument(
+        "--platform",
+        type=str,
+        default="linux/amd64",
+        help="Platform of the build --container image (default: linux/amd64)",
+    )
+    parser.add_argument(
+        "--engine",
+        choices=["docker", "podman"],
+        default="docker",
+        help="Container engine for build --container (default: docker)",
+    )
+    parser.add_argument(
+        "--keep-failed-logs",
+        action="store_true",
+        help="When build --container fails, copy the build's files out to FILE.logs",
     )
     return parser
 
@@ -741,6 +769,20 @@ def _missing_config_refusal(
     return None
 
 
+def _container_refusal(args: argparse.Namespace) -> str | None:
+    """Why --container cannot run with these arguments, or None."""
+    if args.action != "build":
+        return f"--container works only with the build action, not {args.action}"
+    if args.build_dir is not None:
+        return (
+            "build --container takes no build directory: the build runs inside the "
+            "container and writes a bundle file (pass -o FILE)"
+        )
+    if args.dry:
+        return "build --container has no dry run"
+    return None
+
+
 def _offer_config(config_path: Path, quiet: bool) -> int:
     if quiet:
         return 1
@@ -786,21 +828,6 @@ def _validate_prebuilt(
                 )
             validate_runtime_package_name(item)
     return meta
-
-
-def _env_secrets() -> set[str]:
-    """The secret known before any config is loaded: MAXMIND_KEY from the environment."""
-    maxmind_key = os.environ.get("MAXMIND_KEY", "")
-    return {maxmind_key} if maxmind_key else set()
-
-
-def _withheld_secrets(config: Config) -> set[str]:
-    """Values that never leave this machine: the config's secrets and the MaxMind key.
-
-    pack refuses a bundle holding one, and messages redact them. The MaxMind
-    account id is left out: a short number would match unrelated bytes.
-    """
-    return config_secrets(config) | _env_secrets()
 
 
 def _packable_generation(
@@ -1567,6 +1594,12 @@ async def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     action: ActionType = args.action
 
+    if args.container is not None:
+        refusal = _container_refusal(args)
+        if refusal is not None:
+            sys.stderr.write(f"{refusal}\n")
+            return 1
+
     if action == "install-helper":
         return _install_helper(args)
 
@@ -1613,6 +1646,18 @@ async def main(argv: Sequence[str] | None = None) -> int:
         return 1
     if action == "pack":
         return _pack(args, config, build_dir)
+    if args.container is not None:
+        return container.run_container_build(
+            config=config,
+            config_path=config_path,
+            image=args.container,
+            output=Path(args.output) if args.output else None,
+            platform=args.platform,
+            engine=args.engine,
+            jobs=args.jobs,
+            keep_failed_logs=args.keep_failed_logs,
+            quiet=args.quiet,
+        )
     return await _execute(args, config, build_dir)
 
 

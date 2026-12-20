@@ -114,11 +114,15 @@ def _staged_files(meta: Any) -> dict[str, Any]:
 
 
 class _SecretScanner:
-    """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces."""
+    """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces.
 
-    def __init__(self, values: Iterable[str]) -> None:
+    action names what a refusal refuses: "Refusing to <action> <member>: ...".
+    """
+
+    def __init__(self, values: Iterable[str], *, action: str = "pack") -> None:
         self._values = tuple(dict.fromkeys(value for value in values if value))
         self._needles = tuple(value.encode("utf-8") for value in self._values)
+        self._action = action
         # A value split across two reads starts in the last len - 1 bytes of the first.
         self.overlap = max((len(needle) for needle in self._needles), default=1) - 1
 
@@ -139,8 +143,8 @@ class _SecretScanner:
     def refusal(self, name: str, what: str) -> BundleError:
         """The error for a member holding a value; it never contains the value."""
         return BundleError(
-            f"Refusing to pack {self.redact(name)}: {what} a value that must not "
-            "leave this machine (a secret from the config)"
+            f"Refusing to {self._action} {self.redact(name)}: {what} a value that "
+            "must not leave this machine (a secret from the config)"
         )
 
     def _shows_value(self, exc: BaseException) -> bool:
@@ -654,6 +658,58 @@ def read_bundle_meta(bundle_path: Path) -> dict[str, Any]:
     """Return the generation's meta.json after checking it against meta_sha256."""
     with _open_bundle(bundle_path) as (tf, index):
         return _load_meta(tf, index, _load_manifest(tf, index))
+
+
+def scan_bundle_for_secrets(bundle_path: Path, *, forbidden_values: Iterable[str]) -> None:
+    """Refuse a bundle written elsewhere (in a container, say) that holds a forbidden value.
+
+    Each member's path, link target, header text (owner names and pax
+    records) and bytes are searched for every non-empty value as UTF-8, in
+    archive order. BundleError names the member, never the value. The scan
+    comes before any other check, so call it before read_bundle_meta: no
+    error can then quote a value. It checks nothing else, and with no values
+    it reads nothing.
+    """
+    scanner = _SecretScanner(forbidden_values, action="accept")
+    if not scanner:
+        return
+    try:
+        _scan_bundle(Path(bundle_path), scanner)
+    except BundleError as exc:
+        scanner.scrub(exc)
+        raise
+
+
+def _scan_bundle(bundle_path: Path, scanner: _SecretScanner) -> None:
+    try:
+        with tarfile.open(bundle_path, "r:gz") as tf:
+            for member in tf:
+                _scan_member(tf, member, scanner)
+            global_header = (text for pair in tf.pax_headers.items() for text in pair)
+            if any(scanner.found_in_text(text) for text in global_header):
+                raise scanner.refusal("the bundle's global pax header", "it contains")
+    except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise BundleError(f"bundle is corrupt or truncated: {bundle_path}: {exc}") from exc
+    except OSError as exc:
+        raise BundleError(f"Cannot read bundle {bundle_path}: {exc}") from exc
+
+
+def _scan_member(tf: tarfile.TarFile, member: tarfile.TarInfo, scanner: _SecretScanner) -> None:
+    label = f"bundle member {member.name}"
+    if scanner.found_in_text(member.name):
+        raise scanner.refusal(label, "its path contains")
+    if scanner.found_in_text(member.linkname):
+        raise scanner.refusal(label, "its link target contains")
+    pax = (text for pair in member.pax_headers.items() for text in pair)
+    header = (member.uname, member.gname, *pax)
+    if any(scanner.found_in_text(text) for text in header):
+        raise scanner.refusal(label, "its header contains")
+    if member.isreg():
+        data = tf.extractfile(member)
+        if data is not None:
+            reader = _ScanningReader(data, scanner, label)
+            while reader.read(_CHUNK):
+                pass
 
 
 # --- extracting --------------------------------------------------------------
