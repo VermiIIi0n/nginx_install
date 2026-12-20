@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from importlib import metadata
+import asyncio
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -11,8 +14,10 @@ import signal
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
+import time
 from typing import Any
 
 import pytest
@@ -211,9 +216,25 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import sys
+import time
 
 state = Path(os.environ["FAKE_ENGINE_STATE"])
+
+
+def say(variable, stream):
+    """Write a variable's text in two writes, split at its "|", with a pause between."""
+    text = os.environ.get(variable)
+    if not text:
+        return
+    first, _, rest = text.partition("|")
+    stream.write(first)
+    stream.flush()
+    time.sleep(0.05)
+    stream.write(rest)
+    stream.flush()
+
 argv = sys.argv[1:]
 record = {
     "argv": argv,
@@ -228,6 +249,7 @@ if command == "build":
     if os.environ.get("FAKE_BUILD_FAIL") == "1":
         sys.stderr.write("E: Unable to locate package build-essential\\n")
         sys.exit(100)
+    say("FAKE_BUILD_STDOUT", sys.stdout)
     sys.exit(0)
 if command == "run" and argv[-1] == "/etc/os-release":
     sys.stdout.write(os.environ.get("FAKE_OS", 'ID=debian\\nVERSION_ID="13"\\n'))
@@ -243,11 +265,16 @@ if command == "cp":
         (state / "captured_config.mode").write_text(oct(mode))
     elif ":/out/" in src:
         shutil.copyfile(os.environ["FAKE_BUNDLE"], dst)
-    else:
-        os.mkdir(dst)
-        Path(dst, "build.log").write_text("failed\\n")
+    else:  # SRC/. into a directory, which is made if it does not exist
+        os.makedirs(dst, exist_ok=True)
+        Path(dst, "build.log").write_text(os.environ.get("FAKE_LOG_TEXT", "failed\\n"))
     sys.exit(0)
 if command == "start":
+    if os.environ.get("FAKE_START_SIGINT") == "1":
+        os.kill(os.getppid(), signal.SIGINT)  # what Ctrl-C does to nginx-install
+        time.sleep(10)
+    say("FAKE_START_STDOUT", sys.stdout)
+    say("FAKE_START_STDERR", sys.stderr)
     sys.exit(2 if os.environ.get("FAKE_START_FAIL") == "1" else 0)
 if command == "rm":
     sys.exit(1 if os.environ.get("FAKE_RM_FAIL") == "1" else 0)
@@ -315,8 +342,9 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
     monkeypatch.setenv("FAKE_ENGINE_STATE", str(state))
     monkeypatch.setenv("FAKE_BUNDLE", str(_bundle(tmp_path / "fixture")))
     for var in (
-        "FAKE_ENGINE_DOWN", "FAKE_BUILD_FAIL", "FAKE_OS", "FAKE_START_FAIL", "FAKE_RM_FAIL",
-        "MAXMIND_KEY", "MAXMIND_ID",
+        "FAKE_ENGINE_DOWN", "FAKE_BUILD_FAIL", "FAKE_BUILD_STDOUT", "FAKE_OS",
+        "FAKE_START_FAIL", "FAKE_START_SIGINT", "FAKE_START_STDOUT", "FAKE_START_STDERR",
+        "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
     scratch = tmp_path / "tmp"
@@ -383,10 +411,10 @@ def _assert_no_env_or_mounts(argv: list[str]) -> None:
 def _fail_start_with(monkeypatch: pytest.MonkeyPatch, exc: BaseException) -> None:
     real_run = container._run
 
-    def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1] == "start":
             raise exc
-        return real_run(argv, capture=capture)
+        return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
 
@@ -430,9 +458,14 @@ def test_happy_path_sequence_and_output(
     assert calls[4][:2] == ["docker", "cp"]
     assert calls[4][3] == f"{name}:{CONFIG_IN}"
     assert calls[5] == ["docker", "start", "-a", name]
-    assert calls[6] == ["docker", "cp", f"{name}:{OUT_DIR}/bundle.tar.gz", str(_part(out))]
+    # The bundle comes out into a private directory beside the output, never
+    # onto the reserved .part file itself.
+    assert calls[6][:3] == ["docker", "cp", f"{name}:{OUT_DIR}/bundle.tar.gz"]
+    staged = Path(calls[6][3])
+    assert staged.parent.parent == engine.out and staged.parent.name.startswith(".")
     assert calls[7] == ["docker", "rm", "-f", name]
     assert list(engine.scratch.iterdir()) == []
+    assert [p.name for p in engine.out.iterdir()] == ["server.tar.gz"]
 
     printed = capsys.readouterr().out
     assert "linux/amd64" in printed
@@ -464,16 +497,18 @@ def test_no_jobs_and_quiet(engine: FakeEngine, capsys: pytest.CaptureFixture[str
     assert shlex.split(build)[-1] == "-q" and shlex.split(pack)[-1] == "-q"
 
 
-def test_tty_only_when_stdout_is_a_terminal(
+def test_create_allocates_no_tty_even_on_a_terminal(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # The container's output is piped through the redactor, and a TTY would
+    # merge its stderr into its stdout.
     # capsys makes sys.stdout a capture object, never the real terminal.
     monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
 
     assert _build(engine) == 0
 
     create = engine.call("create")
-    assert "-t" in create[: create.index(TAG)]
+    assert "-t" not in create and "--tty" not in create
 
 
 def test_default_output_is_named_after_the_config(
@@ -520,19 +555,50 @@ def test_output_dir_missing_fails_before_build(
     assert engine.calls() == []
 
 
+@pytest.mark.parametrize("keep_failed_logs", [True, False])
 @pytest.mark.parametrize("existing", ["output", "part", "logs"])
 def test_existing_output_refused_before_engine(
-    engine: FakeEngine, capsys: pytest.CaptureFixture[str], existing: str
+    engine: FakeEngine, capsys: pytest.CaptureFixture[str], existing: str, keep_failed_logs: bool
 ) -> None:
     out = engine.out / "server.tar.gz"
     path = {"output": out, "part": _part(out), "logs": Path(f"{out}.logs")}[existing]
     path.write_bytes(b"keep me")
 
-    assert _build(engine, output=out, keep_failed_logs=True) == 1
+    assert _build(engine, output=out, keep_failed_logs=keep_failed_logs) == 1
 
     assert "already exists" in capsys.readouterr().err
     assert path.read_bytes() == b"keep me"
     assert engine.calls() == []
+
+
+@pytest.mark.parametrize("start_fails", [False, True])
+def test_part_file_arriving_during_the_build_is_left_alone(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    start_fails: bool,
+) -> None:
+    out = engine.out / "server.tar.gz"
+    if start_fails:
+        monkeypatch.setenv("FAKE_START_FAIL", "1")
+    real_run = container._run
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "start":
+            _part(out).write_bytes(b"another build's")  # created while this one runs
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(container, "_run", run)
+
+    assert _build(engine, output=out) == 1
+
+    assert _part(out).read_bytes() == b"another build's"
+    assert not out.exists()
+    assert engine.commands()[-1] == "rm"
+    if not start_fails:
+        assert "already exists" in capsys.readouterr().err
+        assert engine.commands().count("cp") == 1  # nothing was copied out
+    assert sorted(p.name for p in engine.out.iterdir()) == ["server.tar.gz.part"]
 
 
 def test_output_appearing_during_the_build_is_not_overwritten(
@@ -541,10 +607,10 @@ def test_output_appearing_during_the_build_is_not_overwritten(
     out = engine.out / "server.tar.gz"
     real_run = container._run
 
-    def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1] == "start":
             out.write_bytes(b"someone else's")
-        return real_run(argv, capture=capture)
+        return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
 
@@ -554,6 +620,25 @@ def test_output_appearing_during_the_build_is_not_overwritten(
     assert out.read_bytes() == b"someone else's"
     assert not _part(out).exists()
     assert engine.commands()[-1] == "rm"
+
+
+def test_output_on_a_filesystem_without_hard_links(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = engine.out / "server.tar.gz"
+    real_link = os.link
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(dst) == out:
+            raise OSError(errno.EPERM, "Operation not permitted")
+        real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+
+    assert _build(engine, output=out) == 0
+
+    assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
+    assert [p.name for p in engine.out.iterdir()] == ["server.tar.gz"]
 
 
 @_REMOVED_EXPLICITLY
@@ -637,6 +722,70 @@ def test_start_failure_cleans_up_and_keeps_logs(
         _assert_no_env_or_mounts(argv)
 
 
+@pytest.mark.parametrize(
+    "log_text",
+    [f"LicenseKey {LICENSE_KEY}\n", f"AccountID {ACCOUNT_ID}\n"],
+    ids=["license_key", "account_id"],
+)
+def test_retained_logs_holding_a_secret_are_deleted(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    log_text: str,
+) -> None:
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setenv("FAKE_LOG_TEXT", log_text)
+    out = engine.out / "server.tar.gz"
+
+    assert _build(engine, output=out, keep_failed_logs=True) == 1
+
+    err = capsys.readouterr().err
+    assert "build.log" in err and "Deleted" in err
+    assert LICENSE_KEY not in err and ACCOUNT_ID not in err
+    assert list(engine.out.iterdir()) == []
+
+
+def test_attached_engine_output_is_redacted(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    cfg = _config()
+    cfg.network.proxy = f"http://proxyuser:{PROXY_PASSWORD}@proxy.example:3128"
+    # Each "|" splits the text into two writes, 50 ms apart, inside a value.
+    monkeypatch.setenv("FAKE_BUILD_STDOUT", f"#5 key {LICENSE_KEY[:5]}|{LICENSE_KEY[5:]}\n")
+    monkeypatch.setenv(
+        "FAKE_START_STDOUT",
+        f"AccountID {ACCOUNT_ID[:3]}|{ACCOUNT_ID[3:]} and {ACCOUNT_ID} objects\n",
+    )
+    monkeypatch.setenv("FAKE_START_STDERR", f"via {PROXY_PASSWORD[:4]}|{PROXY_PASSWORD[4:]}")
+
+    assert _build(engine, config=cfg) == 0
+
+    captured = capfd.readouterr()
+    assert "#5 key ***\n" in captured.out
+    assert f"AccountID *** and {ACCOUNT_ID} objects\n" in captured.out
+    assert captured.err.endswith("via ***")  # held back, then flushed at the end
+    for secret in (LICENSE_KEY, PROXY_PASSWORD, f"AccountID {ACCOUNT_ID}"):
+        assert secret not in captured.out + captured.err
+
+
+def test_redactor_catches_values_split_across_any_feeds() -> None:
+    redactor = container._Redactor(["s3cr3t-value", "other"], [ACCOUNT_ID])
+    text = (
+        f"a s3cr3t-value b {{'account_id': '{ACCOUNT_ID}'}} c {ACCOUNT_ID}7 "
+        f"AccountID {ACCOUNT_ID}\nother\n"
+    )
+    expected = "a *** b {'account_id': '***'} c 7351937 AccountID ***\n***\n"
+    assert redactor.text(text) == expected
+    for step in (1, 2, 3, 7, len(text)):
+        sink = io.StringIO()
+        writer = redactor.writer(sink)
+        data = text.encode()
+        for i in range(0, len(data), step):
+            writer.feed(data[i : i + step])
+        writer.close()
+        assert sink.getvalue() == expected, step
+
+
 @_REMOVED_EXPLICITLY
 def test_interrupt_cleans_up(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     _fail_start_with(monkeypatch, KeyboardInterrupt())
@@ -686,7 +835,7 @@ def test_bundle_holding_a_host_secret_is_refused(
         monkeypatch.setenv("MAXMIND_KEY", ENV_KEY)
     elif source == "proxy_password":
         secret = PROXY_PASSWORD
-        cfg.network.proxy = f"http://builder:{PROXY_PASSWORD}@proxy.example:3128"
+        cfg.network.proxy = f"http://proxyuser:{PROXY_PASSWORD}@proxy.example:3128"
     monkeypatch.setenv("FAKE_BUNDLE", str(_hostile_bundle(engine, secret)))
     out = engine.out / "server.tar.gz"
 
@@ -713,6 +862,70 @@ def test_invalid_bundle_from_the_container_is_refused(
     assert not out.exists() and not _part(out).exists()
 
 
+def test_readable_archive_that_is_not_a_bundle_is_refused(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Secret-free and well-formed, so only the bundle check can refuse it.
+    archive = engine.out.parent / "not-a-bundle.tar.gz"
+    with tarfile.open(archive, "w:gz") as tf:
+        data = b"hello\n"
+        info = tarfile.TarInfo("hello.txt")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    monkeypatch.setenv("FAKE_BUNDLE", str(archive))
+    out = engine.out / "server.tar.gz"
+
+    assert _build(engine, output=out) == 1
+
+    assert "no bundle.json" in capsys.readouterr().err
+    assert not out.exists() and not _part(out).exists()
+    assert list(engine.out.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        f"AccountID {ACCOUNT_ID}",
+        f"account_id: '{ACCOUNT_ID}'",
+        f'{{"account_id": {ACCOUNT_ID}}}',
+        f"ACCOUNT_ID={ACCOUNT_ID}",
+        "AccountID 4409716",  # MAXMIND_ID from the environment
+    ],
+    ids=["geoip_conf", "yaml", "json", "env_style", "env_maxmind_id"],
+)
+def test_bundle_holding_the_account_id_as_an_account_value_is_refused(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    line: str,
+) -> None:
+    monkeypatch.setenv("MAXMIND_ID", "4409716")
+    bundle_path = _bundle(engine.out.parent / "hostile", staged_text=f"{line}\n")
+    monkeypatch.setenv("FAKE_BUNDLE", str(bundle_path))
+    out = engine.out / "server.tar.gz"
+
+    assert _build(engine, output=out) == 1
+
+    captured = capsys.readouterr()
+    assert "geoip.conf" in captured.err
+    assert ACCOUNT_ID not in captured.out + captured.err
+    assert "4409716" not in captured.out + captured.err
+    assert not out.exists() and not _part(out).exists()
+
+
+def test_account_id_digits_in_unrelated_text_are_accepted(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = f"compiled {ACCOUNT_ID} objects\nAccountID {ACCOUNT_ID}9\nuser_id: {ACCOUNT_ID}\n"
+    bundle_path = _bundle(engine.out.parent / "fine", staged_text=text)
+    monkeypatch.setenv("FAKE_BUNDLE", str(bundle_path))
+    out = engine.out / "server.tar.gz"
+
+    assert _build(engine, output=out) == 0
+
+    assert out.is_file()
+
+
 @_REMOVED_EXPLICITLY
 @pytest.mark.parametrize(
     "outcome",
@@ -728,8 +941,8 @@ def test_sanitised_config_exists_only_in_a_private_temp_dir(
     elif outcome == "interrupted_after_copy_in":
         real_run = container._run
 
-        def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
-            proc = real_run(argv, capture=capture)
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            proc = real_run(argv, **kwargs)
             if argv[1] == "cp":
                 raise KeyboardInterrupt  # before the run removes its temp directory
             return proc
@@ -778,6 +991,14 @@ def test_no_host_environment_or_mounts_reach_the_container(
         assert record["argv"][0] == engine_name
         _assert_no_env_or_mounts(record["argv"])
         assert record["maxmind_env"] == []
+    # Podman passes the host's proxy variables in unless told not to.
+    for command, before in (("build", str(engine.scratch)), ("run", TAG), ("create", TAG)):
+        argv = engine.call(command)
+        positional = next(i for i, arg in enumerate(argv) if arg.startswith(before))
+        if engine_name == "podman":
+            assert "--http-proxy=false" in argv[:positional], argv
+        else:
+            assert not any(arg.startswith("--http-proxy") for arg in argv), argv
 
 
 def _restore_sigterm(previous: Any) -> None:
@@ -790,12 +1011,12 @@ def test_sigterm_exits_143_after_cleaning_up(
 ) -> None:
     real_run = container._run
 
-    def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1] == "start":
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
             handler(signal.SIGTERM, None)  # what a SIGTERM runs
-        return real_run(argv, capture=capture)
+        return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
     out = engine.out / "server.tar.gz"
@@ -804,10 +1025,12 @@ def test_sigterm_exits_143_after_cleaning_up(
         raise AssertionError("the previous handler ran")
 
     saved = signal.signal(signal.SIGTERM, previous)
+    sigint_before = signal.getsignal(signal.SIGINT)
     try:
         with pytest.raises(SystemExit) as excinfo:
             _build(engine, output=out)
         assert signal.getsignal(signal.SIGTERM) is previous
+        assert signal.getsignal(signal.SIGINT) is sigint_before
     finally:
         _restore_sigterm(saved)
 
@@ -817,43 +1040,46 @@ def test_sigterm_exits_143_after_cleaning_up(
     assert list(engine.scratch.iterdir()) == []
 
 
-def test_sigterm_during_cleanup_waits_for_it(
-    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+def test_signal_during_cleanup_waits_for_it(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, signum: int
 ) -> None:
     monkeypatch.setenv("FAKE_START_FAIL", "1")
     real_run = container._run
 
-    def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1] == "rm":
-            handler = signal.getsignal(signal.SIGTERM)
+            handler = signal.getsignal(signum)
             assert callable(handler)
-            handler(signal.SIGTERM, None)  # arrives while the container is removed
-        return real_run(argv, capture=capture)
+            handler(signum, None)  # arrives while the container is removed
+        return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
-    saved = signal.getsignal(signal.SIGTERM)
+    saved = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+    expected = SystemExit if signum == signal.SIGTERM else KeyboardInterrupt
     try:
-        with pytest.raises(SystemExit) as excinfo:
+        with pytest.raises(expected) as excinfo:
             _build(engine)
-        assert signal.getsignal(signal.SIGTERM) == saved
+        assert {sig: signal.getsignal(sig) for sig in saved} == saved
     finally:
-        _restore_sigterm(saved)
+        _restore_sigterm(saved[signal.SIGTERM])
 
-    assert excinfo.value.code == 143
+    if signum == signal.SIGTERM:
+        assert isinstance(excinfo.value, SystemExit) and excinfo.value.code == 143
     assert engine.commands()[-1] == "rm"  # the removal still ran
 
 
 def test_sigterm_handler_only_in_the_main_thread(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    before = signal.getsignal(signal.SIGTERM)
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
     seen: list[Any] = []
     real_run = container._run
 
-    def run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if argv[1] == "start":
-            seen.append(signal.getsignal(signal.SIGTERM))
-        return real_run(argv, capture=capture)
+            seen.append((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))
+        return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
     results: list[int] = []
@@ -863,7 +1089,31 @@ def test_sigterm_handler_only_in_the_main_thread(
 
     assert results == [0]
     assert seen == [before]
-    assert signal.getsignal(signal.SIGTERM) == before
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+def test_sigint_stops_a_container_build_under_asyncio_run(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real Ctrl-C: the fake start sends SIGINT to this process, then sleeps 10s.
+
+    asyncio.run would only cancel the main task, which this synchronous build
+    never awaits; the build must see KeyboardInterrupt at once.
+    """
+    monkeypatch.setenv("FAKE_START_SIGINT", "1")
+    out = engine.out / "server.tar.gz"
+    argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine))]
+    before = signal.getsignal(signal.SIGINT)
+    started = time.monotonic()
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(cli.main([*argv, "-o", str(out)]))
+
+    assert time.monotonic() - started < 8
+    assert signal.getsignal(signal.SIGINT) is before
+    assert engine.commands() == ["version", "build", "run", "create", "cp", "start", "rm"]
+    assert not out.exists() and not _part(out).exists()
+    assert list(engine.out.iterdir()) == []
 
 
 def _write_config(engine: FakeEngine) -> Path:

@@ -94,6 +94,23 @@ def withheld_secrets(cfg: Config) -> set[str]:
     return config_secrets(cfg) | env_secrets()
 
 
+def account_ids(cfg: Config) -> set[str]:
+    """The MaxMind account ids: each installer's account_id, and MAXMIND_ID from the environment.
+
+    Not searched for on their own (see withheld_secrets), but a bundle that
+    gives one as an account setting's value is refused all the same.
+    """
+    found: set[str] = set()
+    for value in [getattr(inst, "account_id", None) for inst in cfg.installers] + [
+        os.environ.get("MAXMIND_ID")
+    ]:
+        if isinstance(value, int) and not isinstance(value, bool):
+            value = str(value)
+        if isinstance(value, str) and value.strip():
+            found.add(value.strip())
+    return found
+
+
 def _is_root_protected_stat(st: os.stat_result) -> bool:
     if st.st_uid != 0:
         return False

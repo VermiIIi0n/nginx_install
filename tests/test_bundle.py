@@ -824,6 +824,101 @@ def test_scan_bundle_for_secrets_names_the_member(tmp_path: Path, where: str) ->
     assert not any(SECRET in text for text in _exception_texts(excinfo.value))
 
 
+ACCOUNT_ID = "735193"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"AccountID {ACCOUNT_ID}\n",
+        f"accountid\t{ACCOUNT_ID}\n",
+        f"account_id: {ACCOUNT_ID}\n",
+        f"account_id: '{ACCOUNT_ID}'\n",
+        f'{{"account_id": "{ACCOUNT_ID}"}}',
+        f'{{"Account_ID":{ACCOUNT_ID}}}',
+        f"ACCOUNT_ID = {ACCOUNT_ID}\n",
+        f"account-id={ACCOUNT_ID}",
+        f"MAXMIND_ID={ACCOUNT_ID}\n",
+        # The scan reads 1 MiB at a time; the line straddles the first boundary.
+        "x" * ((1 << 20) - 8) + f"\nAccountID {ACCOUNT_ID}\n",
+    ],
+    ids=[
+        "geoip_conf", "tab", "yaml", "yaml_quoted", "json_string", "json_number",
+        "env_spaced", "dashed", "maxmind_id", "split_across_reads",
+    ],
+)
+def test_scan_bundle_for_secrets_refuses_an_account_id_given_as_an_account_value(
+    tmp_path: Path, text: str
+) -> None:
+    member = "workspace/generations/g/stage/etc/GeoIP.conf"
+    bad = _write_entries(tmp_path / "bad.tar.gz", [_member(member, data=text.encode())])
+
+    with pytest.raises(BundleError, match=re.escape(member)) as excinfo:
+        bundle.scan_bundle_for_secrets(bad, forbidden_values=[], account_ids=["", ACCOUNT_ID])
+
+    assert not any(ACCOUNT_ID in text for text in _exception_texts(excinfo.value))
+
+
+def test_scan_bundle_for_secrets_accepts_the_account_digits_elsewhere(tmp_path: Path) -> None:
+    text = (
+        f"built {ACCOUNT_ID} objects in {ACCOUNT_ID} ms\n"
+        f"AccountID {ACCOUNT_ID}0\n"  # another account
+        f"AccountID 1{ACCOUNT_ID}\n"
+        f"user_id: {ACCOUNT_ID}\n"
+        f"account: {ACCOUNT_ID}\n"
+        f"myaccount_id: {ACCOUNT_ID}\n"
+    )
+    clean = _write_entries(tmp_path / "clean.tar.gz", [_member("notes.txt", data=text.encode())])
+
+    bundle.scan_bundle_for_secrets(clean, forbidden_values=[SECRET], account_ids=[ACCOUNT_ID])
+
+
+@pytest.mark.parametrize(
+    "where", ["data", "split_across_reads", "path", "symlink_target", "account_value"]
+)
+def test_scan_tree_for_secrets_names_the_file(tmp_path: Path, where: str) -> None:
+    root = tmp_path / "logs"
+    (root / "g1").mkdir(parents=True)
+    (root / "g1" / "other.log").write_text(f"fine, {ACCOUNT_ID} lines\n")
+    target, shown = root / "g1" / "build.log", "g1/build.log"
+    if where == "data":
+        target.write_text(f"LicenseKey {SECRET}\n")
+    elif where == "split_across_reads":
+        target.write_bytes(b"a" * ((1 << 20) - 5) + SECRET.encode() + b"b" * 100)
+    elif where == "path":
+        (root / "g1" / f"{SECRET}.log").write_text("x")
+        shown = "g1/***.log"
+    elif where == "symlink_target":
+        (root / "g1" / "link").symlink_to(f"/opt/{SECRET}/build.log")
+        shown = "g1/link"
+    else:
+        target.write_text(f"AccountID {ACCOUNT_ID}\n")
+
+    with pytest.raises(BundleError, match=re.escape(shown)) as excinfo:
+        bundle.scan_tree_for_secrets(
+            root, forbidden_values=["", SECRET], account_ids=[ACCOUNT_ID]
+        )
+
+    texts = _exception_texts(excinfo.value)
+    assert "Refusing to keep" in texts[0]
+    assert not any(SECRET in text or ACCOUNT_ID in text for text in texts)
+
+
+def test_scan_tree_for_secrets_passes_a_clean_tree(tmp_path: Path) -> None:
+    root = tmp_path / "logs"
+    (root / "g1" / "deeper").mkdir(parents=True)
+    (root / "g1" / "build.log").write_text(f"built {ACCOUNT_ID} objects\n")
+    (root / "g1" / "deeper" / "make.log").write_bytes(b"\x00\xff binary\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text(f"LicenseKey {SECRET}\n")
+    (root / "g1" / "link").symlink_to(outside)  # never followed
+
+    bundle.scan_tree_for_secrets(root, forbidden_values=[SECRET], account_ids=[ACCOUNT_ID])
+    bundle.scan_tree_for_secrets(tmp_path / "missing", forbidden_values=[])  # nothing to find
+    with pytest.raises(BundleError, match="Cannot read"):
+        bundle.scan_tree_for_secrets(tmp_path / "missing", forbidden_values=[SECRET])
+
+
 def test_scan_bundle_for_secrets_passes_a_clean_bundle_and_refuses_garbage(
     bundle_path: Path, tmp_path: Path
 ) -> None:

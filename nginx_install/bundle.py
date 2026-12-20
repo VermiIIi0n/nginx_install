@@ -112,25 +112,67 @@ def _staged_files(meta: Any) -> dict[str, Any]:
 
 # --- writing -----------------------------------------------------------------
 
+# An account key, its separator and any opening quote of its value:
+# AccountID 1 (GeoIP.conf), account_id: 1 (YAML), "account_id": "1" (JSON),
+# ACCOUNT_ID=1, and the same with maxmind_id. Keys ignore case; up to 32
+# spaces or tabs go around ":" or "=", or 1 to 32 stand between key and value.
+_ACCOUNT_KEY = (
+    r"(?<![A-Za-z0-9_])(?i:[\"']?(?:account|maxmind)[_-]?id[\"']?)"
+    r"(?:[ \t]{0,32}[:=][ \t]{0,32}|[ \t]{1,32})[\"']?"
+)
+_ACCOUNT_KEY_LONGEST = 12 + 65 + 1  # a quoted key, the separator and a quote
+
+
+def account_value_regex(account_ids: Iterable[str]) -> tuple[str, int] | None:
+    """A regex for an account key whose value is one of account_ids, and its longest match.
+
+    Group "key" is the key, separator and any opening quote; group "id" is the
+    value, which must end there (AccountID 1234 is not account 123). A bare
+    number never matches: a MaxMind account id is short and common, so it is a
+    secret only where it is given as an account. None without any id.
+    """
+    ids = sorted({account_id for account_id in account_ids if account_id}, key=len, reverse=True)
+    if not ids:
+        return None
+    alternatives = "|".join(re.escape(account_id) for account_id in ids)
+    source = f"(?P<key>{_ACCOUNT_KEY})(?P<id>{alternatives})(?![A-Za-z0-9_])"
+    return source, _ACCOUNT_KEY_LONGEST + max(len(i.encode("utf-8")) for i in ids)
+
 
 class _SecretScanner:
-    """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces.
+    """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces,
+    and any account id given as an account key's value (see account_value_regex).
 
     action names what a refusal refuses: "Refusing to <action> <member>: ...".
     """
 
-    def __init__(self, values: Iterable[str], *, action: str = "pack") -> None:
+    def __init__(
+        self, values: Iterable[str], *, action: str = "pack", account_ids: Iterable[str] = ()
+    ) -> None:
         self._values = tuple(dict.fromkeys(value for value in values if value))
         self._needles = tuple(value.encode("utf-8") for value in self._values)
         self._action = action
-        # A value split across two reads starts in the last len - 1 bytes of the first.
-        self.overlap = max((len(needle) for needle in self._needles), default=1) - 1
+        longest = max((len(needle) for needle in self._needles), default=1)
+        self._account_text: re.Pattern[str] | None = None
+        self._account_bytes: re.Pattern[bytes] | None = None
+        account = account_value_regex(account_ids)
+        if account is not None:
+            source, account_longest = account
+            self._account_text = re.compile(source)
+            self._account_bytes = re.compile(source.encode("utf-8"))
+            longest = max(longest, account_longest)
+        # A value split across two reads starts in the last len - 1 bytes of
+        # the first. At the end of a read an account id may look complete
+        # when the next read would extend it: that refuses, never misses.
+        self.overlap = longest - 1
 
     def __bool__(self) -> bool:
-        return bool(self._needles)
+        return bool(self._needles) or self._account_bytes is not None
 
     def found(self, data: bytes) -> bool:
-        return any(needle in data for needle in self._needles)
+        if any(needle in data for needle in self._needles):
+            return True
+        return self._account_bytes is not None and self._account_bytes.search(data) is not None
 
     def found_in_text(self, text: str) -> bool:
         return self.found(text.encode("utf-8", "surrogateescape"))
@@ -138,6 +180,8 @@ class _SecretScanner:
     def redact(self, text: str) -> str:
         for value in self._values:
             text = text.replace(value, "***")
+        if self._account_text is not None:
+            text = self._account_text.sub(lambda match: match.group("key") + "***", text)
         return text
 
     def refusal(self, name: str, what: str) -> BundleError:
@@ -152,12 +196,15 @@ class _SecretScanner:
             texts = (str(exc), repr(exc))
         except Exception:
             return True
-        return any(value in text for text in texts for value in self._values)
+        if any(value in text for text in texts for value in self._values):
+            return True
+        account = self._account_text
+        return account is not None and any(account.search(text) for text in texts)
 
     def scrub(self, exc: BaseException) -> None:
         """Replace every value with *** in the args of each BundleError in exc's
         chain, and cut the chain at any other exception that still shows one."""
-        if not self._values:
+        if not self:
             return
         todo, seen = [exc], set()
         while todo:
@@ -660,17 +707,20 @@ def read_bundle_meta(bundle_path: Path) -> dict[str, Any]:
         return _load_meta(tf, index, _load_manifest(tf, index))
 
 
-def scan_bundle_for_secrets(bundle_path: Path, *, forbidden_values: Iterable[str]) -> None:
+def scan_bundle_for_secrets(
+    bundle_path: Path, *, forbidden_values: Iterable[str], account_ids: Iterable[str] = ()
+) -> None:
     """Refuse a bundle written elsewhere (in a container, say) that holds a forbidden value.
 
     Each member's path, link target, header text (owner names and pax
-    records) and bytes are searched for every non-empty value as UTF-8, in
-    archive order. BundleError names the member, never the value. The scan
-    comes before any other check, so call it before read_bundle_meta: no
-    error can then quote a value. It checks nothing else, and with no values
-    it reads nothing.
+    records) and bytes are searched for every non-empty value as UTF-8, and
+    for an account key whose value is one of account_ids (see
+    account_value_regex), in archive order. BundleError names the member,
+    never the value. The scan comes before any other check, so call it before
+    read_bundle_meta: no error can then quote a value. It checks nothing
+    else, and with nothing to find it reads nothing.
     """
-    scanner = _SecretScanner(forbidden_values, action="accept")
+    scanner = _SecretScanner(forbidden_values, action="accept", account_ids=account_ids)
     if not scanner:
         return
     try:
@@ -678,6 +728,53 @@ def scan_bundle_for_secrets(bundle_path: Path, *, forbidden_values: Iterable[str
     except BundleError as exc:
         scanner.scrub(exc)
         raise
+
+
+def scan_tree_for_secrets(
+    root: Path, *, forbidden_values: Iterable[str], account_ids: Iterable[str] = ()
+) -> None:
+    """Refuse a directory (build files copied out of a container, say) holding a forbidden value.
+
+    The path of everything under root, each symlink's target and each regular
+    file's bytes are searched as scan_bundle_for_secrets searches a bundle.
+    Nothing is followed through a symlink, and other special files are not
+    read. BundleError names the file, never the value; with nothing to find
+    it reads nothing.
+    """
+    scanner = _SecretScanner(forbidden_values, action="keep", account_ids=account_ids)
+    if not scanner:
+        return
+    try:
+        _scan_tree(Path(root), scanner)
+    except BundleError as exc:
+        scanner.scrub(exc)
+        raise
+
+
+def _scan_tree(root: Path, scanner: _SecretScanner) -> None:
+    todo = [root]
+    while todo:
+        path = todo.pop()
+        label = str(path)
+        try:
+            st = os.lstat(path)
+            if path != root and scanner.found_in_text(str(path.relative_to(root))):
+                raise scanner.refusal(label, "its path contains")
+            if stat.S_ISLNK(st.st_mode):
+                if scanner.found_in_text(os.readlink(path)):
+                    raise scanner.refusal(label, "its link target contains")
+            elif stat.S_ISDIR(st.st_mode):
+                todo.extend(sorted(path.iterdir(), reverse=True))
+            elif stat.S_ISREG(st.st_mode):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as fh:
+                    if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                        raise BundleError(f"Cannot read {label}: it was replaced while read")
+                    reader = _ScanningReader(fh, scanner, label)
+                    while reader.read(_CHUNK):
+                        pass
+        except OSError as exc:
+            raise BundleError(f"Cannot read {label}: {exc}") from exc
 
 
 def _scan_bundle(bundle_path: Path, scanner: _SecretScanner) -> None:
