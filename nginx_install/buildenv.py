@@ -43,18 +43,23 @@ def read_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
         return {}
 
 
-def zlib_makefile_cflags(zlib_dir: Path) -> list[str]:
+def _zlib_cflags_or_none(zlib_dir: Path) -> list[str] | None:
+    """The Makefile's CFLAGS tokens; None if there is no Makefile or CFLAGS line."""
     try:
         text = (zlib_dir / "Makefile").read_text()
     except FileNotFoundError:
-        return []
+        return None
     found = _CFLAGS_LINE.findall(text)
     if not found:
-        return []
+        return None
     try:
         return shlex.split(found[-1])
     except ValueError:
         return found[-1].split()
+
+
+def zlib_makefile_cflags(zlib_dir: Path) -> list[str]:
+    return _zlib_cflags_or_none(zlib_dir) or []
 
 
 def _run_first_line(argv: list[str]) -> str | None:
@@ -109,8 +114,8 @@ def required_cpu_features(ctx: Context) -> list[str]:
 
     zlib_rel = _option_value(opts, "--with-zlib=")
     if zlib_rel:
-        zlib_cflags = zlib_makefile_cflags(ctx.nginx_src_dir / zlib_rel)
-        if zlib_cflags:
+        zlib_cflags = _zlib_cflags_or_none(ctx.nginx_src_dir / zlib_rel)
+        if zlib_cflags is not None:
             # Probe even without machine flags: the compiler's own default
             # may imply extensions.
             flags = cpu.machine_flags(zlib_cflags)

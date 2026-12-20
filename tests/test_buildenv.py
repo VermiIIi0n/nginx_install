@@ -187,14 +187,15 @@ async def test_quoted_machine_flags_are_probed(
         await ctx.aclose()
 
 
+@pytest.mark.parametrize("cflags", ["-O3 -g", ""], ids=["nonempty", "empty"])
 async def test_zlib_probed_for_compiler_default_without_machine_flags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cflags: str
 ) -> None:
     ctx = _ctx(tmp_path, ["--with-zlib=../modules/zlib"], "x86-64")
     try:
         zdir = ctx.nginx_src_dir / "../modules/zlib"
         zdir.mkdir(parents=True)
-        (zdir / "Makefile").write_text("CFLAGS=-O3 -g\n")
+        (zdir / "Makefile").write_text(f"CFLAGS={cflags}\n")
         calls: list[list[str]] = []
 
         def fake(cc: str, flags: Sequence[str]) -> frozenset[str]:
