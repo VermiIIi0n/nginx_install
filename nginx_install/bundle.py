@@ -252,12 +252,32 @@ def merge_spans(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     return [(start, end) for start, end in merged]
 
 
-def _redact(text: str, pattern: re.Pattern[bytes] | None, account_ids: Iterable[str]) -> str:
+def _byte_offsets(text: str, offsets: Iterable[int]) -> dict[int, int]:
+    """Each of offsets into text, as an offset into its UTF-8 bytes."""
+    found: dict[int, int] = {}
+    char = byte = 0
+    for offset in sorted(set(offsets)):
+        byte += len(text[char:offset].encode("utf-8", "surrogateescape"))
+        char = offset
+        found[offset] = byte
+    return found
+
+
+def _redact(
+    text: str,
+    pattern: re.Pattern[bytes] | None,
+    account_ids: Iterable[str],
+    extra_spans: Iterable[tuple[int, int]] = (),
+) -> str:
     data = text.encode("utf-8", "surrogateescape")
-    # Both kinds are found in the original, so that neither can hide the other.
+    # Every kind is found in the original, so that none can hide another.
     spans = account_ids_in(data, account_ids)
     if pattern is not None:
         spans += [match.span(1) for match in pattern.finditer(data)]
+    extra = list(extra_spans)
+    if extra:
+        at = _byte_offsets(text, (offset for span in extra for offset in span))
+        spans += [(at[start], at[end]) for start, end in extra]
     if not spans:
         return text
     parts, pos = [], 0
@@ -268,10 +288,18 @@ def _redact(text: str, pattern: re.Pattern[bytes] | None, account_ids: Iterable[
     return b"".join(parts).decode("utf-8", "surrogateescape")
 
 
-def redact_secrets(text: str, values: Iterable[str], account_ids: Iterable[str]) -> str:
-    """text with *** for each stretch that holds one of values, or an account
-    id given as an account key's value (see AccountMatcher)."""
-    return _redact(text, secret_pattern(values), account_ids)
+def redact_secrets(
+    text: str,
+    values: Iterable[str],
+    account_ids: Iterable[str],
+    *,
+    extra_spans: Iterable[tuple[int, int]] = (),
+) -> str:
+    """text with *** for each stretch that holds one of values, an account id
+    given as an account key's value (see AccountMatcher), or one of
+    extra_spans: (start, end) offsets of characters in text, found in it as it
+    is here. All are found in the original text, and replaced in one pass."""
+    return _redact(text, secret_pattern(values), account_ids, extra_spans)
 
 
 def redact_account_ids(text: str, account_ids: Iterable[str]) -> str:

@@ -21,6 +21,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -46,6 +47,7 @@ from nginx_install.container import (
     sanitize_config,
 )
 from nginx_install.installers import ExternalPluginInstaller, GeoIP2Installer
+from nginx_install.sources import redact_text
 from nginx_install.utils import model_dump_yaml
 from nginx_install.workspace import collect_staged_inventory
 
@@ -247,20 +249,44 @@ record["own_process_group"] = os.getpgrp() != os.getpgid(os.getppid())
 with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
     log.write(json.dumps(record) + "\\n")
 command = argv[1] if len(argv) > 1 else ""
+
+
+def wait_for(path):
+    until = time.monotonic() + 10
+    while not os.path.exists(path) and time.monotonic() < until:
+        time.sleep(0.02)
+
+
+def noting_signals_in(name):
+    """Handlers that note each signal this command is sent in name, and exit on it."""
+    def noted(received, frame):
+        with open(state / name, "a", encoding="utf-8") as notes:
+            notes.write(signal.Signals(received).name + "\\n")
+        sys.exit(128 + received)
+
+    return noted
+
+
+if command == "start" and os.environ.get("FAKE_HOLD_ARG", "\\0") in argv:
+    # Run on until released, noting any signal this command is sent.
+    held = noting_signals_in("held-signalled")
+    signal.signal(signal.SIGINT, held)
+    signal.signal(signal.SIGTERM, held)
+    (state / "held").touch()
+    wait_for(state / "release")
 if command == os.environ.get("FAKE_SIGNAL_ON") and os.environ.get(
     "FAKE_SIGNAL_ARG", ""
 ) in " ".join(argv):
     # Signal nginx-install (as Ctrl-C or kill would), then wait to be sent
     # the signal in turn, noting each one that comes, and exit on it; or,
     # like a container's PID 1 behind "start -a", ignore it.
-    def signalled(received, frame):
-        with open(state / "signalled", "a", encoding="utf-8") as noted:
-            noted.write(signal.Signals(received).name + "\\n")
-        sys.exit(128 + received)
-
+    signalled = noting_signals_in("signalled")
     ignore = os.environ.get("FAKE_SIGNAL_IGNORED") == "1"
     signal.signal(signal.SIGINT, signal.SIG_IGN if ignore else signalled)
     signal.signal(signal.SIGTERM, signal.SIG_IGN if ignore else signalled)
+    if os.environ.get("FAKE_SIGNAL_AFTER"):  # until another command gets going
+        (state / "waiting").touch()
+        wait_for(os.environ["FAKE_SIGNAL_AFTER"])
     os.kill(os.getppid(), getattr(signal, "SIG" + os.environ.get("FAKE_SIGNAL", "INT")))
     wait = float(os.environ.get("FAKE_SIGNAL_WAIT", "10"))
     if os.environ.get("FAKE_SIGNAL_CHATTY") == "1":  # output all the while
@@ -299,6 +325,9 @@ if command == "cp":
 if command == "start":
     say("FAKE_START_STDOUT", sys.stdout)
     say("FAKE_START_STDERR", sys.stderr)
+    for line in range(int(os.environ.get("FAKE_START_LINES", "0"))):
+        print("line", line, flush=True)
+        time.sleep(0.005)
     sys.exit(2 if os.environ.get("FAKE_START_FAIL") == "1" else 0)
 if command == "rm":
     sys.exit(1 if os.environ.get("FAKE_RM_FAIL") == "1" else 0)
@@ -369,7 +398,8 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
         "FAKE_ENGINE_DOWN", "FAKE_BUILD_FAIL", "FAKE_BUILD_STDOUT", "FAKE_OS",
         "FAKE_START_FAIL", "FAKE_START_STDOUT", "FAKE_START_STDERR",
         "FAKE_SIGNAL_ON", "FAKE_SIGNAL_ARG", "FAKE_SIGNAL", "FAKE_SIGNAL_WAIT",
-        "FAKE_SIGNAL_IGNORED", "FAKE_SIGNAL_CHATTY",
+        "FAKE_SIGNAL_IGNORED", "FAKE_SIGNAL_CHATTY", "FAKE_SIGNAL_AFTER",
+        "FAKE_HOLD_ARG", "FAKE_START_LINES",
         "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -796,6 +826,87 @@ def test_rejected_logs_that_cannot_be_deleted_are_not_reported_deleted(
     assert LICENSE_KEY not in err
 
 
+def test_rejected_logs_are_reported_deleted_only_once_they_are_gone(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+    out = engine.out / "server.tar.gz"
+    logs = Path(f"{out}.logs")
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == logs:
+            # A file under it went missing as it was deleted: rmtree gave up
+            # with the rejected file still there.
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(logs / "x"))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    assert _build(engine, output=out, keep_failed_logs=True) == 1
+
+    assert (logs / "build.log").is_file()
+    err = capsys.readouterr().err
+    assert f"Could not delete {logs}" in err and "Deleted" not in err
+    assert LICENSE_KEY not in err
+
+
+def test_logs_left_by_an_interrupted_copy_are_reported_before_it_stops_the_build(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The copy sends SIGINT and is sent it in turn; the unchecked copy cannot
+    # be deleted. That must be said before KeyboardInterrupt goes on its way.
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setenv("FAKE_SIGNAL_ON", "cp")
+    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/generations/.")
+    out = engine.out / "server.tar.gz"
+    logs = Path(f"{out}.logs")
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == logs:
+            raise PermissionError(errno.EACCES, "Permission denied", str(logs / "unchecked.log"))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    with _handlers_from_before():
+        with pytest.raises(KeyboardInterrupt):
+            _build(engine, output=out, keep_failed_logs=True)
+
+    assert _signalled(engine) == ["SIGINT"]
+    assert os.path.isdir(logs)
+    err = capsys.readouterr().err
+    assert f"Could not delete {logs}" in err and "Permission denied" in err
+    assert "unchecked.log" not in err  # names under it were never checked
+    assert engine.commands()[-1] == "rm"
+
+
+def test_remove_tree_succeeds_only_once_the_directory_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "file").write_text("x")
+    st = tree.lstat()
+    made = (st.st_dev, st.st_ino)
+
+    def missing_child(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(tree / "x"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", missing_child)
+        assert container._remove_tree(tree, made) is not None
+    assert container._remove_tree(tmp_path / "never-made", made) is None
+    other = tmp_path / "other"
+    other.mkdir()
+    assert container._remove_tree(other, made) is not None  # not the directory made here
+    assert other.is_dir()
+    assert container._remove_tree(tree, made) is None
+    assert not os.path.lexists(tree)
+
+
 def test_attached_engine_output_is_redacted(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -907,6 +1018,74 @@ def test_value_over_the_account_key_hides_both_in_output_and_messages(
         assert value not in captured.out + captured.err
 
 
+def test_redactor_finds_url_credentials_in_the_original_text() -> None:
+    # Replaced first, the value "https" would hide the URL, and its password, from the URL check.
+    redactor = container._Redactor(["https", "abcd-1234"], [ACCOUNT_ID])
+    message = (
+        "fetching https://user:hunter2-pw@example.com/x.tar.gz?token=tok-99&ref=main "
+        f"with abcd-1234, AccountID {ACCOUNT_ID}"
+    )
+
+    assert redactor.text(message) == (
+        "fetching ***://***@example.com/x.tar.gz?token=***&ref=main with ***, AccountID ***"
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "get https://user:pw@example.com/a and http://TOKEN@example.com:8080/b/c@d",
+        "https://User:Pw@Example.com/a#frag",
+        "ssh://git:pw@example.com/r.git, git://u@example.com/r, ftp://a:b@example.com",
+        "https://u:p@h@example.com/x'quoted'",
+        "https://example.com/m.git#frag?token=not-a-query",
+        "no URL here, user:pw@example.com:path",
+    ],
+)
+def test_redactor_hides_the_url_user_parts_redact_text_hides(message: str) -> None:
+    assert container._Redactor([], []).text(message) == redact_text(message)
+
+
+def test_redactor_hides_url_credentials_in_place() -> None:
+    # redact_text rebuilds each URL; the redactor leaves all but the credentials as they were.
+    message = (
+        "https://example.com/m.git?Token=tok-99&ref=a%20b+c&password=pw&key=&auth"
+        "#token=frag, HTTPS://User:Pw@Example.com/x?API%5FKEY=k3"
+    )
+
+    assert container._Redactor([], []).text(message) == (
+        "https://example.com/m.git?Token=***&ref=a%20b+c&password=***&key=&auth"
+        "#token=frag, HTTPS://***@Example.com/x?API%5FKEY=***"
+    )
+
+
+_ENCODED_TOKEN_URL = "https://ghp%5Fexampletoken123:@github.com/x.tar.gz"
+_DECODED_TOKEN = "ghp_exampletoken123"
+
+
+def test_percent_encoded_url_token_is_hidden_in_output_and_messages(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    # A URL user part with an empty password is a token: refused in its
+    # decoded form, so it must be hidden in that form too.
+    cfg = _config()
+    geo = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geo.url = _ENCODED_TOKEN_URL
+    monkeypatch.setenv("FAKE_START_STDOUT", f"fetching with {_DECODED_TOKEN}\n")
+
+    assert _build(engine, config=cfg) == 0
+
+    # Quiet, the failed image build's output is shown in the error message.
+    monkeypatch.setenv("FAKE_BUILD_FAIL", "1")
+    monkeypatch.setenv("FAKE_BUILD_STDOUT", f"auth {_DECODED_TOKEN} failed\n")
+    assert _build(engine, config=cfg, output=engine.out / "other.tar.gz", quiet=True) == 1
+
+    captured = capfd.readouterr()
+    assert "fetching with ***\n" in captured.out
+    assert "auth *** failed" in captured.err
+    assert _DECODED_TOKEN not in captured.out + captured.err
+
+
 @_REMOVED_EXPLICITLY
 def test_interrupt_cleans_up(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch) -> None:
     _fail_start_with(monkeypatch, KeyboardInterrupt())
@@ -995,6 +1174,32 @@ def test_host_scan_refuses_only_refusal_grade_secrets(
 
     assert _beside(engine) == ([] if refused else ["server.tar.gz"])
     assert "longpassword" not in capsys.readouterr().err
+
+
+def test_staging_directory_is_reported_removed_only_once_it_is_gone(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A refused bundle is left in the staging directory for clean-up.
+    monkeypatch.setenv("FAKE_BUNDLE", str(_hostile_bundle(engine, LICENSE_KEY)))
+    real_rmtree = shutil.rmtree
+    stages: list[Path] = []
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path).name.startswith(".nginx-install-"):
+            stages.append(Path(path))
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    assert _build(engine, output=engine.out / "server.tar.gz") == 1
+
+    (stage,) = stages
+    assert (stage / "bundle.tar.gz").is_file()
+    err = capsys.readouterr().err
+    assert f"Could not remove the staging directory {stage}" in err
+    assert LICENSE_KEY not in err
+    assert engine.commands()[-1] == "rm"
 
 
 def test_invalid_bundle_from_the_container_is_refused(
@@ -1411,105 +1616,169 @@ def test_real_signal_while_the_bundle_is_checked_publishes_nothing(
     assert engine.commands()[-1] == "rm"
 
 
-def test_sigterm_wins_over_sigint() -> None:
+@pytest.mark.parametrize("first", ["INT", "TERM"])
+def test_the_first_signal_decides_the_exception(first: str) -> None:
+    then = "TERM" if first == "INT" else "INT"
     with _handlers_from_before():
         with pytest.raises((SystemExit, KeyboardInterrupt)) as excinfo:
             with container._Signals():
-                os.kill(os.getpid(), signal.SIGTERM)
-                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(os.getpid(), getattr(signal, f"SIG{first}"))
+                os.kill(os.getpid(), getattr(signal, f"SIG{then}"))
 
-    assert isinstance(excinfo.value, SystemExit) and excinfo.value.code == 143
+    if first == "TERM":
+        assert isinstance(excinfo.value, SystemExit) and excinfo.value.code == 143
+    else:
+        assert isinstance(excinfo.value, KeyboardInterrupt)
 
 
-def test_sigterm_handler_only_in_the_main_thread(
+@_REMOVED_EXPLICITLY
+def test_a_signal_during_cleanup_does_not_change_the_exception(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
-    seen: list[Any] = []
+    # SIGINT stops the build at start; SIGTERM then comes as it cleans up.
+    monkeypatch.setenv("FAKE_SIGNAL_ON", "start")
+    real_clean_up = container._clean_up
+
+    def clean_up(*args: Any, **kwargs: Any) -> bool:
+        os.kill(os.getpid(), signal.SIGTERM)
+        return real_clean_up(*args, **kwargs)
+
+    monkeypatch.setattr(container, "_clean_up", clean_up)
+
+    with _handlers_from_before():
+        with pytest.raises((SystemExit, KeyboardInterrupt)) as excinfo:
+            _build(engine, output=engine.out / "server.tar.gz")
+
+    assert isinstance(excinfo.value, KeyboardInterrupt)
+    assert _signalled(engine) == ["SIGINT"]
+    assert engine.commands()[-2:] == ["start", "rm"]
+    assert _beside(engine) == []
+    assert list(engine.scratch.iterdir()) == []
+
+
+def _wait_for(path: Path) -> None:
+    until = time.monotonic() + 10
+    while not path.exists() and time.monotonic() < until:
+        time.sleep(0.02)
+
+
+@_REMOVED_EXPLICITLY
+def test_concurrent_builds_keep_their_signals_apart(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build in the main thread and one in a worker thread, both at start.
+    SIGINT stops the main thread's build and is sent to its command alone:
+    the worker's build, whose command started last, carries on and succeeds."""
+    main_name, worker_name = "nginx-install-aaaaaaaa", "nginx-install-bbbbbbbb"
+
+    def token_hex(nbytes: int) -> str:
+        return ("aa" if threading.current_thread() is threading.main_thread() else "bb") * nbytes
+
+    monkeypatch.setattr(container, "secrets", SimpleNamespace(token_hex=token_hex))
+    # The main build's start waits until the worker's runs, then sends this
+    # process SIGINT and waits to be sent it in turn. The worker's start runs
+    # until released, noting any signal it is sent.
+    monkeypatch.setenv("FAKE_SIGNAL_ON", "start")
+    monkeypatch.setenv("FAKE_SIGNAL_ARG", main_name)
+    monkeypatch.setenv("FAKE_SIGNAL_AFTER", str(engine.state / "held"))
+    monkeypatch.setenv("FAKE_HOLD_ARG", worker_name)
     real_run = container._run
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if argv[1] == "start":
-            seen.append((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))
+        if argv[1] == "start" and worker_name in argv:
+            _wait_for(engine.state / "waiting")  # the main build's start is running
         return real_run(argv, **kwargs)
 
     monkeypatch.setattr(container, "_run", run)
     results: list[int] = []
-    thread = threading.Thread(target=lambda: results.append(_build(engine)))
-    thread.start()
-    thread.join()
-
-    assert results == [0]
-    assert seen == [before]
-    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
-
-
-@pytest.mark.parametrize("when", ["version", "start", "log_deletion"])
-def test_real_sigint_stops_a_container_build_under_asyncio_run(
-    engine: FakeEngine,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    when: str,
-) -> None:
-    """A real Ctrl-C under asyncio.run, which alone would only cancel the main
-    task, one this synchronous build never awaits. The engine sends SIGINT to
-    this process, then waits 10s to be sent it in turn; the build must pass it
-    on, stop, and clean up."""
-    out = engine.out / "server.tar.gz"
-    argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine)), "-o", str(out)]
-    if when == "log_deletion":
-        monkeypatch.setenv("FAKE_START_FAIL", "1")
-        monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
-        argv.append("--keep-failed-logs")
-        logs = Path(f"{out}.logs")
-        real_rmtree = shutil.rmtree
-
-        def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
-            if Path(path) == logs:
-                os.kill(os.getpid(), signal.SIGINT)  # as the rejected logs are deleted
-            real_rmtree(path, *args, **kwargs)
-
-        monkeypatch.setattr(shutil, "rmtree", rmtree)
-    else:
-        monkeypatch.setenv("FAKE_SIGNAL_ON", when)
-    before = signal.getsignal(signal.SIGINT)
-    started = time.monotonic()
-
-    with pytest.raises(KeyboardInterrupt):
-        asyncio.run(cli.main(argv))
-
-    assert time.monotonic() - started < 8
-    assert signal.getsignal(signal.SIGINT) is before
-    assert _signalled(engine) == ([] if when == "log_deletion" else ["SIGINT"])
-    assert engine.commands() == {
-        "version": ["version"],
-        "start": ["version", "build", "run", "create", "cp", "start", "rm"],
-        "log_deletion": ["version", "build", "run", "create", "cp", "start", "cp", "rm"],
-    }[when]
-    assert _beside(engine) == []  # nothing published, no staging, no rejected logs
-    assert LICENSE_KEY not in capsys.readouterr().err
-
-
-def test_sigint_during_publication_lets_it_finish(
-    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    out = engine.out / "server.tar.gz"
-    real_link = os.link
-
-    def link(src: Any, dst: Any, **kwargs: Any) -> None:
-        if Path(dst) == out:
-            os.kill(os.getpid(), signal.SIGINT)
-        real_link(src, dst, **kwargs)
-
-    monkeypatch.setattr(os, "link", link)
+    worker = threading.Thread(
+        target=lambda: results.append(_build(engine, output=engine.out / "worker.tar.gz")),
+        daemon=True,
+    )
 
     with _handlers_from_before():
-        with pytest.raises(KeyboardInterrupt):
-            _build(engine, output=out)
+        worker.start()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                _build(engine, output=engine.out / "main.tar.gz")
+        finally:
+            (engine.state / "release").touch()
+            worker.join(30)
 
-    assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
-    assert _beside(engine) == ["server.tar.gz"]
-    assert engine.commands()[-1] == "rm"
+    assert not worker.is_alive()
+    assert results == [0]
+    assert _signalled(engine) == ["SIGINT"]  # the main build's start
+    assert not (engine.state / "held-signalled").exists()  # never the worker's
+    assert _beside(engine) == ["worker.tar.gz"]
+    removed = sorted(argv[-1] for argv in engine.calls() if argv[1] == "rm")
+    assert removed == [main_name, worker_name]
+    assert list(engine.scratch.iterdir()) == []
+
+
+class _BlockedTerminal(io.TextIOBase):
+    """A terminal that blocks every write until released (10s at most). On
+    its first write it sends this process SIGINT, after delay seconds."""
+
+    def __init__(self, delay: float) -> None:
+        self.released = threading.Event()
+        self.written: list[str] = []
+        self.signalled_at: float | None = None
+        self._delay = delay
+
+    def write(self, text: str) -> int:
+        if not self.written:
+            threading.Timer(self._delay, self._signal).start()
+        self.written.append(text)
+        self.released.wait(10)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def _signal(self) -> None:
+        self.signalled_at = time.monotonic()
+        os.kill(os.getpid(), signal.SIGINT)
+
+
+@_REMOVED_EXPLICITLY
+@pytest.mark.parametrize(
+    "when", ["at_the_first_write", "once_the_output_has_ended", "once_the_queue_is_full"]
+)
+def test_a_blocked_terminal_does_not_hold_up_a_signal(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    """The terminal blocks on the first write of start's output. SIGINT comes
+    then; or once start has ended, while its output waits to be written; or
+    once the reader too is stuck, waiting for room to queue the output that
+    start goes on printing. It still stops the build at once, and nothing
+    more is written."""
+    if when != "once_the_queue_is_full":
+        monkeypatch.setenv("FAKE_START_STDOUT", "x" * 4096 + "\n")  # more than is held back
+        terminal = _BlockedTerminal(delay=0 if when == "at_the_first_write" else 1)
+    else:
+        monkeypatch.setenv("FAKE_START_LINES", "1000")  # one read every 5ms, for 5s
+        terminal = _BlockedTerminal(delay=1)
+    monkeypatch.setattr(sys, "stdout", terminal)  # quiet: only start writes to it
+    out = engine.out / "server.tar.gz"
+
+    try:
+        with _handlers_from_before():
+            with pytest.raises(KeyboardInterrupt):
+                _build(engine, output=out, quiet=True)
+        stopped = time.monotonic()
+        writers = [t for t in threading.enumerate() if t.name == "nginx-install-output"]
+    finally:
+        terminal.released.set()
+
+    assert terminal.signalled_at is not None
+    assert stopped - terminal.signalled_at < container._SIGNAL_GRACE_SECONDS
+    assert writers and all(t.daemon for t in writers)  # the one still blocked
+    for writer in writers:
+        writer.join(5)
+    assert len(terminal.written) == 1  # what was queued was dropped
+    assert engine.commands()[-2:] == ["start", "rm"]
+    assert _beside(engine) == []
+    assert list(engine.scratch.iterdir()) == []
 
 
 def _write_config(engine: FakeEngine) -> Path:

@@ -14,7 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 from typing import Literal
-from urllib.parse import parse_qsl, quote, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlencode, urlparse, urlunparse
 
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -319,6 +319,42 @@ def redact_url(url: str) -> str:
         query,
         parsed.fragment,
     ))
+
+
+def url_credential_spans(text: str) -> list[tuple[int, int]]:
+    """Where the credentials are in each URL in text, as redact_text finds
+    them, as (start, end) offsets: a URL's user part (all of its netloc before
+    the last "@"), and each non-empty value of a sensitive query parameter
+    (split, and its name decoded, as parse_qsl does). The text is not
+    changed, so these can be put together with other spans found in it.
+    """
+    spans: list[tuple[int, int]] = []
+    for match in _URL_IN_TEXT_RE.finditer(text):
+        url, base = match.group(0), match.start()
+        netloc = url.index("://") + 3
+        # As urlsplit: the netloc ends at the first "/", "?" or "#", the
+        # fragment starts at the first "#" after it, and a query at the first
+        # "?" before that.
+        netloc_end = min(
+            (at for at in (url.find(c, netloc) for c in "/?#") if at != -1), default=len(url)
+        )
+        user_end = url.rfind("@", netloc, netloc_end)
+        if user_end > netloc:
+            spans.append((base + netloc, base + user_end))
+        fragment = url.find("#", netloc_end)
+        stop = len(url) if fragment == -1 else fragment
+        query = url.find("?", netloc_end, stop)
+        if query == -1:
+            continue
+        pos = query + 1
+        while pos < stop:
+            end = url.find("&", pos, stop)
+            end = stop if end == -1 else end
+            name, equals, value = url[pos:end].partition("=")
+            if equals and value and unquote_plus(name).lower() in _SENSITIVE_QUERY_KEYS:
+                spans.append((base + pos + len(name) + 1, base + end))
+            pos = end + 1
+    return spans
 
 
 def extract_url_refusal_secrets(url: str) -> list[str]:

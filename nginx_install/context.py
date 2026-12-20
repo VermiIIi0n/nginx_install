@@ -86,13 +86,17 @@ def env_secrets() -> set[str]:
 
 
 def withheld_secrets(cfg: Config) -> set[str]:
-    """Values that never leave this machine: the config's secrets and the MaxMind key.
+    """Values that never leave this machine, which output and messages redact:
+    the config's secrets, the MaxMind key, and every refusal secret.
 
-    pack, and a container build on the host, refuse a bundle holding one, and
-    messages redact them. The MaxMind account id is left out: a short number
+    The refusal secrets are added here, the one place this set is made, so
+    that a value that refuses a bundle is always hidden in output too, in the
+    same form (a token is refused as written and percent-decoded, say).
+    pack, and a container build on the host, refuse a bundle for the
+    refusal secrets alone. The MaxMind account id is left out: a short number
     would match unrelated bytes.
     """
-    return config_secrets(cfg) | env_secrets()
+    return config_secrets(cfg) | env_secrets() | refusal_secrets(cfg)
 
 
 # Shorter values are left out of refusal_secrets: they match by chance.
@@ -107,7 +111,8 @@ def refusal_secrets(cfg: Config) -> set[str]:
     query values in the proxy and installer URLs, each of at least 8
     characters. User names that come with a password, and shorter values, are
     left out: they are often ordinary words that a build may hold by chance.
-    Output and messages are still redacted with withheld_secrets.
+    Output and messages are redacted with withheld_secrets, which holds
+    all of these.
     """
     found: set[str] = set()
     for url in [cfg.network.proxy, *(getattr(inst, "url", None) for inst in cfg.installers)]:

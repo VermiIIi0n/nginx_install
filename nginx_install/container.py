@@ -12,6 +12,7 @@ import errno
 from importlib import metadata
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import selectors
@@ -51,7 +52,7 @@ from .context import account_ids, refusal_secrets, withheld_secrets
 from .installers import ExternalPluginInstaller, GeoIP2Installer
 from .installers.base import is_builtin_module
 from .installers.core import BUILD_APT_PACKAGES
-from .sources import redact_text
+from .sources import url_credential_spans
 from .utils import write_private_yaml
 
 BUILDER_PACKAGES: tuple[str, ...] = (
@@ -263,6 +264,8 @@ _READ_SIZE = 1 << 16
 # _Signals).
 _POLL_SECONDS = 0.1
 _SIGNAL_GRACE_SECONDS = 2.0
+# Reads of engine output that may wait for a slow terminal (see _Output).
+_QUEUED_READS = 16
 
 
 class _StepFailed(Exception):
@@ -271,9 +274,10 @@ class _StepFailed(Exception):
 
 class _Redactor:
     """Replaces this machine's secrets, and an account id given as an account
-    key's value (see AccountMatcher), with ***: in messages, and in engine
-    output as it streams (see writer). Both are found in the original text,
-    so that neither can hide the other."""
+    key's value (see AccountMatcher), with ***: in messages (where
+    credentials in URLs are hidden too), and in engine output as it streams
+    (see writer). All are found in the original text, so that none can hide
+    another."""
 
     def __init__(self, secrets: Iterable[str], account_ids: Iterable[str]) -> None:
         self._secrets = sorted({value for value in secrets if value}, key=len, reverse=True)
@@ -283,8 +287,12 @@ class _Redactor:
         self.holdback = max((len(value.encode("utf-8")) for value in self._secrets), default=0)
 
     def text(self, message: str) -> str:
-        # Then any other credentials in URLs.
-        return redact_text(redact_secrets(message, self._secrets, self.account_ids))
+        """message with *** for each secret, account id and credential in a
+        URL (as redact_text finds them), all found in the original message,
+        so that none can hide another, and replaced in one pass."""
+        return redact_secrets(
+            message, self._secrets, self.account_ids, extra_spans=url_credential_spans(message)
+        )
 
     def writer(self, sink: TextIO) -> _RedactingWriter:
         return _RedactingWriter(self, sink)
@@ -365,26 +373,26 @@ def _engine_env() -> dict[str, str]:
 def _run(
     argv: list[str],
     *,
+    signals: _Signals | None,
     capture: bool = False,
     redactor: _Redactor | None = None,
-    interruptible: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Run one engine command with stdin closed and without the MaxMind
     credentials in its environment. capture keeps its output; a redactor
     passes it on to this process's stdout and stderr with this machine's
-    secrets replaced; with neither, it goes straight to the terminal.
+    secrets replaced (see _forward); with neither, it goes straight to the
+    terminal.
 
-    While a build's signal handlers are set (see _Signals), the command is
-    sent each signal that comes as it runs, and a signal that has come is
-    raised before it starts, as soon as it exits, and, while it runs, after
-    each read of its output, or once it has had _SIGNAL_GRACE_SECONDS to
-    exit; a command still running then is killed. With interruptible false
-    (clean-up), it is neither sent a signal nor cut short by one, and runs in
-    a process group of its own, which a Ctrl-C typed at the terminal does not
+    signals is the build's own (see _Signals). The command is sent each
+    signal that comes to it as it runs, and a signal that has come is raised
+    before it starts, as soon as it exits, and, while it runs, after each
+    read of its output, or once it has had _SIGNAL_GRACE_SECONDS to exit; a
+    command still running then is killed. With signals None (clean-up's
+    rm), it is neither sent a signal nor cut short by one, and runs in a
+    process group of its own, which a Ctrl-C typed at the terminal does not
     reach either.
     """
-    signals = _active_signals if interruptible else None
-    group = None if interruptible else 0
+    group = None if signals is not None else 0
     if signals is not None:
         signals.check()
     result: subprocess.CompletedProcess[str]
@@ -460,39 +468,129 @@ def _wait(proc: subprocess.Popen[bytes], signals: _Signals | None) -> int:
             signals.overdue()
 
 
+class _Output:
+    """Writes engine output in a daemon thread of its own, so that a terminal
+    that is slow, or blocked, never holds up the reads or a signal (see
+    _forward). Once a signal has come, what is still queued is dropped, and
+    nothing more is written."""
+
+    def __init__(self, signals: _Signals | None) -> None:
+        self._signals = signals
+        self._queue: queue.Queue[tuple[_RedactingWriter, bytes] | None] = queue.Queue(
+            _QUEUED_READS
+        )
+        self._error: Exception | None = None
+        self._stopped = False
+        self._thread = threading.Thread(
+            target=self._write_all, name="nginx-install-output", daemon=True
+        )
+        self._thread.start()
+
+    def put(self, writer: _RedactingWriter, data: bytes) -> None:
+        """Queue data for writer (b"" for the end of its stream), waiting for
+        room; a signal that comes meanwhile is raised."""
+        self._put((writer, data))
+
+    def finish(self) -> None:
+        """Wait until all that was queued is written, raising a signal that
+        comes meanwhile, or what writing it raised."""
+        self._put(None)
+        while self._thread.is_alive():
+            self._check()
+            self._thread.join(_POLL_SECONDS)
+        self._check()
+
+    def stop(self) -> None:
+        """Write nothing more. The thread ends once it is free to: a write to
+        a blocked terminal may hold it for good, but it is a daemon."""
+        self._stopped = True
+
+    def _put(self, item: tuple[_RedactingWriter, bytes] | None) -> None:
+        while True:
+            self._check()
+            try:
+                self._queue.put(item, timeout=_POLL_SECONDS)
+                return
+            except queue.Full:
+                pass
+
+    def _check(self) -> None:
+        if self._signals is not None:
+            self._signals.check()
+        if self._error is not None:
+            raise self._error
+
+    def _dropping(self) -> bool:
+        signalled = self._signals is not None and self._signals.pending is not None
+        return signalled or self._stopped or self._error is not None
+
+    def _write_all(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=_POLL_SECONDS)
+            except queue.Empty:
+                if self._stopped:
+                    return
+                continue
+            if item is None:
+                return
+            if self._dropping():
+                continue
+            writer, data = item
+            try:
+                if data:
+                    writer.feed(data)
+                else:
+                    writer.close()
+            except Exception as exc:  # raised by the reading thread instead
+                self._error = exc
+
+
 def _forward(
     proc: subprocess.Popen[bytes], redactor: _Redactor, signals: _Signals | None
 ) -> None:
-    """Pass proc's stdout and stderr on through redactor until both close."""
+    """Pass proc's stdout and stderr on through redactor until both close.
+
+    A thread of its own does the writing (see _Output), so a signal is
+    raised right after each read, and while the output waits for a slow or
+    blocked terminal, never later; the output still to come is dropped.
+    """
     assert proc.stdout is not None and proc.stderr is not None
     writers = {
         proc.stdout.fileno(): redactor.writer(sys.stdout),
         proc.stderr.fileno(): redactor.writer(sys.stderr),
     }
-    with selectors.DefaultSelector() as selector:
-        for fd in writers:
-            selector.register(fd, selectors.EVENT_READ)
-        while selector.get_map():
-            ready = selector.select(_POLL_SECONDS)
-            for key, _ in ready:
-                data = os.read(key.fd, _READ_SIZE)
-                if data:
-                    writers[key.fd].feed(data)
-                else:
-                    selector.unregister(key.fd)
-                    writers[key.fd].close()
-                if signals is not None:
-                    signals.check()
-            if signals is not None and not ready:
-                signals.overdue()
+    output = _Output(signals)
+    try:
+        with selectors.DefaultSelector() as selector:
+            for fd in writers:
+                selector.register(fd, selectors.EVENT_READ)
+            while selector.get_map():
+                ready = selector.select(_POLL_SECONDS)
+                for key, _ in ready:
+                    data = os.read(key.fd, _READ_SIZE)
+                    if signals is not None:
+                        signals.check()
+                    if not data:
+                        selector.unregister(key.fd)
+                    output.put(writers[key.fd], data)
+                if signals is not None and not ready:
+                    signals.overdue()
+        output.finish()
+    finally:
+        output.stop()
 
 
 def _step(
-    argv: list[str], what: str, *, redactor: _Redactor | None = None
+    argv: list[str],
+    what: str,
+    *,
+    signals: _Signals | None,
+    redactor: _Redactor | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run an engine command that must succeed. Its output is captured, and
     shown with an error, or passed on as it comes through redactor."""
-    proc = _run(argv, capture=redactor is None, redactor=redactor)
+    proc = _run(argv, signals=signals, capture=redactor is None, redactor=redactor)
     if proc.returncode != 0:
         output = "\n".join(s.strip() for s in (proc.stdout, proc.stderr) if s and s.strip())
         raise _StepFailed(
@@ -501,9 +599,9 @@ def _step(
     return proc
 
 
-def _engine_is_running(engine: str) -> bool:
+def _engine_is_running(engine: str, signals: _Signals) -> bool:
     try:
-        return _run([engine, "version"], capture=True).returncode == 0
+        return _run([engine, "version"], signals=signals, capture=True).returncode == 0
     except OSError:  # not installed
         return False
 
@@ -524,10 +622,13 @@ def _output_refusal(out: Path, beside: Sequence[Path]) -> str | None:
     return None
 
 
-def _check_image_os(engine: str, options: Sequence[str], tag: str, image: str) -> None:
+def _check_image_os(
+    engine: str, options: Sequence[str], tag: str, image: str, signals: _Signals
+) -> None:
     proc = _step(
         [engine, "run", "--rm", *options, "--entrypoint", "cat", tag, "/etc/os-release"],
         f"Reading /etc/os-release from {image}",
+        signals=signals,
     )
     osr = parse_os_release(proc.stdout)
     found = (osr.get("ID", ""), osr.get("VERSION_ID", ""))
@@ -552,69 +653,112 @@ def _build_command(jobs: int | None, quiet: bool) -> list[str]:
     return ["sh", "-c", " && ".join(shlex.join(cmd) for cmd in (build, pack))]
 
 
+def _identity(path: Path) -> tuple[int, int]:
+    """path's (st_dev, st_ino), by which a file made here is known again."""
+    st = os.lstat(path)
+    return (st.st_dev, st.st_ino)
+
+
 def _same_file(path: Path, made: tuple[int, int] | None) -> bool:
-    """Whether path is still the file or directory made here, as (st_dev, st_ino)."""
+    """Whether path is still the file or directory made here (see _identity)."""
     if made is None:
         return False
     try:
-        st = os.lstat(path)
+        return _identity(path) == made
     except FileNotFoundError:
         return False
-    return (st.st_dev, st.st_ino) == made
 
 
 def _remove_tree(path: Path, made: tuple[int, int] | None) -> str | None:
-    """Remove path if it is still the directory made here; why not, if that
-    failed. Without its identity (made None), only an empty directory goes."""
+    """Remove path if it is still the directory made here (see _identity);
+    without made, only if it is empty. None once os.lstat finds it gone,
+    else why it is still there: never the name of a file in it, which may
+    not have been checked for secrets."""
+    problem: str | None = None
     try:
         if made is None:
             os.rmdir(path)
         elif _same_file(path, made):
             shutil.rmtree(path)
-    except FileNotFoundError:
-        pass
     except OSError as exc:
-        return str(exc)
-    return None
+        problem = exc.strerror or type(exc).__name__
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return exc.strerror or type(exc).__name__
+    if problem is not None:
+        return problem
+    if made is not None and not _same_file(path, made):
+        return "another file has taken its place, and was left alone"
+    return "it is still there"
 
 
 def _keep_failed_logs(
-    engine: str, name: str, logs: Path, scan: Callable[[Path], None]
-) -> str:
+    engine: str,
+    name: str,
+    logs: Path,
+    scan: Callable[[Path], None],
+    signals: _Signals,
+    warn: Callable[[str], None],
+) -> None:
     """Copy a failed build's generations out into logs, a directory made here
-    for them, and keep them only if scan passes; returns what happened.
+    for them, keep them only if scan passes, and say what happened by warn.
 
-    Their removal is armed before the directory is made, and runs on every
-    other way out, an exception included: whatever was made is removed,
-    even if it is still empty. A rejection is reported only once it is gone.
+    Once the directory is made, it is removed on every other way out, an
+    exception included, even if it is still empty. A rejection is reported
+    only once the copy is gone. A copy that could not be deleted is always
+    reported, and before any exception (an interruption, say) goes on.
     """
+    try:
+        os.mkdir(logs, 0o700)
+    except FileExistsError:
+        warn(f"Not copying the build files: {logs} already exists")
+        return
+    except OSError as exc:
+        warn(f"Could not copy the build files out of the container: {exc}")
+        return
     made: tuple[int, int] | None = None
-    created = kept = rejected = False
+    kept = rejected = False
+    outcome: str | None = None  # set on every way out but an exception
     failure: str | None = None
     try:
-        try:
-            os.mkdir(logs, 0o700)
-        except FileExistsError:
-            return f"Not copying the build files: {logs} already exists"
-        created = True
-        st = os.lstat(logs)
-        made = (st.st_dev, st.st_ino)
-        proc = _run([engine, "cp", f"{name}:{WORK}/generations/.", str(logs)], capture=True)
+        made = _identity(logs)
+        proc = _run(
+            [engine, "cp", f"{name}:{WORK}/generations/.", str(logs)],
+            signals=signals,
+            capture=True,
+        )
         if proc.returncode == 0:
             scan(logs)
             kept = True
-            return f"Copied the build files to {logs}"
-        problem = f"Could not copy the build files out of the container: {proc.stderr.strip()}"
+            outcome = f"Copied the build files to {logs}"
+        else:
+            outcome = (
+                f"Could not copy the build files out of the container: {proc.stderr.strip()}"
+            )
     except BundleError as exc:  # the scan found a secret
-        problem, rejected = str(exc), True
+        outcome, rejected = str(exc), True
     except OSError as exc:
-        problem = f"Could not copy the build files out of the container: {exc}"
+        outcome = f"Could not copy the build files out of the container: {exc}"
     finally:
-        if created and not kept:
+        if not kept:
             failure = _remove_tree(logs, made)  # never leave an unchecked copy
+            if failure is not None and outcome is None:
+                # An exception is on its way out: report this first.
+                warn(
+                    f"Could not delete {logs}, which holds build files not checked "
+                    f"for secrets: {failure}"
+                )
+    if outcome is None:  # not reached: only an exception leaves it unset
+        return
     if failure is not None:
-        return f"{problem}. Could not delete {logs}: {failure}"
-    return f"{problem}. Deleted the copied build files." if rejected else problem
+        warn(f"{outcome}. Could not delete {logs}: {failure}")
+    elif rejected:
+        warn(f"{outcome}. Deleted the copied build files.")
+    else:
+        warn(outcome)
 
 
 def _accept_bundle(
@@ -656,12 +800,14 @@ def _clean_up(
     engine: str,
     tmp: tempfile.TemporaryDirectory[str] | None,
     stage: Path | None,
+    stage_made: tuple[int, int] | None,
     container: str | None,
     warn: Callable[[str], None],
 ) -> bool:
-    """Remove the temp directory, the staging directory beside the output, and
-    the container; True when all are gone. The container is removed even if
-    removing the directories fails, and a signal cuts none of it short."""
+    """Remove the temp directory, the staging directory beside the output
+    (stage_made: its identity, see _remove_tree), and the container; True
+    when all are gone. The container is removed even if removing the
+    directories fails, and a signal cuts none of it short."""
     ok = True
     try:
         if tmp is not None:
@@ -671,18 +817,15 @@ def _clean_up(
                 warn(f"Could not remove the temporary directory {tmp.name}: {exc}")
                 ok = False
         if stage is not None:
-            try:
-                shutil.rmtree(stage)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                warn(f"Could not remove the staging directory {stage}: {exc}")
+            failure = _remove_tree(stage, stage_made)
+            if failure is not None:
+                warn(f"Could not remove the staging directory {stage}: {failure}")
                 ok = False
     finally:
         if container is not None:
             try:
                 removed = (
-                    _run([engine, "rm", "-f", container], capture=True, interruptible=False)
+                    _run([engine, "rm", "-f", container], signals=None, capture=True)
                     .returncode
                     == 0
                 )
@@ -730,35 +873,38 @@ def _signal_exception(signum: int) -> BaseException:
 
 
 class _Signals:
-    """How a container build stops on SIGINT or SIGTERM, in the main thread.
+    """How one container build stops on SIGINT or SIGTERM.
 
-    The handlers never raise: each signal is noted, and sent on to the engine
-    command running at the time, if any (child; see _run). The build stops
-    only where check() or overdue() is called, which raise KeyboardInterrupt
-    for SIGINT and SystemExit(143) for SIGTERM (which wins over SIGINT):
-    around each engine command and as it runs (see _run), before publishing,
-    and on the way out, once the build has cleaned up. So clean-up, the
-    removal of rejected files and publication always run whole, by the
-    code's own try and finally. (Under asyncio.run, a first Ctrl-C would
-    otherwise only cancel the main task, which this synchronous build never
-    awaits.)
+    Each run_container_build makes its own and passes it to every engine
+    command it runs (see _run): nothing about it is shared, so no build can
+    touch another's. In the main thread, its handlers are set for the build.
+    They never raise: each signal is sent on to the build's engine command
+    running at the time, if any (child), and the first one is noted.
 
-    In any other thread no handler is set. The previous handlers are always
-    restored.
+    The first signal decides how the build stops: KeyboardInterrupt for
+    SIGINT, SystemExit(143) for SIGTERM. A later one is sent on all the
+    same, but changes nothing. The build stops only where check() or
+    overdue() is called: around each engine command and as it runs (see
+    _run), before publishing, and on the way out, once the build has cleaned
+    up. So clean-up, the removal of rejected files and publication always
+    run whole, by the code's own try and finally; once publication has
+    begun, the published bundle stays. (Under asyncio.run, a first Ctrl-C
+    would otherwise only cancel the main task, which this synchronous build
+    never awaits.)
+
+    In any other thread no handler is set, and no signal ever comes to the
+    build's _Signals. The previous handlers are always restored.
     """
 
     _SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
     def __init__(self) -> None:
-        self.pending: int | None = None
+        self.pending: int | None = None  # the first signal that came
         self.child: subprocess.Popen[Any] | None = None
-        self._since: float | None = None  # when the first signal came
+        self._since: float | None = None  # when it came
         self._previous: dict[int, Any] = {}
-        self._outer: _Signals | None = None
-        self._set = False
 
     def __enter__(self) -> _Signals:
-        global _active_signals
         if threading.current_thread() is threading.main_thread():
             try:
                 for signum in self._SIGNALS:
@@ -766,8 +912,6 @@ class _Signals:
             except BaseException:
                 self._restore()
                 raise
-            self._set = True
-            self._outer, _active_signals = _active_signals, self
         return self
 
     def __exit__(
@@ -776,10 +920,7 @@ class _Signals:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        global _active_signals
-        if self._set:
-            _active_signals = self._outer
-            self._restore()
+        self._restore()
         if exc_type is None:
             self.check()
 
@@ -803,20 +944,16 @@ class _Signals:
                 pass
 
     def _restore(self) -> None:
-        for signum, previous in self._previous.items():
+        previous, self._previous = self._previous, {}
+        for signum, handler in previous.items():
             # None: the previous handler was not set from Python.
-            signal.signal(signum, signal.SIG_DFL if previous is None else previous)
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
 
     def _handle(self, signum: int, frame: FrameType | None) -> None:
-        if self.pending != signal.SIGTERM:
+        if self.pending is None:  # the first signal decides
             self.pending = signum
-        if self._since is None:
             self._since = time.monotonic()
         self.send(signum)
-
-
-# The build's _Signals while its handlers are set, for _run.
-_active_signals: _Signals | None = None
 
 
 def run_container_build(
@@ -843,9 +980,11 @@ def run_container_build(
     the output's name, which never replaces a file. On every path the temp
     directory, the staging directory and the container are removed. SIGINT
     and SIGTERM are sent on to the engine command running, and stop the
-    build once it is safe to (see _Signals): SIGTERM then exits with status
-    143, and SIGINT raises KeyboardInterrupt. output defaults to
-    "<config stem>-<UTC time>.tar.gz" in the current directory.
+    build once it is safe to (see _Signals). The first one decides how:
+    SIGTERM exits with status 143, and SIGINT raises KeyboardInterrupt. A
+    signal that comes once publication has begun leaves the bundle published.
+    output defaults to "<config stem>-<UTC time>.tar.gz" in the current
+    directory.
     """
     withheld = sorted(withheld_secrets(config))  # redacted from all output
     refused = sorted(refusal_secrets(config))  # refuses a bundle or kept logs
@@ -882,11 +1021,12 @@ def run_container_build(
     name = f"nginx-install-{secrets.token_hex(4)}"
     tmp: tempfile.TemporaryDirectory[str] | None = None
     stage: Path | None = None
+    stage_made: tuple[int, int] | None = None
     created: str | None = None  # the container to remove, once one may exist
     published: tuple[dict[str, Any], int] | None = None
     cleaned = False
     with _Signals() as signals:
-        if not _engine_is_running(engine):
+        if not _engine_is_running(engine, signals):
             hint = _START_HINTS.get(engine, _START_HINTS["docker"])
             warn(f"{engine} is not running or not installed ({hint})")
             return 1
@@ -898,9 +1038,10 @@ def run_container_build(
             _step(
                 [engine, "build", *options, "-t", tag, str(context)],
                 f"Building the builder image from {image}",
+                signals=signals,
                 redactor=None if quiet else redactor,
             )
-            _check_image_os(engine, options, tag, image)
+            _check_image_os(engine, options, tag, image, signals)
             config_copy = Path(tmp.name) / "config.yaml"
             write_private_yaml(config_copy, sanitize_config(config))
             # No TTY: the output is piped through the redactor, and a TTY
@@ -908,28 +1049,39 @@ def run_container_build(
             create = [engine, "create", "--name", name, *options, tag]
             created = name  # a create cut short may still leave a container
             try:
-                _step([*create, *_build_command(jobs, quiet)], "Creating the build container")
+                _step(
+                    [*create, *_build_command(jobs, quiet)],
+                    "Creating the build container",
+                    signals=signals,
+                )
             except _StepFailed:
                 created = None
                 raise
             _step(
                 [engine, "cp", str(config_copy), f"{name}:{CONFIG_IN}"],
                 "Copying the config into the container",
+                signals=signals,
             )
             tmp.cleanup()  # the config copy now exists only in the container
-            status = _run([engine, "start", "-a", name], redactor=redactor).returncode
+            status = _run(
+                [engine, "start", "-a", name], signals=signals, redactor=redactor
+            ).returncode
             if status != 0:
                 if keep_failed_logs:
-                    warn(_keep_failed_logs(engine, name, logs, scan_logs))
+                    _keep_failed_logs(engine, name, logs, scan_logs, signals, warn)
                 raise _StepFailed(f"The build in the container failed (exit status {status})")
             stage = Path(tempfile.mkdtemp(prefix=".nginx-install-", dir=out.parent))
+            stage_made = _identity(stage)
             staged = stage / "bundle.tar.gz"
             _step(
                 [engine, "cp", f"{name}:{_BUNDLE_IN}", str(staged)],
                 "Copying the bundle out of the container",
+                signals=signals,
             )
             meta, size = _accept_bundle(staged, refused, accounts)
-            signals.check()  # nothing is published once a signal has come
+            # No publication begins once a signal has come; one that comes
+            # as it runs lets it finish, and the bundle stays.
+            signals.check()
             _publish(staged, out)
             published = (meta, size)
         except _StepFailed as exc:
@@ -937,7 +1089,7 @@ def run_container_build(
         except (BundleError, ValueError, OSError) as exc:
             warn(f"An error occurred: {exc}")
         finally:
-            cleaned = _clean_up(engine, tmp, stage, created, warn)
+            cleaned = _clean_up(engine, tmp, stage, stage_made, created, warn)
     if published is None:
         return 1
     tell(_summary(out, *published, config_path))

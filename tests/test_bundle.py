@@ -1752,6 +1752,35 @@ def test_refusal_secrets_take_a_url_token_but_not_a_user_name_with_a_password(
     assert context.refusal_secrets(cfg) == refused
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        f"https://{_URL_TOKEN}@github.com/x.tar.gz",
+        "https://ghp%5Fexampletoken123:@github.com/x.tar.gz",  # encoded, empty password
+        "https://tok%2Ben-abcdef@example.com/m.git",
+        "https://long-user-name:pw%2BKd7mR2x@example.com/m.git",
+        "https://example.com/m.git?token=query%2Btoken-99",
+        "git:long-password-1@example.com:repo.git",
+    ],
+)
+def test_every_refusal_secret_is_hidden_in_output(
+    monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    """Output is redacted with withheld_secrets: it must hold every value
+    that refuses a bundle, in the same form."""
+    monkeypatch.setenv("MAXMIND_KEY", "env-key-1234")
+    cfg = Config()
+    cfg.network.proxy = url
+    geoip2 = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geoip2.url = url
+    geoip2.license_key = "license-key-0001"
+
+    refusal = context.refusal_secrets(cfg)
+
+    assert len(refusal) > 2
+    assert refusal <= context.withheld_secrets(cfg)
+
+
 @pytest.mark.parametrize("dry", [False, True])
 @pytest.mark.parametrize("content", ["truncated", "not_a_bundle"])
 async def test_install_from_truncated_bundle_fails_before_host_change(
