@@ -379,8 +379,9 @@ class NginxInstaller(BuiltinInstaller):
         else:
             for opt in self.configure_opts:
                 for prefix in _MARCH_CHECKED_OPTS:
-                    if opt.startswith(prefix) and march_from_opts(
-                        [opt.removeprefix(prefix)]
+                    if (
+                        opt.startswith(prefix)
+                        and march_from_opts([opt.removeprefix(prefix)]) is not None
                     ):
                         where = prefix.removesuffix("=")
                         break
@@ -393,17 +394,26 @@ class NginxInstaller(BuiltinInstaller):
             )
         return self
 
+    def _ordered_cc_parts(self) -> list[str]:
+        """Compiler option parts in emitted order: configure_opts, then cc_opts."""
+        parts: list[str] = []
+        for opt in self.configure_opts:
+            if opt.startswith("--with-cc-opt="):
+                val = normalize_cc_opt(opt.removeprefix("--with-cc-opt=").strip())
+                if val:
+                    parts.append(val)
+        for copt in self.cc_opts:
+            cleaned = normalize_cc_opt(copt.strip())
+            if cleaned:
+                parts.append(cleaned)
+        return parts
+
     @property
     def effective_target_cpu(self) -> str:
         if self.target_cpu:
             return self.target_cpu
-        opts = list(self.cc_opts)
-        opts.extend(
-            o.removeprefix("--with-cc-opt=")
-            for o in self.configure_opts
-            if o.startswith("--with-cc-opt=")
-        )
-        return march_from_opts(opts) or "native"
+        found = march_from_opts(self._ordered_cc_parts())
+        return found if found is not None else "native"
 
     @field_validator("user", "group")
     @classmethod
@@ -458,7 +468,7 @@ class NginxInstaller(BuiltinInstaller):
     @property
     def build_options(self) -> list[str]:
         ret: list[str] = []
-        cc_parts: list[str] = []
+        cc_parts = self._ordered_cc_parts()
         ld_parts: list[str] = []
 
         # Derive omitted HTTP temp paths from cache_path.
@@ -468,20 +478,14 @@ class NginxInstaller(BuiltinInstaller):
 
         for opt in self.configure_opts:
             if opt.startswith("--with-cc-opt="):
-                val = normalize_cc_opt(opt.removeprefix("--with-cc-opt=").strip())
-                if val:
-                    cc_parts.append(val)
-            elif opt.startswith("--with-ld-opt="):
+                continue
+            if opt.startswith("--with-ld-opt="):
                 val = opt.removeprefix("--with-ld-opt=").strip()
                 if val:
                     ld_parts.append(val)
             else:
                 ret.append(opt)
 
-        for copt in self.cc_opts:
-            cleaned = normalize_cc_opt(copt.strip())
-            if cleaned:
-                cc_parts.append(cleaned)
         for lopt in self.ld_opts:
             cleaned = lopt.strip()
             if cleaned:
@@ -490,13 +494,13 @@ class NginxInstaller(BuiltinInstaller):
         if march_from_opts(cc_parts) is None:
             cc_parts.append(f"-march={self.effective_target_cpu}")
 
-        if any(p.startswith("-flto") for p in cc_parts + ld_parts):
-            if not any(p.startswith("-march=") for p in ld_parts):
+        cc_tokens = [t for p in cc_parts for t in p.split()]
+        ld_tokens = [t for p in ld_parts for t in p.split()]
+        if any(t.startswith("-flto") for t in cc_tokens + ld_tokens):
+            if not any(t.startswith("-march=") for t in ld_tokens):
                 ld_parts.append(f"-march={self.effective_target_cpu}")
-            if not any(p.startswith("-O") for p in ld_parts):
-                o_tokens = [
-                    t for p in cc_parts for t in p.split() if t.startswith("-O")
-                ]
+            if not any(t.startswith("-O") for t in ld_tokens):
+                o_tokens = [t for t in cc_tokens if t.startswith("-O")]
                 if o_tokens:
                     ld_parts.append(o_tokens[-1])
 

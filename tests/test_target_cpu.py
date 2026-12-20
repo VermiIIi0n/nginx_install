@@ -48,8 +48,38 @@ def test_empty_target_cpu_is_unset() -> None:
     {"configure_opts": ["--with-openssl-opt=-march=ivybridge"]},
 ])
 def test_target_cpu_conflicts_with_march_elsewhere(where: dict) -> None:
-    with pytest.raises(ValidationError, match="target_cpu"):
+    name = next(iter(where["configure_opts"][0].split("=")[:1])) if "configure_opts" in where else "cc_opts"
+    with pytest.raises(ValidationError, match="target_cpu") as exc:
         NginxInstaller(target_cpu="skylake-avx512", **where)
+    assert name in str(exc.value)
+
+
+@pytest.mark.parametrize("opt", ["--with-cc-opt=-march=", "--with-zlib-opt=-march=",
+                                 "--with-openssl-opt=-march="])
+def test_empty_march_token_conflicts(opt: str) -> None:
+    with pytest.raises(ValidationError, match="target_cpu"):
+        NginxInstaller(target_cpu="ivybridge", configure_opts=[opt])
+    with pytest.raises(ValidationError, match="target_cpu"):
+        NginxInstaller(target_cpu="ivybridge", cc_opts=["-march="])
+
+
+def test_effective_target_matches_emitted_order() -> None:
+    core = NginxInstaller(cc_opts=["-march=native", "-flto"],
+                          configure_opts=["--with-cc-opt=-march=x86-64-v2"])
+    assert _cc(core).index("-march=x86-64-v2") < _cc(core).index("-march=native")
+    assert core.effective_target_cpu == "native"
+    assert "-march=native" in _ld(core)
+
+
+def test_grouped_tokens_are_inspected_individually() -> None:
+    core = NginxInstaller(cc_opts=["-O3 -flto=auto"])
+    ld = _ld(core)
+    assert "-march=native" in ld and "-O3" in ld
+    core2 = NginxInstaller(configure_opts=["--with-ld-opt=-flto -march=x86-64-v2 -O2"],
+                           cc_opts=["-O3"])
+    ld2 = _ld(core2)
+    assert [t for t in ld2 if t.startswith("-march=")] == ["-march=x86-64-v2"]
+    assert [t for t in ld2 if t.startswith("-O")] == ["-O2"]
 
 
 @pytest.mark.parametrize("bad", ["sky lake", "-march=x", "a;b", "x$(id)"])
