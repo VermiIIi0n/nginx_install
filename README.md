@@ -111,7 +111,9 @@ Currently only partial support for cross-compiling. If your target system matche
 
 **Set `core.target_cpu` in `config.yaml` if you are installing on systems with different CPUs**
 
-By default the build targets the machine it runs on (`-march=native`), which may not run on other systems. When building for another server, set `core.target_cpu` to that server's CPU. Find it by running `gcc -march=native -Q --help=target | grep march` on the server. For a portable x86 build, use `x86-64-v2`. The value is applied to nginx, bundled zlib and bundled OpenSSL, and is recorded in the build fingerprint, so a prebuilt workspace built for a different target is refused.
+By default (`target_cpu` unset) the build targets the machine it runs on (`-march=native`), unless `core.cc_opts` already contain a `-march=` flag, in which case that value is used. A native build may not run on other systems. When building for another server, set `core.target_cpu` to that server's CPU. Find it by running `gcc -march=native -Q --help=target | grep march` on the server. For a portable x86 build, use `x86-64-v2`. The value is applied to nginx, bundled zlib and bundled OpenSSL, and is recorded in the build fingerprint, so a prebuilt workspace built for a different target is refused.
+
+To switch an existing config to `target_cpu`, first remove `-march=` from `core.cc_opts` and from any `--with-cc-opt=`, `--with-zlib-opt=` or `--with-openssl-opt=` entries in `core.configure_opts`. Otherwise validation rejects the config.
 
 Builds with Cloudflare zlib need a CPU with SSE4.2.
 
@@ -142,7 +144,7 @@ Useful options in `config.yaml`:
 - `core.nginx_version`: The version of Nginx (or OpenResty) to install. Can be `stable`, `mainline`, `latest`, an exact version (e.g. `1.30.9`), or a semantic version range (e.g. `^1.28.0`, `<=1.30.9`). Tracks future upstream releases automatically and verifies `.tar.gz.asc` PGP signatures against the bundled vendor keyring.
 - `core.flavor`: `vanilla` or `openresty`.
 - `core.cc_opts` / `core.ld_opts`: Compiler and linker flags passed as single `--with-cc-opt` and `--with-ld-opt` arguments.
-- `core.target_cpu`: CPU to optimise for (`-march=<value>`). Unset means `native`. Use `x86-64-v2` for a portable x86 build.
+- `core.target_cpu`: CPU to optimise for (`-march=<value>`). Unset means `native`, or the `-march=` already in `cc_opts`. Remove any existing `-march=` flags before setting it. Use `x86-64-v2` for a portable x86 build.
 - `OpenSSLInstaller.version`: `lts` (default), `latest`, an exact version (e.g. `3.5.10`), or a semantic version range; verified via `.tar.gz.asc` against the bundled OpenSSL PGP keyring.
 - Git module `url` / `ref`: Built-in Git modules automatically fetch their newest non-prerelease tag (or default branch for untagged/branch-maintained modules). Set `url` and/or `ref` (tag, branch, or commit SHA) in `config.yaml` to override the source.
 - `pymodule_paths`: A list of paths to Python modules for adding custom `Installer` classes (only loaded when a custom plugin is enabled).

@@ -141,3 +141,13 @@ def test_target_cpu_change_is_a_fingerprint_mismatch() -> None:
     cfg.core.target_cpu = "skylake-avx512"
     with pytest.raises(WorkspaceError, match="target_cpu"):
         cli._check_build_compatibility({"config_fingerprint": old}, cfg)
+
+
+def test_two_explicit_targets_are_a_fingerprint_mismatch() -> None:
+    old_cfg = Config()
+    old_cfg.core.target_cpu = "skylake-avx512"
+    old = cli._config_fingerprint(old_cfg)
+    cfg = Config()
+    cfg.core.target_cpu = "x86-64-v2"
+    with pytest.raises(WorkspaceError, match="target_cpu"):
+        cli._check_build_compatibility({"config_fingerprint": old}, cfg)
