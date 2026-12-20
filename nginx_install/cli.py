@@ -743,10 +743,18 @@ def _lookup_build_dir(args: argparse.Namespace) -> _BuildDir | None:
 def _missing_config_refusal(
     args: argparse.Namespace, build_dir: _BuildDir | None
 ) -> str | None:
-    """Why pack and install FILE refuse a missing config instead of offering one.
+    """Why a missing config is refused instead of offered, or None to offer one.
 
-    A new default config could never match the build, so both only refuse.
+    pack and install FILE only refuse: a new default config could never
+    match the build. A root a dry run could not look up refuses too, for
+    every action, since nothing is known about it.
     """
+    if build_dir is not None and build_dir.unreadable is not None:
+        # Not knowing what the root is, never write a config for it.
+        return (
+            f"the build directory could not be looked up ({build_dir.unreadable}), "
+            "so no config is created (pass -c FILE)"
+        )
     if args.action == "pack":
         return "pack checks the build against the config it was built with (pass -c FILE)"
     if args.action == "install" and build_dir is not None and build_dir.is_file:
@@ -804,17 +812,19 @@ def _validate_prebuilt(
     return meta
 
 
-def _pack_secrets(config: Config) -> set[str]:
-    """Values pack refuses to write: the config's secrets and the MaxMind key.
-
-    The MaxMind account id is left out: a short number would match
-    unrelated bytes in binaries.
-    """
-    values = config_secrets(config)
+def _env_secrets() -> set[str]:
+    """The secret known before any config is loaded: MAXMIND_KEY from the environment."""
     maxmind_key = os.environ.get("MAXMIND_KEY", "")
-    if maxmind_key:
-        values.add(maxmind_key)
-    return values
+    return {maxmind_key} if maxmind_key else set()
+
+
+def _withheld_secrets(config: Config) -> set[str]:
+    """Values that never leave this machine: the config's secrets and the MaxMind key.
+
+    pack refuses a bundle holding one, and messages redact them. The MaxMind
+    account id is left out: a short number would match unrelated bytes.
+    """
+    return config_secrets(config) | _env_secrets()
 
 
 def _packable_generation(
@@ -876,7 +886,7 @@ def _pack(
         sys.stderr.write("No bundle file specified for pack; pass -o FILE\n")
         return 1
     out = Path(args.output)
-    forbidden = sorted(_pack_secrets(config))
+    forbidden = sorted(_withheld_secrets(config))
     lock: WorkspaceLock | None = None
     errors: list[str] = []
     try:
@@ -1183,7 +1193,8 @@ class _WorkspaceSession:
 
     def warn(self, message: str) -> None:
         if not self.args.quiet:
-            sys.stderr.write(f"Warning: {message}\n")
+            safe = redact_text(message, sorted(_withheld_secrets(self.config)))
+            sys.stderr.write(f"Warning: {safe}\n")
 
     def for_build(self, user: str) -> Path:
         root = self.root
@@ -1592,11 +1603,13 @@ async def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     # The one lookup of build_dir, before any config prompt: an error here
-    # refuses before a config could be offered.
+    # refuses before a config could be offered. No config is loaded yet, so
+    # only the environment's secret can be redacted from these messages.
+    env_secrets = sorted(_env_secrets())
     try:
         build_dir = _lookup_build_dir(args)
     except WorkspaceError as exc:
-        sys.stderr.write(f"An error occurred: {exc}\n")
+        sys.stderr.write(f"An error occurred: {redact_text(str(exc), env_secrets)}\n")
         return 1
 
     config_path = Path(args.config)
@@ -1605,7 +1618,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
     except (FileNotFoundError, NotADirectoryError):
         refusal = _missing_config_refusal(args, build_dir)
         if refusal is not None:
-            sys.stderr.write(f"Config file {config_path} does not exist; {refusal}\n")
+            message = f"Config file {config_path} does not exist; {refusal}"
+            sys.stderr.write(f"{redact_text(message, env_secrets)}\n")
             return 1
         return _offer_config(config_path, args.quiet)
     except OSError as exc:

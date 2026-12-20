@@ -1944,3 +1944,66 @@ async def test_pack_reports_a_lock_release_failure(
     assert await _pack(built, tmp_path / "server.tar.gz") == 1  # no traceback
 
     assert "release the workspace lock" in capsys.readouterr().err
+
+
+# --- fix round 3 --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "action", ["install --no-build --dry", "install --no-build", "build --dry", "pack --dry"]
+)
+async def test_unreadable_root_never_offers_a_config(
+    bundle_path: Path,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    monkeypatch.setattr("builtins.input", _forbid("offered to create a config"))
+    monkeypatch.setattr(cli, "write_private_yaml", _forbid("wrote a config"))
+    _fail_stat(monkeypatch, bundle_path, errno.EACCES)
+    missing = tmp_path / "missing.yaml"
+    name, *flags = action.split()
+    argv = [name, str(bundle_path), *flags, "-c", str(missing)]
+    if name == "pack":
+        argv += ["-o", str(tmp_path / "server.tar.gz")]
+
+    assert await cli.main(argv) == 1
+
+    err = capsys.readouterr().err
+    assert "Permission denied" in err
+    assert "does not exist" in err or "Cannot look up build directory" in err
+    assert not missing.exists()
+    assert list(scratch_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("case", ["eio", "eacces_missing_config", "eacces_dry_warning"])
+async def test_root_lookup_diagnostics_redact_the_maxmind_key(
+    built: Built,
+    bundle_path: Path,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    monkeypatch.setattr("builtins.input", _forbid("offered to create a config"))
+    monkeypatch.setenv("MAXMIND_KEY", SECRET)
+    _record_host_actions(monkeypatch)
+    secret_dir = tmp_path / f"keep-{SECRET}"
+    secret_dir.mkdir()
+    root = secret_dir / "server.tar.gz"
+    shutil.copyfile(bundle_path, root)
+    _fail_stat(monkeypatch, root, errno.EIO if case == "eio" else errno.EACCES)
+    cfg = built.cfg_path if case == "eacces_dry_warning" else tmp_path / "missing.yaml"
+    argv = ["install", str(root), "--no-build", "-c", str(cfg)]
+    if case != "eio":
+        argv.append("--dry")
+
+    rc = await cli.main(argv)
+
+    err = capsys.readouterr().err
+    assert rc == (0 if case == "eacces_dry_warning" else 1)
+    assert SECRET not in err
+    assert "keep-***" in err
