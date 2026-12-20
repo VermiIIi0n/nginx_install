@@ -4,6 +4,7 @@ import argparse
 import asyncio
 from collections.abc import Callable, Coroutine, Sequence
 from contextlib import suppress
+from dataclasses import dataclass
 from getpass import getuser
 import os
 from pathlib import Path
@@ -698,24 +699,57 @@ def _install_helper(args: argparse.Namespace) -> int:
     return 0
 
 
-def _names_regular_file(path: str | None) -> bool:
-    """Whether path is a regular file, by one stat; any error means no."""
-    if path is None:
-        return False
+@dataclass(frozen=True)
+class _BuildDir:
+    """build_dir, resolved and looked up once before anything else uses it."""
+
+    path: Path
+    mode: int | None
+    """st_mode, or None when the path does not exist or could not be read."""
+    unreadable: PermissionError | None = None
+    """Set instead of refusing when a dry run may not look the path up."""
+
+    @property
+    def is_file(self) -> bool:
+        return self.mode is not None and stat.S_ISREG(self.mode)
+
+
+def _lookup_build_dir(args: argparse.Namespace) -> _BuildDir | None:
+    """Resolve build_dir and stat it exactly once, raising every lookup error.
+
+    os.path.realpath(strict=True) and one os.stat: Path.resolve() would stat
+    the path again on Python 3.12, swallow most errors doing so and raise
+    RuntimeError for a symlink loop. A missing path keeps its usual meaning
+    for the action. A permission error is recorded for a dry run (the
+    prebuilt checks are skipped with a warning) and refuses a real run. Any
+    other error, a symlink loop included, refuses with a WorkspaceError.
+    """
+    raw = args.build_dir
+    if raw is None:
+        return None
     try:
-        return stat.S_ISREG(os.stat(path).st_mode)
-    except OSError:
-        return False
+        resolved = Path(os.path.realpath(raw, strict=True))
+        return _BuildDir(resolved, os.stat(resolved).st_mode)
+    except FileNotFoundError:
+        return _BuildDir(Path(os.path.realpath(raw)), None)
+    except PermissionError as exc:
+        if args.dry:
+            return _BuildDir(Path(os.path.realpath(raw)), None, unreadable=exc)
+        raise WorkspaceError(f"Cannot look up build directory {raw}: {exc}") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkspaceError(f"Cannot look up build directory {raw}: {exc}") from exc
 
 
-def _missing_config_refusal(args: argparse.Namespace) -> str | None:
+def _missing_config_refusal(
+    args: argparse.Namespace, build_dir: _BuildDir | None
+) -> str | None:
     """Why pack and install FILE refuse a missing config instead of offering one.
 
     A new default config could never match the build, so both only refuse.
     """
     if args.action == "pack":
         return "pack checks the build against the config it was built with (pass -c FILE)"
-    if args.action == "install" and _names_regular_file(args.build_dir):
+    if args.action == "install" and build_dir is not None and build_dir.is_file:
         return (
             "installing a bundle needs this server's config, which must match the "
             "build's (pass -c FILE)"
@@ -810,25 +844,30 @@ def _check_bundle_output(out: Path, root: Path) -> None:
     directory entry, so both that entry and its real parent directory count.
     """
     try:
-        st = os.lstat(out)
+        mode: int | None = os.lstat(out).st_mode
     except FileNotFoundError:
-        pass
-    else:
-        if stat.S_ISLNK(st.st_mode):
-            raise WorkspaceError(f"Refusing to write the bundle through a symlink: {out}")
-    if out.parent.resolve().is_relative_to(root):
+        mode = None
+    if mode is not None and stat.S_ISLNK(mode):
+        raise WorkspaceError(f"Refusing to write the bundle through a symlink: {out}")
+    # The entry itself, under its real parent: catches out == the workspace root.
+    if (Path(os.path.realpath(out.parent)) / out.name).is_relative_to(root):
         raise WorkspaceError(
             f"Refusing to write the bundle inside the workspace it packs: {out}"
         )
+    if mode is not None and stat.S_ISDIR(mode):
+        raise WorkspaceError(f"Refusing to write the bundle over a directory: {out}")
 
 
-def _pack(args: argparse.Namespace, config: Config) -> int:
+def _pack(
+    args: argparse.Namespace, config: Config, build_dir: _BuildDir | None = None
+) -> int:
     """Write the workspace's published build to one bundle file.
 
     The workspace is only read. pack holds the operation lock while it
     validates and packs, but opens both lock files without creating them: a
     workspace missing either is refused and left as it was. With --dry it
-    validates without any lock and writes nothing.
+    validates without any lock and writes nothing. build_dir is main's one
+    lookup of args.build_dir; without it, pack looks it up itself.
     """
     if args.build_dir is None:
         sys.stderr.write("No build directory specified for pack\n")
@@ -836,11 +875,18 @@ def _pack(args: argparse.Namespace, config: Config) -> int:
     if not args.output:
         sys.stderr.write("No bundle file specified for pack; pass -o FILE\n")
         return 1
-    root = Path(args.build_dir).resolve()
     out = Path(args.output)
     forbidden = sorted(_pack_secrets(config))
     lock: WorkspaceLock | None = None
+    errors: list[str] = []
     try:
+        if build_dir is None:
+            build_dir = _lookup_build_dir(args)
+        if build_dir is None:  # not reached: args.build_dir is set
+            raise WorkspaceError("No build directory specified for pack")
+        if build_dir.unreadable is not None:
+            raise build_dir.unreadable  # a dry pack has nothing to preview
+        root = build_dir.path
         try:
             current = read_current_generation(root)  # lock-free, writes nothing
         except WorkspaceMissingError as exc:
@@ -861,12 +907,18 @@ def _pack(args: argparse.Namespace, config: Config) -> int:
         )
         written = write_bundle(workspace, generation, out, forbidden_values=forbidden)
     except (WorkspaceError, OSError) as exc:
-        # write_bundle keeps secrets out of its own errors; this covers the rest.
-        sys.stderr.write(f"An error occurred: {redact_text(str(exc), forbidden)}\n")
-        return 1
+        errors.append(str(exc))
     finally:
         if lock is not None:
-            lock.release()
+            try:
+                lock.release()
+            except OSError as exc:
+                errors.append(f"Could not release the workspace lock: {exc}")
+    if errors:
+        # write_bundle keeps secrets out of its own errors; this covers the rest.
+        for error in errors:
+            sys.stderr.write(f"An error occurred: {redact_text(error, forbidden)}\n")
+        return 1
     if not args.quiet:
         print(f"Wrote bundle {redact_text(str(written), forbidden)}")
     return 0
@@ -949,14 +1001,25 @@ def _remove_tree(path: Path) -> None:
 class _WorkspaceSession:
     """Own the lock and temporary paths for the lifetime of one CLI action."""
 
-    def __init__(self, args: argparse.Namespace, config: Config) -> None:
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        config: Config,
+        build_dir: _BuildDir | None = None,
+    ) -> None:
         self.args = args
         self.config = config
-        self.root = Path(args.build_dir).resolve() if args.build_dir else None
-        # Set by classify_root: a regular file is a bundle from pack, never a
-        # legacy build directory.
+        # build_dir is main's one lookup of args.build_dir.
+        self.build_dir = build_dir
+        self.root = build_dir.path if build_dir is not None else None
         self.bundle: Path | None = None
         self.dry_checks_skipped = False
+        if build_dir is not None and args.action == "install" and args.no_build:
+            # A regular file is a bundle from pack, never a legacy build directory.
+            if build_dir.is_file:
+                self.bundle = build_dir.path
+            # A dry run that may not look the path up skips the prebuilt checks.
+            self.dry_checks_skipped = build_dir.unreadable is not None
         self.workspace: Workspace | None = None
         self.lock: WorkspaceLock | None = None
         self.generation: Generation | None = None
@@ -970,30 +1033,6 @@ class _WorkspaceSession:
         self.temporary: list[Path] = []
         self.cleanup_failures: list[str] = []
         self.log_dir: Path | None = None
-
-    def classify_root(self) -> None:
-        """Find out, with one stat, whether install --no-build was given a bundle file.
-
-        A regular file is a bundle. A missing path is not; the usual checks
-        report it. A permission error skips the --dry checks with a warning,
-        as the dry run does for an unreadable workspace, and refuses a real
-        run. Any other error refuses.
-        """
-        root = self.root
-        if root is None or self.args.action != "install" or not self.args.no_build:
-            return
-        try:
-            st = os.stat(root)
-        except FileNotFoundError:
-            return
-        except PermissionError as exc:
-            if not self.args.dry:
-                raise
-            self.warn(f"{_DRY_SKIPPED}: {exc}")
-            self.dry_checks_skipped = True
-            return
-        if stat.S_ISREG(st.st_mode):
-            self.bundle = root
 
     def needs_build_user(self) -> bool:
         if self.args.dry:
@@ -1182,12 +1221,9 @@ class _WorkspaceSession:
         owner = user if plugins else None
         root = self.root
         if self.args.dry:
-            if (
-                self.args.action == "install"
-                and self.args.no_build
-                and root is not None
-                and not self.dry_checks_skipped
-            ):
+            if self.dry_checks_skipped and self.build_dir is not None:
+                self.warn(f"{_DRY_SKIPPED}: {self.build_dir.unreadable}")
+            elif self.args.action == "install" and self.args.no_build and root is not None:
                 if self.bundle is not None:
                     self.dry_check_bundle(self.bundle)
                 else:
@@ -1464,7 +1500,6 @@ def _report_failure(exc: Exception, ctx: Context | None) -> None:
 
 
 async def _select_workspace(session: _WorkspaceSession) -> tuple[str, Path | None]:
-    session.classify_root()
     config = session.config
     enabled_installers = config.installers
     external_plugins = [
@@ -1481,13 +1516,15 @@ async def _select_workspace(session: _WorkspaceSession) -> tuple[str, Path | Non
     return user, session.select(user, has_enabled_external_plugins)
 
 
-async def _execute(args: argparse.Namespace, config: Config) -> int:
+async def _execute(
+    args: argparse.Namespace, config: Config, build_dir: _BuildDir | None = None
+) -> int:
     all_installer_names = [i.classname for i in config.installers]
     enabled_installers = [i for i in config.installers if i.enabled]
     config.installers = enabled_installers
     enabled_installer_names = [i.classname for i in enabled_installers]
 
-    session = _WorkspaceSession(args, config)
+    session = _WorkspaceSession(args, config, build_dir)
     ctx: Context | None = None
     build_user = ""
     failed = False
@@ -1497,7 +1534,12 @@ async def _execute(args: argparse.Namespace, config: Config) -> int:
         if path is None:
             rc = 0
         else:
-            root = session.workspace.root if session.workspace else session.root
+            # A bundle file is never a workspace root, so nothing looks it up again.
+            root: Path | None
+            if session.workspace is not None:
+                root = session.workspace.root
+            else:
+                root = None if session.bundle is not None else session.root
             ctx = Context(
                 config,
                 path,
@@ -1549,11 +1591,19 @@ async def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write("No build directory specified for --no-build install\n")
             return 1
 
+    # The one lookup of build_dir, before any config prompt: an error here
+    # refuses before a config could be offered.
+    try:
+        build_dir = _lookup_build_dir(args)
+    except WorkspaceError as exc:
+        sys.stderr.write(f"An error occurred: {exc}\n")
+        return 1
+
     config_path = Path(args.config)
     try:
         os.stat(config_path)
     except (FileNotFoundError, NotADirectoryError):
-        refusal = _missing_config_refusal(args)
+        refusal = _missing_config_refusal(args, build_dir)
         if refusal is not None:
             sys.stderr.write(f"Config file {config_path} does not exist; {refusal}\n")
             return 1
@@ -1572,8 +1622,8 @@ async def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(err_msg)
         return 1
     if action == "pack":
-        return _pack(args, config)
-    return await _execute(args, config)
+        return _pack(args, config, build_dir)
+    return await _execute(args, config, build_dir)
 
 
 def run(argv: Sequence[str] | None = None) -> int:

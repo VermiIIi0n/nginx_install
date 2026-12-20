@@ -1816,3 +1816,131 @@ def test_discard_reports_real_removal_errors_only(
     else:
         assert session.cleanup_failures == []
         assert not path.exists()
+
+
+# --- fix round 2 --------------------------------------------------------------
+
+
+def _count_stats(monkeypatch: pytest.MonkeyPatch, path: Path, fail: int | None = None) -> list[str]:
+    """Count os.stat calls on path; with fail, the first one raises that errno."""
+    calls: list[str] = []
+    real_stat = os.stat
+
+    def counting(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if isinstance(p, (str, os.PathLike)) and os.fspath(p) == str(path):
+            calls.append(os.fspath(p))
+            if fail is not None and len(calls) == 1:  # transient: only the first
+                raise OSError(fail, os.strerror(fail), str(path))
+        return real_stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", counting)
+    return calls
+
+
+@pytest.mark.parametrize("dry", [False, True])
+async def test_bundle_root_is_looked_up_once(
+    built: Built,
+    bundle_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dry: bool,
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+    calls = _count_stats(monkeypatch, bundle_path)
+
+    assert await _install(bundle_path, built, *(["--dry"] if dry else [])) == 0
+
+    assert len(calls) == 1
+    if not dry:
+        assert any(action == "deploy" for action, _ in host_actions)
+
+
+@pytest.mark.parametrize("dry", [False, True])
+async def test_transient_root_error_refuses_before_any_config_prompt(
+    built: Built,
+    bundle_path: Path,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry: bool,
+) -> None:
+    monkeypatch.setattr("builtins.input", _forbid("offered to create a config"))
+    monkeypatch.setattr(cli, "write_private_yaml", _forbid("wrote a config"))
+    host_actions = _record_host_actions(monkeypatch)
+    calls = _count_stats(monkeypatch, bundle_path, fail=errno.EIO)
+    missing = tmp_path / "missing.yaml"
+    argv = ["install", str(bundle_path), "--no-build", "-c", str(missing)]
+
+    assert await cli.main([*argv, *(["--dry"] if dry else [])]) == 1
+
+    assert len(calls) == 1  # the one lookup's error is not swallowed or retried
+    assert "Input/output error" in capsys.readouterr().err
+    assert not missing.exists()
+    assert host_actions == []
+    assert list(scratch_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("action", ["install", "install --dry", "pack", "build"])
+async def test_symlink_loop_as_build_dir_refuses(
+    built: Built,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    name, *flags = action.split()
+    argv = [name, str(loop), "-c", str(built.cfg_path), *flags]
+    if name == "install":
+        argv.append("--no-build")
+    elif name == "pack":
+        argv += ["-o", str(tmp_path / "server.tar.gz")]
+
+    assert await cli.main(argv) == 1  # not an uncaught RuntimeError on 3.12
+
+    err = capsys.readouterr().err
+    assert "symbolic links" in err or "Symlink loop" in err
+    assert host_actions == []
+    assert list(scratch_root.iterdir()) == []
+    assert not (tmp_path / "server.tar.gz").exists()
+
+
+@pytest.mark.parametrize("dry", [False, True])
+async def test_pack_refuses_an_existing_directory_as_output(
+    built: Built, tmp_path: Path, capsys: pytest.CaptureFixture[str], dry: bool
+) -> None:
+    workspace_before = _workspace_state(built.ws.root)
+    other_dir = tmp_path / "some_dir"
+    other_dir.mkdir()
+
+    for out, expected in ((built.ws.root, "inside the workspace"), (other_dir, "directory")):
+        assert await _pack(built, out, *(["--dry"] if dry else [])) == 1
+        captured = capsys.readouterr()
+        assert expected in captured.err
+        assert "[dry-run]" not in captured.out
+
+    assert _workspace_state(built.ws.root) == workspace_before
+    assert list(other_dir.iterdir()) == []
+
+
+async def test_pack_reports_a_lock_release_failure(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    real_release = workspace.WorkspaceLock.release
+
+    def release(self: workspace.WorkspaceLock) -> None:
+        real_release(self)
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(workspace.WorkspaceLock, "release", release)
+
+    assert await _pack(built, tmp_path / "server.tar.gz") == 1  # no traceback
+
+    assert "release the workspace lock" in capsys.readouterr().err
