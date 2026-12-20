@@ -36,6 +36,7 @@ from .context import (
     _ScopedPrepareContext,
     env_secrets as _env_secrets,
     install_trusted_host_helper,
+    refusal_secrets as _refusal_secrets,
     withheld_secrets as _withheld_secrets,
 )
 from .installers.base import (
@@ -889,7 +890,8 @@ def _pack(
         sys.stderr.write("No bundle file specified for pack; pass -o FILE\n")
         return 1
     out = Path(args.output)
-    forbidden = sorted(_withheld_secrets(config))
+    withheld = sorted(_withheld_secrets(config))  # redacted from every message
+    forbidden = sorted(_refusal_secrets(config))  # refuse a bundle holding one
     lock: WorkspaceLock | None = None
     errors: list[str] = []
     try:
@@ -910,7 +912,7 @@ def _pack(
         if args.dry:
             generation = _packable_generation(root, current, config)
             if not args.quiet:
-                target = redact_text(str(out), forbidden)
+                target = redact_text(str(out), withheld)
                 print(f"[dry-run] Pack generation {generation.gen_id} into {target}")
             return 0
         workspace = Workspace.open_without_creating(root)
@@ -930,10 +932,10 @@ def _pack(
     if errors:
         # write_bundle keeps secrets out of its own errors; this covers the rest.
         for error in errors:
-            sys.stderr.write(f"An error occurred: {redact_text(error, forbidden)}\n")
+            sys.stderr.write(f"An error occurred: {redact_text(error, withheld)}\n")
         return 1
     if not args.quiet:
-        print(f"Wrote bundle {redact_text(str(written), forbidden)}")
+        print(f"Wrote bundle {redact_text(str(written), withheld)}")
     return 0
 
 

@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from nginx_install import buildenv, bundle, cli, workspace
+from nginx_install import buildenv, bundle, cli, context, workspace
 from nginx_install.bundle import (
     BUNDLE_FORMAT,
     BundleError,
@@ -837,14 +837,18 @@ ACCOUNT_ID = "735193"
         f'{{"account_id": "{ACCOUNT_ID}"}}',
         f'{{"Account_ID":{ACCOUNT_ID}}}',
         f"ACCOUNT_ID = {ACCOUNT_ID}\n",
-        f"account-id={ACCOUNT_ID}",
         f"MAXMIND_ID={ACCOUNT_ID}\n",
-        # The scan reads 1 MiB at a time; the line straddles the first boundary.
-        "x" * ((1 << 20) - 8) + f"\nAccountID {ACCOUNT_ID}\n",
+        f'{{"account_id":\n    "{ACCOUNT_ID}"\n}}',
+        f'"account_id":{" " * 1000}{ACCOUNT_ID}',
+        f"geoip_account_id: {ACCOUNT_ID}",
+        f"AccountID {ACCOUNT_ID}",  # at the very end of the file
+        # The scan reads 1 MiB at a time; the boundary falls inside the value.
+        "x" * ((1 << 20) - 13) + f"\nAccountID {ACCOUNT_ID}\n",
     ],
     ids=[
         "geoip_conf", "tab", "yaml", "yaml_quoted", "json_string", "json_number",
-        "env_spaced", "dashed", "maxmind_id", "split_across_reads",
+        "env_spaced", "maxmind_id", "json_newline", "thousand_spaces", "prefixed_key",
+        "at_eof", "split_across_reads",
     ],
 )
 def test_scan_bundle_for_secrets_refuses_an_account_id_given_as_an_account_value(
@@ -866,11 +870,82 @@ def test_scan_bundle_for_secrets_accepts_the_account_digits_elsewhere(tmp_path: 
         f"AccountID 1{ACCOUNT_ID}\n"
         f"user_id: {ACCOUNT_ID}\n"
         f"account: {ACCOUNT_ID}\n"
-        f"myaccount_id: {ACCOUNT_ID}\n"
+        f"account_ids: [{ACCOUNT_ID}]\n"
+        f"account_id:: {ACCOUNT_ID}\n"  # two separators
     )
+    # A longer id, split before its last digit by the scan's 1 MiB read
+    # boundary: the first read alone must not count as the account.
+    line = f"AccountID {ACCOUNT_ID}"
+    text += "x" * ((1 << 20) - len(text) - len(line) - 1) + "\n" + line + "9\n"
     clean = _write_entries(tmp_path / "clean.tar.gz", [_member("notes.txt", data=text.encode())])
 
     bundle.scan_bundle_for_secrets(clean, forbidden_values=[SECRET], account_ids=[ACCOUNT_ID])
+
+
+def _account_matches(chunks: list[bytes], ids: list[str]) -> list[tuple[int, int]]:
+    matcher = bundle.AccountMatcher(ids)
+    found = [span for chunk in chunks for span in matcher.feed(chunk)]
+    return found + matcher.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"AccountID {ACCOUNT_ID}\n",
+        f'"account_id":\n\t "{ACCOUNT_ID}",',
+        f"MaxMind_ID ={' ' * 1000}'{ACCOUNT_ID}'",
+        f"x accountid{ACCOUNT_ID}",
+    ],
+    ids=["geoip_conf", "json_newline", "thousand_spaces", "no_separator"],
+)
+def test_account_matcher_finds_the_value_split_at_every_position(text: str) -> None:
+    data = text.encode()
+    start = data.index(ACCOUNT_ID.encode())
+    for cut in range(len(data) + 1):
+        assert _account_matches([data[:cut], data[cut:]], ["4", ACCOUNT_ID]) == [
+            (start, start + len(ACCOUNT_ID))
+        ], cut
+    assert _account_matches([data[i : i + 1] for i in range(len(data))], [ACCOUNT_ID]) == [
+        (start, start + len(ACCOUNT_ID))
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"AccountID {ACCOUNT_ID}0\n",  # a longer, different id
+        f"AccountID 1{ACCOUNT_ID}\n",
+        f"{ACCOUNT_ID} AccountID\n",
+        f"account_id:= {ACCOUNT_ID}\n",
+        f"account_id: x{ACCOUNT_ID}\n",
+        f"user_id: {ACCOUNT_ID}\n",
+    ],
+)
+def test_account_matcher_ignores_other_numbers(text: str) -> None:
+    data = text.encode()
+    for cut in range(len(data) + 1):
+        assert _account_matches([data[:cut], data[cut:]], [ACCOUNT_ID]) == [], cut
+
+
+def test_account_matcher_waits_for_the_byte_after_the_digits() -> None:
+    matcher = bundle.AccountMatcher([ACCOUNT_ID])
+
+    assert matcher.feed(f"AccountID {ACCOUNT_ID}".encode()) == []
+    assert matcher.pending == len("AccountID ")
+    assert matcher.feed(b"0") == []  # 7351930: another account
+    assert matcher.close() == []
+
+    other = bundle.AccountMatcher([ACCOUNT_ID])
+    assert other.feed(f"AccountID {ACCOUNT_ID}".encode()) == []
+    assert other.feed(b"\n") == [(10, 16)]
+
+
+def test_redact_account_ids() -> None:
+    text = f"AccountID {ACCOUNT_ID}\nseen {ACCOUNT_ID} times\n\"account_id\":\n {ACCOUNT_ID}"
+    assert bundle.redact_account_ids(text, [ACCOUNT_ID]) == (
+        f"AccountID ***\nseen {ACCOUNT_ID} times\n\"account_id\":\n ***"
+    )
+    assert bundle.redact_account_ids(text, []) == text
 
 
 @pytest.mark.parametrize(
@@ -1471,6 +1546,42 @@ async def test_pack_refuses_a_staged_secret(
     assert list(tmp_path.glob("*.part")) == []
 
 
+def _use_proxy(built: Built, proxy: str) -> None:
+    """Set the config's proxy, and record the new fingerprint in the build."""
+    cfg = cli._load_and_validate_config(built.cfg_path)
+    cfg.network.proxy = proxy
+    built.cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
+    meta = built.gen.load_meta()
+    meta["config_fingerprint"] = cli._config_fingerprint(
+        cli._load_and_validate_config(built.cfg_path)
+    )
+    built.gen.save_meta(meta)
+
+
+@pytest.mark.parametrize(("staged", "refused"), [("admin", False), ("longpassword", True)])
+async def test_pack_refuses_only_refusal_grade_secrets(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    staged: str,
+    refused: bool,
+) -> None:
+    # A bare URL user name is redacted from output but never refuses a bundle.
+    monkeypatch.delenv("MAXMIND_KEY", raising=False)
+    _use_proxy(built, "http://admin:longpassword@proxy:3128")
+    _stage_text(built, f"user {staged}\n")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == (1 if refused else 0)
+
+    assert out.exists() is not refused
+    if refused:
+        captured = capsys.readouterr()
+        assert "Refusing to pack" in captured.err
+        assert "longpassword" not in captured.err + captured.out
+
+
 async def test_pack_allows_the_maxmind_account_id(
     built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1502,6 +1613,36 @@ async def test_config_secrets_is_the_list_context_registers(tmp_path: Path) -> N
         assert set(ctx.get_registered_secrets()) == secrets
     finally:
         await ctx.aclose()
+
+
+def test_refusal_secrets_leave_out_user_names_and_short_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAXMIND_KEY", "env-key-1234")
+    cfg = Config()
+    cfg.network.proxy = "http://admin:longpassword@proxy:3128"
+    geoip2 = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geoip2.license_key = "license-key-0001"
+    geoip2.account_id = "424242"
+    geoip2.url = "https://gh-user@example.com/m.git?token=query-token-99&ref=main"
+
+    refusal = context.refusal_secrets(cfg)
+
+    assert refusal == {
+        "longpassword",
+        "admin:longpassword",
+        "license-key-0001",
+        "query-token-99",
+        "env-key-1234",
+    }
+    # Output is still redacted with everything, user names included.
+    assert {"admin", "gh-user"} <= context.withheld_secrets(cfg)
+    assert "admin" not in refusal and "gh-user" not in refusal
+
+    cfg.network.proxy = "http://u:short@proxy:3128"  # "short" and "u:short" are too short
+    geoip2.license_key = "lk-1234"
+    monkeypatch.setenv("MAXMIND_KEY", "k" * 7)
+    assert context.refusal_secrets(cfg) == {"query-token-99"}
 
 
 @pytest.mark.parametrize("dry", [False, True])

@@ -112,36 +112,129 @@ def _staged_files(meta: Any) -> dict[str, Any]:
 
 # --- writing -----------------------------------------------------------------
 
-# An account key, its separator and any opening quote of its value:
-# AccountID 1 (GeoIP.conf), account_id: 1 (YAML), "account_id": "1" (JSON),
-# ACCOUNT_ID=1, and the same with maxmind_id. Keys ignore case; up to 32
-# spaces or tabs go around ":" or "=", or 1 to 32 stand between key and value.
-_ACCOUNT_KEY = (
-    r"(?<![A-Za-z0-9_])(?i:[\"']?(?:account|maxmind)[_-]?id[\"']?)"
-    r"(?:[ \t]{0,32}[:=][ \t]{0,32}|[ \t]{1,32})[\"']?"
-)
-_ACCOUNT_KEY_LONGEST = 12 + 65 + 1  # a quoted key, the separator and a quote
+# The keys an account id is given under (lower case); see AccountMatcher.
+_ACCOUNT_KEY_RE = re.compile(rb"account_?id|maxmind_id", re.IGNORECASE)
+_ACCOUNT_KEY_LONGEST = len(b"account_id")
+# What may stand between a key and its value, besides one ":" or "=".
+_ACCOUNT_GAP_RE = re.compile(rb"[ \t\r\n\f\v'\"]*")
+_DIGITS_RE = re.compile(rb"[0-9]*")
 
 
-def account_value_regex(account_ids: Iterable[str]) -> tuple[str, int] | None:
-    """A regex for an account key whose value is one of account_ids, and its longest match.
+class AccountMatcher:
+    """Finds a MaxMind account id given as an account key's value, in a stream.
 
-    Group "key" is the key, separator and any opening quote; group "id" is the
-    value, which must end there (AccountID 1234 is not account 123). A bare
-    number never matches: a MaxMind account id is short and common, so it is a
-    secret only where it is given as an account. None without any id.
+    A key (accountid, account_id or maxmind_id, in any case), then any run of
+    whitespace and quotes, newlines included, with at most one ":" or "=",
+    then digits that equal one of the ids and are followed by a non-digit or
+    the end. A bare number never matches. State carries from one feed() to
+    the next, so a match split between them is found; digits at the end of a
+    feed are decided by the next byte, or by close(). Ids that are not all
+    digits are ignored.
     """
-    ids = sorted({account_id for account_id in account_ids if account_id}, key=len, reverse=True)
-    if not ids:
-        return None
-    alternatives = "|".join(re.escape(account_id) for account_id in ids)
-    source = f"(?P<key>{_ACCOUNT_KEY})(?P<id>{alternatives})(?![A-Za-z0-9_])"
-    return source, _ACCOUNT_KEY_LONGEST + max(len(i.encode("utf-8")) for i in ids)
+
+    _IDLE, _GAP, _DIGITS = range(3)
+
+    def __init__(self, account_ids: Iterable[str]) -> None:
+        self._ids = frozenset(
+            i.encode("ascii") for i in account_ids if i and i.isascii() and i.isdigit()
+        )
+        self._longest = max((len(i) for i in self._ids), default=0)
+        self._offset = 0  # stream offset of the next byte fed
+        self._state = self._IDLE
+        self._tail = b""  # unconsumed end of the last feed, which may begin a key
+        self._separator = False
+        self._digits = b""
+        self._digits_at = 0
+
+    def __bool__(self) -> bool:
+        return bool(self._ids)
+
+    @property
+    def pending(self) -> int | None:
+        """The stream offset of digits that may yet prove to be an id, if any."""
+        return self._digits_at if self._state == self._DIGITS else None
+
+    def feed(self, data: bytes) -> list[tuple[int, int]]:
+        """The (start, end) stream offsets of each id decided by data."""
+        found: list[tuple[int, int]] = []
+        if not self._ids:
+            return found
+        if self._state == self._IDLE:
+            buf, base = self._tail + data, self._offset - len(self._tail)
+        else:
+            buf, base = data, self._offset
+        self._offset += len(data)
+        pos, end = 0, len(buf)
+        while pos < end:
+            if self._state == self._IDLE:
+                key = _ACCOUNT_KEY_RE.search(buf, pos)
+                if key is None:
+                    break
+                pos = key.end()
+                self._state, self._separator = self._GAP, False
+            elif self._state == self._GAP:
+                gap = _ACCOUNT_GAP_RE.match(buf, pos)
+                pos = gap.end() if gap else pos
+                if pos == end:
+                    break
+                byte = buf[pos]
+                if byte in b":=" and not self._separator:
+                    self._separator = True
+                    pos += 1
+                elif 0x30 <= byte <= 0x39:
+                    self._state, self._digits, self._digits_at = self._DIGITS, b"", base + pos
+                else:
+                    self._state = self._IDLE  # that byte may begin a key
+            else:
+                digits = _DIGITS_RE.match(buf, pos)
+                run_end = digits.end() if digits else pos
+                # One digit more than the longest id is enough to rule it out.
+                take = min(run_end - pos, max(self._longest + 1 - len(self._digits), 0))
+                self._digits += buf[pos : pos + take]
+                pos = run_end
+                if pos == end:
+                    break
+                if self._digits in self._ids:
+                    found.append((self._digits_at, self._digits_at + len(self._digits)))
+                self._state = self._IDLE
+        if self._state == self._IDLE:
+            self._tail = buf[max(pos, end - (_ACCOUNT_KEY_LONGEST - 1)) :]
+        else:
+            self._tail = b""
+        return found
+
+    def close(self) -> list[tuple[int, int]]:
+        """End of the stream: digits waiting there count if they are an id."""
+        found: list[tuple[int, int]] = []
+        if self._state == self._DIGITS and self._digits in self._ids:
+            found.append((self._digits_at, self._digits_at + len(self._digits)))
+        self._state, self._tail = self._IDLE, b""
+        return found
+
+
+def account_ids_in(data: bytes, account_ids: Iterable[str]) -> list[tuple[int, int]]:
+    """The offsets of each account id given as an account key's value in data."""
+    matcher = AccountMatcher(account_ids)
+    return matcher.feed(data) + matcher.close()
+
+
+def redact_account_ids(text: str, account_ids: Iterable[str]) -> str:
+    """text with each account id given as an account key's value replaced by ***."""
+    data = text.encode("utf-8", "surrogateescape")
+    spans = account_ids_in(data, account_ids)
+    if not spans:
+        return text
+    parts, pos = [], 0
+    for start, end in spans:
+        parts += [data[pos:start], b"***"]
+        pos = end
+    parts.append(data[pos:])
+    return b"".join(parts).decode("utf-8", "surrogateescape")
 
 
 class _SecretScanner:
     """Find any forbidden value, as UTF-8 bytes, in data that may arrive in pieces,
-    and any account id given as an account key's value (see account_value_regex).
+    and any account id given as an account key's value (see AccountMatcher).
 
     action names what a refusal refuses: "Refusing to <action> <member>: ...".
     """
@@ -152,37 +245,32 @@ class _SecretScanner:
         self._values = tuple(dict.fromkeys(value for value in values if value))
         self._needles = tuple(value.encode("utf-8") for value in self._values)
         self._action = action
-        longest = max((len(needle) for needle in self._needles), default=1)
-        self._account_text: re.Pattern[str] | None = None
-        self._account_bytes: re.Pattern[bytes] | None = None
-        account = account_value_regex(account_ids)
-        if account is not None:
-            source, account_longest = account
-            self._account_text = re.compile(source)
-            self._account_bytes = re.compile(source.encode("utf-8"))
-            longest = max(longest, account_longest)
-        # A value split across two reads starts in the last len - 1 bytes of
-        # the first. At the end of a read an account id may look complete
-        # when the next read would extend it: that refuses, never misses.
-        self.overlap = longest - 1
+        self._account_ids = tuple(account_ids)
+        self._accounts = bool(AccountMatcher(self._account_ids))
+        # A value split across two reads starts in the last len - 1 bytes of the first.
+        self.overlap = max((len(needle) for needle in self._needles), default=1) - 1
 
     def __bool__(self) -> bool:
-        return bool(self._needles) or self._account_bytes is not None
+        return bool(self._needles) or self._accounts
+
+    def account_matcher(self) -> AccountMatcher | None:
+        """A new matcher for one stream, or None without any account id."""
+        return AccountMatcher(self._account_ids) if self._accounts else None
 
     def found(self, data: bytes) -> bool:
-        if any(needle in data for needle in self._needles):
-            return True
-        return self._account_bytes is not None and self._account_bytes.search(data) is not None
+        """Whether data holds a forbidden value (account ids are matched as a stream)."""
+        return any(needle in data for needle in self._needles)
 
     def found_in_text(self, text: str) -> bool:
-        return self.found(text.encode("utf-8", "surrogateescape"))
+        data = text.encode("utf-8", "surrogateescape")
+        return self.found(data) or bool(
+            self._accounts and account_ids_in(data, self._account_ids)
+        )
 
     def redact(self, text: str) -> str:
         for value in self._values:
             text = text.replace(value, "***")
-        if self._account_text is not None:
-            text = self._account_text.sub(lambda match: match.group("key") + "***", text)
-        return text
+        return redact_account_ids(text, self._account_ids) if self._accounts else text
 
     def refusal(self, name: str, what: str) -> BundleError:
         """The error for a member holding a value; it never contains the value."""
@@ -196,10 +284,7 @@ class _SecretScanner:
             texts = (str(exc), repr(exc))
         except Exception:
             return True
-        if any(value in text for text in texts for value in self._values):
-            return True
-        account = self._account_text
-        return account is not None and any(account.search(text) for text in texts)
+        return any(self.found_in_text(text) for text in texts)
 
     def scrub(self, exc: BaseException) -> None:
         """Replace every value with *** in the args of each BundleError in exc's
@@ -234,12 +319,18 @@ class _ScanningReader:
         self._scanner = scanner
         self._name = name
         self._tail = b""
+        self._accounts = scanner.account_matcher()
 
     def read(self, size: int = -1, /) -> bytes:
         data = self._raw.read(size)
         window = self._tail + data
         if self._scanner.found(window):
             raise self._scanner.refusal(self._name, "it contains")
+        if self._accounts is not None:
+            # An empty read is the end, which decides digits left waiting.
+            at_end = not data and size != 0
+            if self._accounts.close() if at_end else self._accounts.feed(data):
+                raise self._scanner.refusal(self._name, "it contains")
         keep = self._scanner.overlap
         self._tail = window[-keep:] if keep else b""
         return data
@@ -715,7 +806,7 @@ def scan_bundle_for_secrets(
     Each member's path, link target, header text (owner names and pax
     records) and bytes are searched for every non-empty value as UTF-8, and
     for an account key whose value is one of account_ids (see
-    account_value_regex), in archive order. BundleError names the member,
+    AccountMatcher), in archive order. BundleError names the member,
     never the value. The scan comes before any other check, so call it before
     read_bundle_meta: no error can then quote a value. It checks nothing
     else, and with nothing to find it reads nothing.

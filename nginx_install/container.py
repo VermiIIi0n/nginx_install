@@ -5,8 +5,8 @@ writes a bundle on the host."""
 from __future__ import annotations
 
 import codecs
-from collections.abc import Callable, Iterable, Sequence
-from contextlib import suppress
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timezone
 import errno
 from importlib import metadata
@@ -32,9 +32,10 @@ import nginx_install
 
 from .buildenv import SUPPORTED_OS, parse_os_release
 from .bundle import (
+    AccountMatcher,
     BundleError,
-    account_value_regex,
     read_bundle_meta,
+    redact_account_ids,
     scan_bundle_for_secrets,
     scan_tree_for_secrets,
 )
@@ -43,7 +44,7 @@ from .config import (
     SENSITIVE_FIELD_NAMES,
     Config,
 )
-from .context import account_ids, withheld_secrets
+from .context import account_ids, refusal_secrets, withheld_secrets
 from .installers import ExternalPluginInstaller, GeoIP2Installer
 from .installers.base import is_builtin_module
 from .installers.core import BUILD_APT_PACKAGES
@@ -249,9 +250,9 @@ _START_HINTS = {
     "docker": "start Colima or Docker Desktop",
     "podman": "start it with podman machine start",
 }
-# What os.link fails with on a filesystem without hard links.
+# What os.link fails with where it cannot link: no hard links, or another device.
 _NO_HARD_LINKS = frozenset(
-    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK, errno.ENOSYS}
+    {errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
 )
 _READ_SIZE = 1 << 16
 
@@ -262,76 +263,82 @@ class _StepFailed(Exception):
 
 class _Redactor:
     """Replaces this machine's secrets, and an account id given as an account
-    key's value, with ***: in messages, and in engine output as it streams."""
+    key's value (see AccountMatcher), with ***: in messages, and in engine
+    output as it streams (see writer)."""
 
     def __init__(self, secrets: Iterable[str], account_ids: Iterable[str]) -> None:
         self._secrets = sorted({value for value in secrets if value}, key=len, reverse=True)
-        alternatives = [re.escape(value.encode("utf-8")) for value in self._secrets]
-        # Output waits until any value that starts in it would be complete.
+        self.account_ids = tuple(account_ids)
+        literals = [re.escape(value.encode("utf-8")) for value in self._secrets]
+        self.literals = re.compile(b"|".join(literals)) if literals else None
+        # Output waits until a secret that starts in it would be complete.
         self.holdback = max((len(value.encode("utf-8")) for value in self._secrets), default=0)
-        self._account: re.Pattern[str] | None = None
-        account = account_value_regex(account_ids)
-        if account is not None:
-            source, longest = account
-            alternatives.append(source.encode("utf-8"))
-            self._account = re.compile(source)
-            # One byte more: whether an id ends there depends on the next byte.
-            self.holdback = max(self.holdback, longest + 1)
-        self._pattern = re.compile(b"|".join(alternatives)) if alternatives else None
 
     def text(self, message: str) -> str:
-        message = redact_text(message, self._secrets)
-        if self._account is not None:
-            message = self._account.sub(lambda match: match.group("key") + "***", message)
-        return message
-
-    def split(self, data: bytes, *, final: bool) -> tuple[bytes, bytes]:
-        """Redact the part of data that can be passed on; return it and the rest.
-
-        Without final, the last holdback bytes are kept back: a value that
-        starts in them may not have arrived in full.
-        """
-        limit = len(data) if final else len(data) - self.holdback
-        if limit <= 0:
-            return b"", data
-        if self._pattern is None:
-            return data[:limit], data[limit:]
-        parts: list[bytes] = []
-        pos = 0
-        for match in self._pattern.finditer(data):
-            if match.start() >= limit:
-                break
-            key = match.groupdict().get("key")
-            parts += [data[pos : match.start()], b"***" if key is None else key + b"***"]
-            pos = match.end()
-        end = max(pos, limit)
-        parts.append(data[pos:end])
-        return b"".join(parts), data[end:]
+        return redact_account_ids(redact_text(message, self._secrets), self.account_ids)
 
     def writer(self, sink: TextIO) -> _RedactingWriter:
         return _RedactingWriter(self, sink)
 
 
 class _RedactingWriter:
-    """Passes bytes of engine output on to sink as text, with the secrets
-    replaced. A value split between two feeds is still caught: the last
-    bytes wait for the next feed, or for close()."""
+    """Passes one stream of engine output on to sink as text, with the secrets
+    replaced. What may still be part of a secret waits for the next feed, or
+    for close(): the last holdback bytes, and digits after an account key."""
 
     def __init__(self, redactor: _Redactor, sink: TextIO) -> None:
-        self._redactor = redactor
+        self._literals = redactor.literals
+        self._holdback = redactor.holdback
+        self._accounts = AccountMatcher(redactor.account_ids)
         self._sink = sink
         self._pending = b""
+        self._start = 0  # the stream offset of _pending[0]
+        self._ids: list[tuple[int, int]] = []  # account ids found and not yet passed on
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
     def feed(self, data: bytes) -> None:
-        self._write(self._pending + data, final=False)
+        self._ids += self._accounts.feed(data)
+        self._pending += data
+        self._write(final=False)
 
     def close(self) -> None:
-        self._write(self._pending, final=True)
+        self._ids += self._accounts.close()
+        self._write(final=True)
 
-    def _write(self, data: bytes, *, final: bool) -> None:
-        ready, self._pending = self._redactor.split(data, final=final)
-        text = self._decoder.decode(ready, final=final)
+    def _write(self, *, final: bool) -> None:
+        data, base = self._pending, self._start
+        limit = len(data)
+        if not final:
+            limit -= self._holdback
+            waiting = self._accounts.pending
+            if waiting is not None:
+                limit = min(limit, waiting - base)
+        cuts = [(start - base, end - base) for start, end in self._ids if start - base < limit]
+        if self._literals is not None:
+            for match in self._literals.finditer(data):
+                if match.start() >= limit:
+                    break
+                cuts.append(match.span())
+        # Merge overlapping cuts; one that runs past limit waits, whole, for later.
+        merged: list[list[int]] = []
+        for start, end in sorted(cuts):
+            if merged and start < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([start, end])
+        parts: list[bytes] = []
+        pos = 0
+        for start, end in merged:
+            if end > limit:
+                limit = start
+                break
+            parts += [data[pos:start], b"***"]
+            pos = end
+        limit = max(limit, pos)
+        parts.append(data[pos:limit])
+        self._pending, self._start = data[limit:], base + limit
+        self._ids = [(start, end) for start, end in self._ids if start >= self._start]
+        text = self._decoder.decode(b"".join(parts), final=final)
         if text:
             self._sink.write(text)
             self._sink.flush()
@@ -470,19 +477,38 @@ def _same_file(path: Path, made: tuple[int, int] | None) -> bool:
     return (st.st_dev, st.st_ino) == made
 
 
+def _remove_tree(path: Path, made: tuple[int, int]) -> str | None:
+    """Remove path if it is still the directory made here; why not, if that failed."""
+    try:
+        if _same_file(path, made):
+            shutil.rmtree(path)
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
 def _keep_failed_logs(
-    engine: str, name: str, logs: Path, scan: Callable[[Path], None]
+    engine: str,
+    name: str,
+    logs: Path,
+    scan: Callable[[Path], None],
+    critical: Callable[[], AbstractContextManager[None]],
 ) -> str:
     """Copy a failed build's generations out into logs, a directory made here
-    for them, and keep them only if scan passes; returns what happened."""
-    try:
-        os.mkdir(logs, 0o700)
-        st = os.lstat(logs)
-    except FileExistsError:
-        return f"Not copying the build files: {logs} already exists"
-    except OSError as exc:
-        return f"Could not copy the build files out of the container: {exc}"
+    for them, and keep them only if scan passes; returns what happened.
+
+    Removing them runs in a critical section, and is reported only once done.
+    """
+    with critical():
+        try:
+            os.mkdir(logs, 0o700)
+            st = os.lstat(logs)
+        except FileExistsError:
+            return f"Not copying the build files: {logs} already exists"
+        except OSError as exc:
+            return f"Could not copy the build files out of the container: {exc}"
     made = (st.st_dev, st.st_ino)
+    rejected = False
     try:
         proc = _run([engine, "cp", f"{name}:{WORK}/generations/.", str(logs)], capture=True)
         if proc.returncode == 0:
@@ -490,20 +516,18 @@ def _keep_failed_logs(
             return f"Copied the build files to {logs}"
         problem = f"Could not copy the build files out of the container: {proc.stderr.strip()}"
     except BundleError as exc:  # the scan found a secret
-        problem = f"{exc}. Deleted the copied build files."
+        problem, rejected = str(exc), True
     except OSError as exc:
         problem = f"Could not copy the build files out of the container: {exc}"
     except BaseException:
-        with suppress(OSError):
-            if _same_file(logs, made):
-                shutil.rmtree(logs)
+        with critical():
+            _remove_tree(logs, made)  # never leave an unchecked copy
         raise
-    try:
-        if _same_file(logs, made):
-            shutil.rmtree(logs)
-    except OSError as exc:
-        return f"{problem} Could not delete {logs}: {exc}"
-    return problem
+    with critical():
+        failure = _remove_tree(logs, made)
+    if failure is not None:
+        return f"{problem}. Could not delete {logs}: {failure}"
+    return f"{problem}. Deleted the copied build files." if rejected else problem
 
 
 def _accept_bundle(
@@ -524,95 +548,33 @@ def _accept_bundle(
     return meta, st.st_size
 
 
-class _Output:
-    """The output file and what is written beside it: "<output>.part", made
-    here just before the bundle is copied out, and a private directory beside
-    it that the engine copies the bundle into (an engine replaces a file it
-    copies onto, so it never writes the .part file itself). Only what this
-    call made is removed: a .part file made by anything else is left alone."""
-
-    def __init__(self, out: Path) -> None:
-        self.out = out
-        self.part = Path(f"{out}.part")
-        self.logs = Path(f"{out}.logs")
-        self._part: tuple[int, int] | None = None  # the .part file made here
-        self._stage: Path | None = None
-
-    def reserve(self) -> Path:
-        """Make the .part file, refusing one that exists, and the private
-        directory; return the path in it to copy the bundle to."""
-        try:
-            fd = os.open(self.part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        except FileExistsError:
-            raise _StepFailed(f"{self.part} already exists; refusing to overwrite it") from None
-        try:
-            st = os.fstat(fd)
-        except BaseException:
-            with suppress(OSError):
-                os.close(fd)
-            with suppress(OSError):
-                os.unlink(self.part)
+def _publish(staged: Path, out: Path) -> None:
+    """Give the checked file the output's name. os.link never replaces a file,
+    so an output that appeared in the meantime refuses the build."""
+    try:
+        os.link(staged, out, follow_symlinks=False)
+    except FileExistsError:
+        raise _StepFailed(f"{out} already exists; refusing to overwrite it") from None
+    except OSError as exc:
+        if exc.errno not in _NO_HARD_LINKS:
             raise
-        self._part = (st.st_dev, st.st_ino)
-        os.close(fd)
-        self._stage = Path(tempfile.mkdtemp(prefix=f".{self.out.name}.", dir=self.out.parent))
-        return self._stage / "bundle.tar.gz"
-
-    def fill(self, staged: Path) -> None:
-        """Move the checked bundle onto the .part file, while that is still the one made here."""
-        st = os.lstat(staged)
-        if not _same_file(self.part, self._part):
-            raise _StepFailed(f"{self.part} was replaced during the build; leaving it alone")
-        os.replace(staged, self.part)
-        self._part = (st.st_dev, st.st_ino)
-
-    def publish(self) -> None:
-        """Link the .part file to the output's name, refusing an output that exists."""
-        exists = f"{self.out} already exists; refusing to overwrite it"
-        try:
-            os.link(self.part, self.out, follow_symlinks=False)
-        except FileExistsError:
-            raise _StepFailed(exists) from None
-        except OSError as exc:
-            if exc.errno not in _NO_HARD_LINKS:
-                raise
-            # A filesystem without hard links: check, then rename.
-            if os.path.lexists(self.out):
-                raise _StepFailed(exists) from None
-            os.replace(self.part, self.out)
-            self._part = None
-
-    def clean_up(self, warn: Callable[[str], None]) -> bool:
-        """Remove the private directory, and the .part file if it is still the
-        one made here (once published, it is a second name for the output)."""
-        ok = True
-        if self._stage is not None:
-            try:
-                shutil.rmtree(self._stage)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                warn(f"Could not remove the temporary directory {self._stage}: {exc}")
-                ok = False
-        try:
-            if _same_file(self.part, self._part):
-                os.unlink(self.part)
-        except OSError as exc:
-            warn(f"Could not remove {self.part}: {exc.strerror}")
-            ok = False
-        return ok
+        raise _StepFailed(
+            f"Cannot write {out}: {out.parent} does not allow hard links "
+            f"({exc.strerror}), which put the bundle in place without ever "
+            "replacing a file. Pass -o with a path in another directory."
+        ) from None
 
 
 def _clean_up(
     engine: str,
     tmp: tempfile.TemporaryDirectory[str] | None,
-    output: _Output,
+    stage: Path | None,
     container: str | None,
     warn: Callable[[str], None],
 ) -> bool:
-    """Remove the temp directory, what was written beside the output, and the
-    container; True when all are gone. The container is removed even if
-    removing the files is interrupted."""
+    """Remove the temp directory, the staging directory beside the output, and
+    the container; True when all are gone. The container is removed even if
+    removing the directories fails."""
     ok = True
     try:
         if tmp is not None:
@@ -621,7 +583,14 @@ def _clean_up(
             except OSError as exc:
                 warn(f"Could not remove the temporary directory {tmp.name}: {exc}")
                 ok = False
-        ok = output.clean_up(warn) and ok
+        if stage is not None:
+            try:
+                shutil.rmtree(stage)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                warn(f"Could not remove the staging directory {stage}: {exc}")
+                ok = False
     finally:
         if container is not None:
             try:
@@ -671,13 +640,15 @@ def _signal_exception(signum: int) -> BaseException:
 
 class _Signals:
     """While a container build runs, SIGTERM raises SystemExit(143) and SIGINT
-    KeyboardInterrupt at once, so the clean-up runs. (Under asyncio.run, a
-    first Ctrl-C would only cancel the main task, which this synchronous
-    build never awaits.) From hold() on, during that clean-up, either signal
-    is only noted, and raised once the clean-up is done.
+    KeyboardInterrupt at once. (Under asyncio.run, a first Ctrl-C would only
+    cancel the main task, which this synchronous build never awaits.)
 
-    Only the main thread may set signal handlers; in any other thread this
-    does nothing. The previous handlers are always restored.
+    Inside critical(), a signal is only noted, and raised when the outermost
+    critical section ends, so that clean-up, the removal of rejected files
+    and publication are never cut short. Once one signal has been raised,
+    later ones are only noted. Only the main thread may set signal handlers;
+    in any other thread none are set. The previous handlers are always
+    restored.
     """
 
     _SIGNALS = (signal.SIGTERM, signal.SIGINT)
@@ -685,22 +656,19 @@ class _Signals:
     def __init__(self) -> None:
         self._main = threading.current_thread() is threading.main_thread()
         self._previous: dict[int, Any] = {}
-        self._noted: int | None = None
+        self._depth = 0
+        self._pending: int | None = None
+        self._raised = False
 
     def __enter__(self) -> _Signals:
         if self._main:
             try:
                 for signum in self._SIGNALS:
-                    self._previous[signum] = signal.signal(signum, self._raise)
+                    self._previous[signum] = signal.signal(signum, self._handle)
             except BaseException:
                 self._restore()
                 raise
         return self
-
-    def hold(self) -> None:
-        if self._main:
-            for signum in self._previous:
-                signal.signal(signum, self._note)
 
     def __exit__(
         self,
@@ -708,24 +676,37 @@ class _Signals:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if not self._main:
-            return
-        self._restore()
-        if self._noted is not None and exc_type is None:
-            raise _signal_exception(self._noted)
+        if self._main:
+            self._restore()
+        if exc_type is None:
+            self._raise_pending()
+
+    @contextmanager
+    def critical(self) -> Iterator[None]:
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+        if self._depth == 0:
+            self._raise_pending()
 
     def _restore(self) -> None:
         for signum, previous in self._previous.items():
             # None: the previous handler was not set from Python.
             signal.signal(signum, signal.SIG_DFL if previous is None else previous)
 
-    def _note(self, signum: int, frame: FrameType | None) -> None:
-        if self._noted is None:
-            self._noted = signum
+    def _raise_pending(self) -> None:
+        if self._pending is not None and not self._raised:
+            self._raised = True
+            raise _signal_exception(self._pending)
 
-    def _raise(self, signum: int, frame: FrameType | None) -> None:
-        self._note(signum, frame)
-        self.hold()  # a second signal must not cut the clean-up short
+    def _handle(self, signum: int, frame: FrameType | None) -> None:
+        if self._depth or self._raised:
+            if self._pending is None:
+                self._pending = signum
+            return
+        self._raised = True
         raise _signal_exception(signum)
 
 
@@ -747,15 +728,16 @@ def run_container_build(
     container, by "<engine> cp" from a private temp directory that is removed
     once it is copied in: no bind mount and no environment variable, and on
     podman no proxy variable either. The container's output reaches the
-    terminal with this machine's secrets replaced. The bundle comes back the
-    same way, and is published only once it reads as a bundle and holds none
-    of those secrets. On every path the temp directory, what this call wrote
-    beside the output and the container are removed; SIGTERM then exits with
-    status 143, and SIGINT raises KeyboardInterrupt. output defaults to
-    "<config stem>-<UTC time>.tar.gz" in the current directory, and nothing
-    is overwritten.
+    terminal with this machine's secrets replaced. The bundle comes back into
+    a private staging directory beside the output, is checked there (it must
+    read as a bundle and hold none of those secrets), and is then linked to
+    the output's name, which never replaces a file. On every path the temp
+    directory, the staging directory and the container are removed; SIGTERM
+    then exits with status 143, and SIGINT raises KeyboardInterrupt. output
+    defaults to "<config stem>-<UTC time>.tar.gz" in the current directory.
     """
-    withheld = sorted(withheld_secrets(config))
+    withheld = sorted(withheld_secrets(config))  # redacted from all output
+    refused = sorted(refusal_secrets(config))  # refuses a bundle or kept logs
     accounts = sorted(account_ids(config))
     redactor = _Redactor(withheld, accounts)
 
@@ -773,19 +755,14 @@ def run_container_build(
     except (ContainerConfigError, OSError) as exc:
         warn(f"Cannot build in a container: {exc}")
         return 1
-    files = _Output(out)
-    refusal = _output_refusal(out, [files.part, files.logs])
+    logs = Path(f"{out}.logs")
+    refusal = _output_refusal(out, [logs])
     if refusal is not None:
         warn(refusal)
         return 1
-    if not _engine_is_running(engine):
-        hint = _START_HINTS.get(engine, _START_HINTS["docker"])
-        warn(f"{engine} is not running or not installed ({hint})")
-        return 1
-    tell(f"Building in a {platform} container from {image} with {engine}")
 
     def scan_logs(path: Path) -> None:
-        scan_tree_for_secrets(path, forbidden_values=withheld, account_ids=accounts)
+        scan_tree_for_secrets(path, forbidden_values=refused, account_ids=accounts)
 
     # Podman passes the host's proxy variables into builds and containers
     # unless told not to. (Docker may add proxy settings of its own, from
@@ -793,12 +770,19 @@ def run_container_build(
     options = ["--platform", platform, *(["--http-proxy=false"] if engine == "podman" else [])]
     name = f"nginx-install-{secrets.token_hex(4)}"
     tmp: tempfile.TemporaryDirectory[str] | None = None
+    stage: Path | None = None
     created: str | None = None  # the container to remove, once one may exist
     published: tuple[dict[str, Any], int] | None = None
     cleaned = False
     with _Signals() as signals:
+        if not _engine_is_running(engine):
+            hint = _START_HINTS.get(engine, _START_HINTS["docker"])
+            warn(f"{engine} is not running or not installed ({hint})")
+            return 1
+        tell(f"Building in a {platform} container from {image} with {engine}")
         try:
-            tmp = tempfile.TemporaryDirectory(prefix="nginx-install-")
+            with signals.critical():
+                tmp = tempfile.TemporaryDirectory(prefix="nginx-install-")
             tag = image_tag(image, platform)
             context = prepare_build_context(Path(tmp.name) / "context", image)
             _step(
@@ -826,24 +810,26 @@ def run_container_build(
             status = _run([engine, "start", "-a", name], redactor=redactor).returncode
             if status != 0:
                 if keep_failed_logs:
-                    warn(_keep_failed_logs(engine, name, files.logs, scan_logs))
+                    warn(_keep_failed_logs(engine, name, logs, scan_logs, signals.critical))
                 raise _StepFailed(f"The build in the container failed (exit status {status})")
-            staged = files.reserve()
+            with signals.critical():
+                stage = Path(tempfile.mkdtemp(prefix=".nginx-install-", dir=out.parent))
+            staged = stage / "bundle.tar.gz"
             _step(
                 [engine, "cp", f"{name}:{_BUNDLE_IN}", str(staged)],
                 "Copying the bundle out of the container",
             )
-            meta, size = _accept_bundle(staged, withheld, accounts)
-            files.fill(staged)
-            files.publish()
-            published = (meta, size)
+            meta, size = _accept_bundle(staged, refused, accounts)
+            with signals.critical():
+                _publish(staged, out)
+                published = (meta, size)
         except _StepFailed as exc:
             warn(str(exc))
         except (BundleError, ValueError, OSError) as exc:
             warn(f"An error occurred: {exc}")
         finally:
-            signals.hold()
-            cleaned = _clean_up(engine, tmp, files, created, warn)
+            with signals.critical():
+                cleaned = _clean_up(engine, tmp, stage, created, warn)
     if published is None:
         return 1
     tell(_summary(out, *published, config_path))

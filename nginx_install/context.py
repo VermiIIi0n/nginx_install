@@ -26,6 +26,7 @@ from rich.progress import Progress
 
 from . import host
 from .sources import (
+    extract_url_refusal_secrets,
     extract_url_secrets,
     is_git_commit_sha,
     normalize_git_url,
@@ -92,6 +93,31 @@ def withheld_secrets(cfg: Config) -> set[str]:
     would match unrelated bytes.
     """
     return config_secrets(cfg) | env_secrets()
+
+
+# Shorter values are left out of refusal_secrets: they match by chance.
+_REFUSAL_MIN_LENGTH = 8
+
+
+def refusal_secrets(cfg: Config) -> set[str]:
+    """The withheld values a bundle, or a build's kept files, is refused for.
+
+    License keys (the config's and MAXMIND_KEY), and the passwords,
+    user:password pairs and sensitive query values in the proxy and installer
+    URLs, each of at least 8 characters. Bare URL user names and shorter
+    values are left out: they are often ordinary words that a build may hold
+    by chance. Output and messages are still redacted with withheld_secrets.
+    """
+    found: set[str] = set()
+    for url in [cfg.network.proxy, *(getattr(inst, "url", None) for inst in cfg.installers)]:
+        if isinstance(url, str) and url:
+            found.update(extract_url_refusal_secrets(url))
+    for inst in cfg.installers:
+        license_key = getattr(inst, "license_key", None)
+        if isinstance(license_key, str) and license_key:
+            found.add(license_key)
+    found |= env_secrets()
+    return {value for value in found if len(value) >= _REFUSAL_MIN_LENGTH}
 
 
 def account_ids(cfg: Config) -> set[str]:

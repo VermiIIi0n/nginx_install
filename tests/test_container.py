@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import stat
 import subprocess
@@ -243,6 +244,9 @@ record = {
 with open(state / "calls.jsonl", "a", encoding="utf-8") as log:
     log.write(json.dumps(record) + "\\n")
 command = argv[1] if len(argv) > 1 else ""
+if command == os.environ.get("FAKE_SIGINT_ON"):
+    os.kill(os.getppid(), signal.SIGINT)  # what Ctrl-C does to nginx-install
+    time.sleep(10)
 if command == "version":
     sys.exit(1 if os.environ.get("FAKE_ENGINE_DOWN") == "1" else 0)
 if command == "build":
@@ -270,9 +274,6 @@ if command == "cp":
         Path(dst, "build.log").write_text(os.environ.get("FAKE_LOG_TEXT", "failed\\n"))
     sys.exit(0)
 if command == "start":
-    if os.environ.get("FAKE_START_SIGINT") == "1":
-        os.kill(os.getppid(), signal.SIGINT)  # what Ctrl-C does to nginx-install
-        time.sleep(10)
     say("FAKE_START_STDOUT", sys.stdout)
     say("FAKE_START_STDERR", sys.stderr)
     sys.exit(2 if os.environ.get("FAKE_START_FAIL") == "1" else 0)
@@ -343,7 +344,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
     monkeypatch.setenv("FAKE_BUNDLE", str(_bundle(tmp_path / "fixture")))
     for var in (
         "FAKE_ENGINE_DOWN", "FAKE_BUILD_FAIL", "FAKE_BUILD_STDOUT", "FAKE_OS",
-        "FAKE_START_FAIL", "FAKE_START_SIGINT", "FAKE_START_STDOUT", "FAKE_START_STDERR",
+        "FAKE_START_FAIL", "FAKE_SIGINT_ON", "FAKE_START_STDOUT", "FAKE_START_STDERR",
         "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -381,8 +382,9 @@ def _build(fake: FakeEngine, **overrides: Any) -> int:
     return run_container_build(**kwargs)
 
 
-def _part(out: Path) -> Path:
-    return Path(f"{out}.part")
+def _beside(engine: FakeEngine) -> list[str]:
+    """The output directory's entries: a staging directory is never left there."""
+    return sorted(p.name for p in engine.out.iterdir())
 
 
 def _container_name(engine: FakeEngine) -> str:
@@ -429,7 +431,7 @@ def test_happy_path_sequence_and_output(
     assert engine.commands() == [
         "version", "build", "run", "create", "cp", "start", "cp", "rm"
     ]
-    assert out.is_file() and not _part(out).exists()
+    assert out.is_file()
     assert stat.S_IMODE(out.stat().st_mode) == 0o644
     assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
     captured = (engine.state / "captured_config.yaml").read_text()
@@ -462,7 +464,8 @@ def test_happy_path_sequence_and_output(
     # onto the reserved .part file itself.
     assert calls[6][:3] == ["docker", "cp", f"{name}:{OUT_DIR}/bundle.tar.gz"]
     staged = Path(calls[6][3])
-    assert staged.parent.parent == engine.out and staged.parent.name.startswith(".")
+    assert staged.parent.parent == engine.out
+    assert staged.parent.name.startswith(".nginx-install-")
     assert calls[7] == ["docker", "rm", "-f", name]
     assert list(engine.scratch.iterdir()) == []
     assert [p.name for p in engine.out.iterdir()] == ["server.tar.gz"]
@@ -556,12 +559,12 @@ def test_output_dir_missing_fails_before_build(
 
 
 @pytest.mark.parametrize("keep_failed_logs", [True, False])
-@pytest.mark.parametrize("existing", ["output", "part", "logs"])
+@pytest.mark.parametrize("existing", ["output", "logs"])
 def test_existing_output_refused_before_engine(
     engine: FakeEngine, capsys: pytest.CaptureFixture[str], existing: str, keep_failed_logs: bool
 ) -> None:
     out = engine.out / "server.tar.gz"
-    path = {"output": out, "part": _part(out), "logs": Path(f"{out}.logs")}[existing]
+    path = {"output": out, "logs": Path(f"{out}.logs")}[existing]
     path.write_bytes(b"keep me")
 
     assert _build(engine, output=out, keep_failed_logs=keep_failed_logs) == 1
@@ -571,34 +574,28 @@ def test_existing_output_refused_before_engine(
     assert engine.calls() == []
 
 
-@pytest.mark.parametrize("start_fails", [False, True])
-def test_part_file_arriving_during_the_build_is_left_alone(
-    engine: FakeEngine,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    start_fails: bool,
+def test_published_file_is_the_file_that_was_checked(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     out = engine.out / "server.tar.gz"
-    if start_fails:
-        monkeypatch.setenv("FAKE_START_FAIL", "1")
-    real_run = container._run
+    checked: list[tuple[Path, int, int]] = []
+    real_scan = container.scan_bundle_for_secrets
 
-    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        if argv[1] == "start":
-            _part(out).write_bytes(b"another build's")  # created while this one runs
-        return real_run(argv, **kwargs)
+    def scan(path: Path, **kwargs: Any) -> None:
+        staged = Path(path)
+        mode = stat.S_IMODE(staged.parent.lstat().st_mode)
+        checked.append((staged, staged.lstat().st_ino, mode))
+        real_scan(path, **kwargs)
 
-    monkeypatch.setattr(container, "_run", run)
+    monkeypatch.setattr(container, "scan_bundle_for_secrets", scan)
 
-    assert _build(engine, output=out) == 1
+    assert _build(engine, output=out) == 0
 
-    assert _part(out).read_bytes() == b"another build's"
-    assert not out.exists()
-    assert engine.commands()[-1] == "rm"
-    if not start_fails:
-        assert "already exists" in capsys.readouterr().err
-        assert engine.commands().count("cp") == 1  # nothing was copied out
-    assert sorted(p.name for p in engine.out.iterdir()) == ["server.tar.gz.part"]
+    ((staged, inode, mode),) = checked
+    assert staged.parent.parent == engine.out and staged.parent.name.startswith(".nginx-install-")
+    assert mode == 0o700
+    assert out.lstat().st_ino == inode
+    assert _beside(engine) == ["server.tar.gz"]
 
 
 def test_output_appearing_during_the_build_is_not_overwritten(
@@ -618,27 +615,33 @@ def test_output_appearing_during_the_build_is_not_overwritten(
 
     assert "already exists" in capsys.readouterr().err
     assert out.read_bytes() == b"someone else's"
-    assert not _part(out).exists()
+    assert _beside(engine) == ["server.tar.gz"]
     assert engine.commands()[-1] == "rm"
 
 
-def test_output_on_a_filesystem_without_hard_links(
-    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("error", [errno.EPERM, errno.ENOTSUP, errno.EXDEV])
+def test_output_directory_without_hard_links_is_refused(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: int,
 ) -> None:
     out = engine.out / "server.tar.gz"
     real_link = os.link
 
     def link(src: Any, dst: Any, **kwargs: Any) -> None:
         if Path(dst) == out:
-            raise OSError(errno.EPERM, "Operation not permitted")
+            raise OSError(error, os.strerror(error))
         real_link(src, dst, **kwargs)
 
     monkeypatch.setattr(os, "link", link)
 
-    assert _build(engine, output=out) == 0
+    assert _build(engine, output=out) == 1
 
-    assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
-    assert [p.name for p in engine.out.iterdir()] == ["server.tar.gz"]
+    err = capsys.readouterr().err
+    assert "hard links" in err and "another directory" in err
+    assert _beside(engine) == []
+    assert engine.commands()[-1] == "rm"
 
 
 @_REMOVED_EXPLICITLY
@@ -690,7 +693,7 @@ def test_container_that_cannot_be_removed_fails_the_build(
     captured = capsys.readouterr()
     assert f"docker rm -f {_container_name(engine)}" in captured.err
     assert out.is_file() and f"Wrote bundle {out}" in captured.out
-    assert not _part(out).exists()
+    assert _beside(engine) == ["server.tar.gz"]
 
 
 @pytest.mark.parametrize("keep_failed_logs", [True, False])
@@ -709,7 +712,7 @@ def test_start_failure_cleans_up_and_keeps_logs(
     name = _container_name(engine)
     commands = engine.commands()
     assert commands[-1] == "rm" and engine.calls()[-1] == ["docker", "rm", "-f", name]
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == (["server.tar.gz.logs"] if keep_failed_logs else [])
     copy_logs = ["docker", "cp", f"{name}:/work/build/generations/.", str(logs)]
     if keep_failed_logs:
         assert engine.calls().index(copy_logs) < len(commands) - 1
@@ -745,6 +748,29 @@ def test_retained_logs_holding_a_secret_are_deleted(
     assert list(engine.out.iterdir()) == []
 
 
+def test_rejected_logs_that_cannot_be_deleted_are_not_reported_deleted(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+    out = engine.out / "server.tar.gz"
+    logs = Path(f"{out}.logs")
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == logs:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    assert _build(engine, output=out, keep_failed_logs=True) == 1
+
+    err = capsys.readouterr().err
+    assert f"Could not delete {logs}" in err and "Deleted" not in err
+    assert LICENSE_KEY not in err
+
+
 def test_attached_engine_output_is_redacted(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -754,7 +780,8 @@ def test_attached_engine_output_is_redacted(
     monkeypatch.setenv("FAKE_BUILD_STDOUT", f"#5 key {LICENSE_KEY[:5]}|{LICENSE_KEY[5:]}\n")
     monkeypatch.setenv(
         "FAKE_START_STDOUT",
-        f"AccountID {ACCOUNT_ID[:3]}|{ACCOUNT_ID[3:]} and {ACCOUNT_ID} objects\n",
+        f"AccountID {ACCOUNT_ID[:3]}|{ACCOUNT_ID[3:]} and {ACCOUNT_ID} objects\n"
+        f'"account_id":\n{" " * 1000}{ACCOUNT_ID}\n',
     )
     monkeypatch.setenv("FAKE_START_STDERR", f"via {PROXY_PASSWORD[:4]}|{PROXY_PASSWORD[4:]}")
 
@@ -763,6 +790,7 @@ def test_attached_engine_output_is_redacted(
     captured = capfd.readouterr()
     assert "#5 key ***\n" in captured.out
     assert f"AccountID *** and {ACCOUNT_ID} objects\n" in captured.out
+    assert f'"account_id":\n{" " * 1000}***\n' in captured.out
     assert captured.err.endswith("via ***")  # held back, then flushed at the end
     for secret in (LICENSE_KEY, PROXY_PASSWORD, f"AccountID {ACCOUNT_ID}"):
         assert secret not in captured.out + captured.err
@@ -772,9 +800,13 @@ def test_redactor_catches_values_split_across_any_feeds() -> None:
     redactor = container._Redactor(["s3cr3t-value", "other"], [ACCOUNT_ID])
     text = (
         f"a s3cr3t-value b {{'account_id': '{ACCOUNT_ID}'}} c {ACCOUNT_ID}7 "
-        f"AccountID {ACCOUNT_ID}\nother\n"
+        f"AccountID {ACCOUNT_ID}\nother\naccount_id:\n\n   {ACCOUNT_ID}\n"
+        f"AccountID {ACCOUNT_ID}7\nAccountID {ACCOUNT_ID}"
     )
-    expected = "a *** b {'account_id': '***'} c 7351937 AccountID ***\n***\n"
+    expected = (
+        "a *** b {'account_id': '***'} c 7351937 AccountID ***\n***\naccount_id:\n\n   ***\n"
+        "AccountID 7351937\nAccountID ***"
+    )
     assert redactor.text(text) == expected
     for step in (1, 2, 3, 7, len(text)):
         sink = io.StringIO()
@@ -795,7 +827,7 @@ def test_interrupt_cleans_up(engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
         _build(engine, output=out)
 
     assert engine.commands() == ["version", "build", "run", "create", "cp", "rm"]
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
     assert list(engine.scratch.iterdir()) == []
 
 
@@ -844,8 +876,29 @@ def test_bundle_holding_a_host_secret_is_refused(
     captured = capsys.readouterr()
     assert "geoip.conf" in captured.err
     assert secret not in captured.out + captured.err
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
     assert engine.commands()[-2:] == ["cp", "rm"]
+
+
+@pytest.mark.parametrize(("staged", "refused"), [("admin", False), ("longpassword", True)])
+def test_host_scan_refuses_only_refusal_grade_secrets(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    staged: str,
+    refused: bool,
+) -> None:
+    # A bare URL user name is redacted from output but never refuses a bundle.
+    cfg = _config()
+    cfg.network.proxy = "http://admin:longpassword@proxy:3128"
+    bundle_path = _bundle(engine.out.parent / "scanned", staged_text=f"user {staged}\n")
+    monkeypatch.setenv("FAKE_BUNDLE", str(bundle_path))
+    out = engine.out / "server.tar.gz"
+
+    assert _build(engine, config=cfg, output=out) == (1 if refused else 0)
+
+    assert _beside(engine) == ([] if refused else ["server.tar.gz"])
+    assert "longpassword" not in capsys.readouterr().err
 
 
 def test_invalid_bundle_from_the_container_is_refused(
@@ -859,7 +912,7 @@ def test_invalid_bundle_from_the_container_is_refused(
     assert _build(engine, output=out) == 1
 
     assert "corrupt or truncated" in capsys.readouterr().err
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
 
 
 def test_readable_archive_that_is_not_a_bundle_is_refused(
@@ -878,7 +931,7 @@ def test_readable_archive_that_is_not_a_bundle_is_refused(
     assert _build(engine, output=out) == 1
 
     assert "no bundle.json" in capsys.readouterr().err
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
     assert list(engine.out.iterdir()) == []
 
 
@@ -889,9 +942,10 @@ def test_readable_archive_that_is_not_a_bundle_is_refused(
         f"account_id: '{ACCOUNT_ID}'",
         f'{{"account_id": {ACCOUNT_ID}}}',
         f"ACCOUNT_ID={ACCOUNT_ID}",
+        f'{{"account_id":\n{" " * 40}"{ACCOUNT_ID}"}}',
         "AccountID 4409716",  # MAXMIND_ID from the environment
     ],
-    ids=["geoip_conf", "yaml", "json", "env_style", "env_maxmind_id"],
+    ids=["geoip_conf", "yaml", "json", "env_style", "json_newline", "env_maxmind_id"],
 )
 def test_bundle_holding_the_account_id_as_an_account_value_is_refused(
     engine: FakeEngine,
@@ -910,7 +964,7 @@ def test_bundle_holding_the_account_id_as_an_account_value_is_refused(
     assert "geoip.conf" in captured.err
     assert ACCOUNT_ID not in captured.out + captured.err
     assert "4409716" not in captured.out + captured.err
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
 
 
 def test_account_id_digits_in_unrelated_text_are_accepted(
@@ -1036,7 +1090,7 @@ def test_sigterm_exits_143_after_cleaning_up(
 
     assert excinfo.value.code == 143
     assert engine.commands() == ["version", "build", "run", "create", "cp", "rm"]
-    assert not out.exists() and not _part(out).exists()
+    assert _beside(engine) == []
     assert list(engine.scratch.iterdir()) == []
 
 
@@ -1092,28 +1146,69 @@ def test_sigterm_handler_only_in_the_main_thread(
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
 
 
-def test_sigint_stops_a_container_build_under_asyncio_run(
-    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("when", ["version", "start", "log_deletion"])
+def test_real_sigint_stops_a_container_build_under_asyncio_run(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    when: str,
 ) -> None:
-    """A real Ctrl-C: the fake start sends SIGINT to this process, then sleeps 10s.
-
-    asyncio.run would only cancel the main task, which this synchronous build
-    never awaits; the build must see KeyboardInterrupt at once.
-    """
-    monkeypatch.setenv("FAKE_START_SIGINT", "1")
+    """A real Ctrl-C under asyncio.run, which alone would only cancel the main
+    task, one this synchronous build never awaits. The engine sends SIGINT to
+    this process, then sleeps 10s; the build must stop at once and clean up."""
     out = engine.out / "server.tar.gz"
-    argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine))]
+    argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine)), "-o", str(out)]
+    if when == "log_deletion":
+        monkeypatch.setenv("FAKE_START_FAIL", "1")
+        monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+        argv.append("--keep-failed-logs")
+        logs = Path(f"{out}.logs")
+        real_rmtree = shutil.rmtree
+
+        def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path) == logs:
+                os.kill(os.getpid(), signal.SIGINT)  # as the rejected logs are deleted
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", rmtree)
+    else:
+        monkeypatch.setenv("FAKE_SIGINT_ON", when)
     before = signal.getsignal(signal.SIGINT)
     started = time.monotonic()
 
     with pytest.raises(KeyboardInterrupt):
-        asyncio.run(cli.main([*argv, "-o", str(out)]))
+        asyncio.run(cli.main(argv))
 
     assert time.monotonic() - started < 8
     assert signal.getsignal(signal.SIGINT) is before
-    assert engine.commands() == ["version", "build", "run", "create", "cp", "start", "rm"]
-    assert not out.exists() and not _part(out).exists()
-    assert list(engine.out.iterdir()) == []
+    assert engine.commands() == {
+        "version": ["version"],
+        "start": ["version", "build", "run", "create", "cp", "start", "rm"],
+        "log_deletion": ["version", "build", "run", "create", "cp", "start", "cp", "rm"],
+    }[when]
+    assert _beside(engine) == []  # nothing published, no staging, no rejected logs
+    assert LICENSE_KEY not in capsys.readouterr().err
+
+
+def test_sigint_during_publication_lets_it_finish(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = engine.out / "server.tar.gz"
+    real_link = os.link
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(dst) == out:
+            os.kill(os.getpid(), signal.SIGINT)
+        real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+
+    with pytest.raises(KeyboardInterrupt):
+        _build(engine, output=out)
+
+    assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
+    assert _beside(engine) == ["server.tar.gz"]
+    assert engine.commands()[-1] == "rm"
 
 
 def _write_config(engine: FakeEngine) -> Path:
