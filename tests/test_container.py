@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from importlib import metadata
 import asyncio
 import errno
+import fcntl
 import io
 import json
 import os
@@ -15,10 +16,12 @@ import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import termios
 import threading
 import time
 from types import SimpleNamespace
@@ -328,6 +331,12 @@ if command == "start":
     for line in range(int(os.environ.get("FAKE_START_LINES", "0"))):
         print("line", line, flush=True)
         time.sleep(0.005)
+    flood = int(os.environ.get("FAKE_START_FLOOD", "0"))
+    while flood > 0:  # far more than any pipe holds
+        sys.stdout.buffer.write(b"x" * 65535 + b"\\n")
+        sys.stdout.buffer.flush()
+        flood -= 65536
+    time.sleep(float(os.environ.get("FAKE_START_SLEEP", "0")))  # silent, and alive
     sys.exit(2 if os.environ.get("FAKE_START_FAIL") == "1" else 0)
 if command == "rm":
     sys.exit(1 if os.environ.get("FAKE_RM_FAIL") == "1" else 0)
@@ -399,7 +408,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
         "FAKE_START_FAIL", "FAKE_START_STDOUT", "FAKE_START_STDERR",
         "FAKE_SIGNAL_ON", "FAKE_SIGNAL_ARG", "FAKE_SIGNAL", "FAKE_SIGNAL_WAIT",
         "FAKE_SIGNAL_IGNORED", "FAKE_SIGNAL_CHATTY", "FAKE_SIGNAL_AFTER",
-        "FAKE_HOLD_ARG", "FAKE_START_LINES",
+        "FAKE_HOLD_ARG", "FAKE_START_LINES", "FAKE_START_FLOOD", "FAKE_START_SLEEP",
         "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
@@ -880,6 +889,55 @@ def test_logs_left_by_an_interrupted_copy_are_reported_before_it_stops_the_build
     err = capsys.readouterr().err
     assert f"Could not delete {logs}" in err and "Permission denied" in err
     assert "unchecked.log" not in err  # names under it were never checked
+    assert engine.commands()[-1] == "rm"
+
+
+@pytest.mark.parametrize("rmtree_does", ["nothing", "fail"])
+@pytest.mark.parametrize("lstat_fails_from", [1, 2, 3])
+def test_logs_that_cannot_even_be_looked_at_leave_the_interruption_to_go_on(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    lstat_fails_from: int,
+    rmtree_does: str,
+) -> None:
+    """SIGINT during the copy; then, as its copy is deleted, os.lstat of it
+    fails with a permission error from the Nth call on. KeyboardInterrupt
+    still goes on, after a warning that names the copy."""
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    monkeypatch.setenv("FAKE_SIGNAL_ON", "cp")
+    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/generations/.")
+    out = engine.out / "server.tar.gz"
+    logs = Path(f"{out}.logs")
+    real_lstat, real_rmtree = os.lstat, shutil.rmtree
+    looked = 0
+
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        nonlocal looked
+        if isinstance(path, (str, os.PathLike)) and Path(path) == logs and _signalled(engine):
+            looked += 1
+            if looked >= lstat_fails_from:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) != logs:
+            real_rmtree(path, *args, **kwargs)
+        elif rmtree_does == "fail":
+            raise PermissionError(errno.EACCES, "Permission denied", str(logs / "unchecked.log"))
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+
+    with _handlers_from_before():
+        with pytest.raises((KeyboardInterrupt, OSError)) as excinfo:
+            _build(engine, output=out, keep_failed_logs=True)
+
+    assert isinstance(excinfo.value, KeyboardInterrupt)
+    assert looked >= 1
+    err = capsys.readouterr().err
+    assert f"Could not delete {logs}" in err
+    assert "unchecked.log" not in err
     assert engine.commands()[-1] == "rm"
 
 
@@ -1631,6 +1689,25 @@ def test_the_first_signal_decides_the_exception(first: str) -> None:
         assert isinstance(excinfo.value, KeyboardInterrupt)
 
 
+@pytest.mark.parametrize("signame", [None, "INT", "TERM"])
+def test_the_signal_decides_over_another_exception(signame: str | None) -> None:
+    with _handlers_from_before():
+        with pytest.raises(BaseException) as excinfo:
+            with container._Signals():
+                if signame is not None:
+                    os.kill(os.getpid(), getattr(signal, f"SIG{signame}"))
+                raise PermissionError(errno.EACCES, "Permission denied")
+
+    if signame is None:
+        assert isinstance(excinfo.value, PermissionError)
+    else:
+        if signame == "TERM":
+            assert isinstance(excinfo.value, SystemExit) and excinfo.value.code == 143
+        else:
+            assert isinstance(excinfo.value, KeyboardInterrupt)
+        assert isinstance(excinfo.value.__cause__, PermissionError)
+
+
 @_REMOVED_EXPLICITLY
 def test_a_signal_during_cleanup_does_not_change_the_exception(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
@@ -1715,6 +1792,117 @@ def test_concurrent_builds_keep_their_signals_apart(
     assert list(engine.scratch.iterdir()) == []
 
 
+def test_write_fd_writes_everything_through_partial_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = bytes(range(256)) * 40
+    real_write = os.write
+    calls = 0
+
+    def write(fd: int, chunk: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
+        return real_write(fd, bytes(chunk[:7]))
+
+    target = tmp_path / "out.bin"
+    with open(target, "wb", buffering=0) as handle, monkeypatch.context() as patch:
+        patch.setattr(os, "write", write)
+        container._write_fd(handle.fileno(), data)
+
+    assert target.read_bytes() == data
+    assert calls > len(data) // 7
+
+
+def test_engine_output_keeps_its_place_after_what_was_buffered(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The output goes to the file descriptors behind sys.stdout and
+    # sys.stderr; what their objects still buffer must reach them first.
+    monkeypatch.setenv("FAKE_START_STDOUT", "during the build\n")
+    monkeypatch.setenv("FAKE_START_STDERR", "a warning from the build\n")
+    paths = {name: tmp_path / f"{name}.txt" for name in ("stdout", "stderr")}
+    streams = {name: open(path, "w", encoding="utf-8") for name, path in paths.items()}
+    try:
+        with monkeypatch.context() as patch:
+            for name, stream in streams.items():
+                stream.write(f"before, on {name}\n")  # buffered, not yet written
+                patch.setattr(sys, name, stream)
+            assert _build(engine, quiet=True) == 0
+    finally:
+        for stream in streams.values():
+            stream.close()
+
+    assert paths["stdout"].read_text() == "before, on stdout\nduring the build\n"
+    assert paths["stderr"].read_text() == "before, on stderr\na warning from the build\n"
+
+
+class _ClosedTerminal(io.TextIOBase):
+    """A terminal whose every write fails, as a closed pipe's does."""
+
+    def __init__(self) -> None:
+        self.failed_at: float | None = None
+
+    def write(self, text: str) -> int:
+        if self.failed_at is None:
+            self.failed_at = time.monotonic()
+        raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+    def flush(self) -> None:
+        pass
+
+
+@_REMOVED_EXPLICITLY
+@pytest.mark.parametrize("stdout", ["stream", "pipe"])
+def test_a_failed_write_stops_the_build_while_the_engine_is_silent(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stdout: str,
+) -> None:
+    """start prints, then stays alive and silent for 10s. Writing its output
+    fails: the build stops at once with that error, and cleans up."""
+    monkeypatch.setenv("FAKE_START_STDOUT", "x" * 4096 + "\n")  # more than is held back
+    monkeypatch.setenv("FAKE_START_SLEEP", "10")
+    terminal: Any
+    if stdout == "stream":  # no file descriptor: written through the object
+        terminal = _ClosedTerminal()
+    else:  # written to the file descriptor: a pipe whose reader has gone
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        terminal = open(write_end, "w", encoding="utf-8")
+    monkeypatch.setattr(sys, "stdout", terminal)  # quiet: only start writes to it
+    started: list[float] = []
+    real_run = container._run
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "start":
+            started.append(time.monotonic())
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(container, "_run", run)
+
+    try:
+        rc = _build(engine, output=engine.out / "server.tar.gz", quiet=True)
+        stopped = time.monotonic()
+    finally:
+        if stdout == "pipe":
+            terminal.close()
+
+    assert rc == 1
+    # From the failed write; for the pipe, from start's launch.
+    if stdout == "stream":
+        assert terminal.failed_at is not None
+        assert stopped - terminal.failed_at < 1
+    else:
+        assert stopped - started[0] < 2
+    assert "Broken pipe" in capsys.readouterr().err
+    assert engine.commands()[-2:] == ["start", "rm"]
+    assert _beside(engine) == []
+    assert list(engine.scratch.iterdir()) == []
+
+
 class _BlockedTerminal(io.TextIOBase):
     """A terminal that blocks every write until released (10s at most). On
     its first write it sends this process SIGINT, after delay seconds."""
@@ -1778,6 +1966,158 @@ def test_a_blocked_terminal_does_not_hold_up_a_signal(
     assert len(terminal.written) == 1  # what was queued was dropped
     assert engine.commands()[-2:] == ["start", "rm"]
     assert _beside(engine) == []
+    assert list(engine.scratch.iterdir()) == []
+
+
+def test_sigterm_handler_only_in_the_main_thread(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
+    seen: list[Any] = []
+    real_run = container._run
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "start":
+            seen.append((signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(container, "_run", run)
+    results: list[int] = []
+    thread = threading.Thread(target=lambda: results.append(_build(engine)))
+    thread.start()
+    thread.join()
+
+    assert results == [0]
+    assert seen == [before]
+    assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+@pytest.mark.parametrize("when", ["version", "start", "log_deletion"])
+def test_real_sigint_stops_a_container_build_under_asyncio_run(
+    engine: FakeEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    when: str,
+) -> None:
+    """A real Ctrl-C under asyncio.run, which alone would only cancel the main
+    task, one this synchronous build never awaits. The engine sends SIGINT to
+    this process, then waits 10s to be sent it in turn; the build must pass it
+    on, stop, and clean up."""
+    out = engine.out / "server.tar.gz"
+    argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine)), "-o", str(out)]
+    if when == "log_deletion":
+        monkeypatch.setenv("FAKE_START_FAIL", "1")
+        monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+        argv.append("--keep-failed-logs")
+        logs = Path(f"{out}.logs")
+        real_rmtree = shutil.rmtree
+
+        def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+            if Path(path) == logs:
+                os.kill(os.getpid(), signal.SIGINT)  # as the rejected logs are deleted
+            real_rmtree(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", rmtree)
+    else:
+        monkeypatch.setenv("FAKE_SIGNAL_ON", when)
+    before = signal.getsignal(signal.SIGINT)
+    started = time.monotonic()
+
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(cli.main(argv))
+
+    assert time.monotonic() - started < 8
+    assert signal.getsignal(signal.SIGINT) is before
+    assert _signalled(engine) == ([] if when == "log_deletion" else ["SIGINT"])
+    assert engine.commands() == {
+        "version": ["version"],
+        "start": ["version", "build", "run", "create", "cp", "start", "rm"],
+        "log_deletion": ["version", "build", "run", "create", "cp", "start", "cp", "rm"],
+    }[when]
+    assert _beside(engine) == []  # nothing published, no staging, no rejected logs
+    assert LICENSE_KEY not in capsys.readouterr().err
+
+
+def test_sigint_during_publication_lets_it_finish(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = engine.out / "server.tar.gz"
+    real_link = os.link
+
+    def link(src: Any, dst: Any, **kwargs: Any) -> None:
+        if Path(dst) == out:
+            os.kill(os.getpid(), signal.SIGINT)
+        real_link(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "link", link)
+
+    with _handlers_from_before():
+        with pytest.raises(KeyboardInterrupt):
+            _build(engine, output=out)
+
+    assert out.read_bytes() == Path(os.environ["FAKE_BUNDLE"]).read_bytes()
+    assert _beside(engine) == ["server.tar.gz"]
+    assert engine.commands()[-1] == "rm"
+
+
+_CLI = """\
+import sys
+sys.path.insert(0, sys.argv[1])
+from nginx_install.cli import run
+raise SystemExit(run(sys.argv[2:]))
+"""
+
+
+def _bytes_in_pipe(fd: int) -> int:
+    return int(struct.unpack("i", fcntl.ioctl(fd, termios.FIONREAD, b"\0" * 4))[0])
+
+
+def test_sigint_with_stdout_a_full_pipe_exits_as_interrupted(engine: FakeEngine) -> None:
+    """The CLI in a process of its own, its stdout a pipe this test never
+    reads: start floods it until the output thread blocks on the full pipe.
+    SIGINT then stops the build, which cleans up, and the process exits as
+    interrupted: never aborted at shutdown by a lock the blocked thread holds."""
+    root = Path(__file__).resolve().parents[1]
+    out = engine.out / "server.tar.gz"
+    env = {**os.environ, "FAKE_START_FLOOD": str(8 << 20), "TMPDIR": str(engine.scratch)}
+    argv = [
+        sys.executable, "-I", "-c", _CLI, str(root),
+        "build", "--container", "debian:13", "-c", str(_write_config(engine)), "-o", str(out),
+    ]
+    errors = engine.state / "cli-stderr"
+    with open(errors, "wb") as err:
+        cli_proc = subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err, env=env
+        )
+    assert cli_proc.stdout is not None
+    try:
+        # Full: well past the first line, and no longer growing.
+        held, since = -1, time.monotonic()
+        deadline = since + 30
+        while True:
+            assert time.monotonic() < deadline, "stdout never filled"
+            now = _bytes_in_pipe(cli_proc.stdout.fileno())
+            if now != held:
+                held, since = now, time.monotonic()
+            elif held >= 8192 and time.monotonic() - since >= 0.5:
+                break
+            time.sleep(0.05)
+        assert cli_proc.poll() is None
+        cli_proc.send_signal(signal.SIGINT)
+        status = cli_proc.wait(10)
+    finally:
+        if cli_proc.poll() is None:
+            cli_proc.kill()
+            cli_proc.wait()
+        cli_proc.stdout.close()
+
+    stderr = errors.read_text(errors="replace")
+    assert status in (-signal.SIGINT, 130), (status, stderr[-2000:])
+    assert "Fatal Python error" not in stderr
+    assert "KeyboardInterrupt" in stderr
+    assert engine.commands()[-2:] == ["start", "rm"]
+    assert engine.calls()[-1][:3] == ["docker", "rm", "-f"]
+    assert _beside(engine) == []  # no staging directory, nothing published
     assert list(engine.scratch.iterdir()) == []
 
 

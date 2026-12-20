@@ -15,6 +15,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import select
 import selectors
 import shlex
 import shutil
@@ -298,17 +299,39 @@ class _Redactor:
         return _RedactingWriter(self, sink)
 
 
+def _fileno(stream: TextIO) -> int | None:
+    """stream's file descriptor, if it has one."""
+    try:
+        return stream.fileno()
+    except (OSError, ValueError):  # io.UnsupportedOperation is both
+        return None
+
+
+def _write_fd(fd: int, data: bytes) -> None:
+    """Write all of data to fd by os.write. A write blocked on a full pipe
+    then holds no lock of a Python stream object, which CPython must take
+    to shut down: a daemon thread holding one would abort it."""
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[os.write(fd, view) :]
+        except BlockingIOError:  # a non-blocking descriptor, full for now
+            select.select([], [fd], [])
+
+
 class _RedactingWriter:
-    """Passes one stream of engine output on to sink as text, with the secrets
-    replaced. What may still be part of a secret waits for the next feed, or
-    for close(): the last holdback bytes, and digits after an account key, no
-    more of them than the longest id has."""
+    """Passes one stream of engine output on to sink, with the secrets
+    replaced: as bytes to its file descriptor (see _write_fd), or as text
+    through the object if it has none. What may still be part of a secret
+    waits for the next feed, or for close(): the last holdback bytes, and
+    digits after an account key, no more of them than the longest id has."""
 
     def __init__(self, redactor: _Redactor, sink: TextIO) -> None:
         self._literals = redactor.literals
         self._holdback = redactor.holdback
         self._accounts = AccountMatcher(redactor.account_ids)
         self._sink = sink
+        self._fd = _fileno(sink)
         self._pending = b""
         self._start = 0  # the stream offset of _pending[0]
         self._ids: list[tuple[int, int]] = []  # account ids found and not yet passed on
@@ -360,7 +383,11 @@ class _RedactingWriter:
             parts.append(data[pos:limit])
         self._pending, self._start = data[limit:], base + limit
         self._ids = [(start, end) for start, end in self._ids if start >= self._start]
-        text = self._decoder.decode(b"".join(parts), final=final)
+        out = b"".join(parts)
+        if self._fd is not None:
+            _write_fd(self._fd, out)
+            return
+        text = self._decoder.decode(out, final=final)
         if text:
             self._sink.write(text)
             self._sink.flush()
@@ -514,11 +541,15 @@ class _Output:
             except queue.Full:
                 pass
 
+    def raise_error(self) -> None:
+        """Raise what writing raised, if anything: then nothing more is written."""
+        if self._error is not None:
+            raise self._error
+
     def _check(self) -> None:
         if self._signals is not None:
             self._signals.check()
-        if self._error is not None:
-            raise self._error
+        self.raise_error()
 
     def _dropping(self) -> bool:
         signalled = self._signals is not None and self._signals.pending is not None
@@ -553,9 +584,15 @@ def _forward(
 
     A thread of its own does the writing (see _Output), so a signal is
     raised right after each read, and while the output waits for a slow or
-    blocked terminal, never later; the output still to come is dropped.
+    blocked terminal, never later; the output still to come is dropped. A
+    failed write is raised within _POLL_SECONDS, even while proc is silent.
+    The output goes to the file descriptors behind sys.stdout and
+    sys.stderr, which are flushed first, so it keeps its place after what
+    they already hold (see _RedactingWriter).
     """
     assert proc.stdout is not None and proc.stderr is not None
+    sys.stdout.flush()
+    sys.stderr.flush()
     writers = {
         proc.stdout.fileno(): redactor.writer(sys.stdout),
         proc.stderr.fileno(): redactor.writer(sys.stderr),
@@ -567,6 +604,7 @@ def _forward(
                 selector.register(fd, selectors.EVENT_READ)
             while selector.get_map():
                 ready = selector.select(_POLL_SECONDS)
+                output.raise_error()  # on every turn, idle ones too
                 for key, _ in ready:
                     data = os.read(key.fd, _READ_SIZE)
                     if signals is not None:
@@ -659,40 +697,40 @@ def _identity(path: Path) -> tuple[int, int]:
     return (st.st_dev, st.st_ino)
 
 
-def _same_file(path: Path, made: tuple[int, int] | None) -> bool:
-    """Whether path is still the file or directory made here (see _identity)."""
-    if made is None:
-        return False
-    try:
-        return _identity(path) == made
-    except FileNotFoundError:
-        return False
-
-
 def _remove_tree(path: Path, made: tuple[int, int] | None) -> str | None:
     """Remove path if it is still the directory made here (see _identity);
     without made, only if it is empty. None once os.lstat finds it gone,
-    else why it is still there: never the name of a file in it, which may
-    not have been checked for secrets."""
+    else why it is still there. Never raises OSError: a failure to look at
+    it, as well as to remove it, is a reason. A reason never names a file in
+    it, which may not have been checked for secrets."""
+    try:
+        st = os.lstat(path)  # the one look at it before removing it
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return _reason(exc)
+    if made is not None and (st.st_dev, st.st_ino) != made:
+        return "another file has taken its place, and was left alone"
     problem: str | None = None
     try:
         if made is None:
             os.rmdir(path)
-        elif _same_file(path, made):
+        else:
             shutil.rmtree(path)
     except OSError as exc:
-        problem = exc.strerror or type(exc).__name__
+        problem = _reason(exc)
     try:
         os.lstat(path)
     except FileNotFoundError:
         return None
     except OSError as exc:
-        return exc.strerror or type(exc).__name__
-    if problem is not None:
-        return problem
-    if made is not None and not _same_file(path, made):
-        return "another file has taken its place, and was left alone"
-    return "it is still there"
+        return problem or _reason(exc)
+    return problem or "it is still there"
+
+
+def _reason(exc: OSError) -> str:
+    """Why exc came, without the file it names."""
+    return exc.strerror or type(exc).__name__
 
 
 def _keep_failed_logs(
@@ -892,8 +930,10 @@ class _Signals:
     would otherwise only cancel the main task, which this synchronous build
     never awaits.)
 
-    In any other thread no handler is set, and no signal ever comes to the
-    build's _Signals. The previous handlers are always restored.
+    On the way out, the first signal's exception replaces any other one
+    leaving the build. In any other thread no handler is set, and no signal
+    ever comes to the build's _Signals. The previous handlers are always
+    restored.
     """
 
     _SIGNALS = (signal.SIGTERM, signal.SIGINT)
@@ -921,8 +961,13 @@ class _Signals:
         tb: TracebackType | None,
     ) -> None:
         self._restore()
-        if exc_type is None:
-            self.check()
+        if self.pending is None:
+            return
+        # The first signal decides what the build stops with, whatever else
+        # (a failure as it cleaned up, say) is on its way out.
+        signalled = _signal_exception(self.pending)
+        if type(exc) is not type(signalled):
+            raise signalled from exc
 
     def check(self) -> None:
         """Raise the signal that has come, if one has."""
