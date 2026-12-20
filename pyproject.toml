@@ -77,7 +77,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 asyncio_default_test_loop_scope = "function"
 markers = [
-    "real_buildenv: run the real collect_build_env instead of the conftest stub",
+    "real_buildenv: run the real collect_build_env and current_host_facts instead of the conftest stubs",
 ]
 addopts = "--verbose --cov-report term --cov nginx_install"
 

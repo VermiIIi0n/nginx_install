@@ -523,6 +523,25 @@ def _read_c_string(buf: bytes, offset: int) -> str:
     return buf[offset:end].decode("utf-8", errors="replace")
 
 
+def elf_machine(path: Path) -> int:
+    """Return the ELF header's e_machine without executing the file.
+
+    Raises ValueError if the file is not ELF.
+    """
+    with path.open("rb") as fh:
+        head = fh.read(20)
+    if (
+        len(head) < 20
+        or head[:4] != b"\x7fELF"
+        or head[4] not in (1, 2)  # EI_CLASS
+        or head[5] not in (1, 2)  # EI_DATA
+    ):
+        raise ValueError(f"{path} is not an ELF file")
+    endian = "<" if head[5] == 1 else ">"
+    machine: int = struct.unpack_from(f"{endian}H", head, 18)[0]
+    return machine
+
+
 def parse_elf_needed_libraries(source: bytes | Path) -> tuple[list[str], list[str]]:
     """Parse ELF DT_NEEDED shared libraries and DT_RPATH/DT_RUNPATH without executing the binary.
 

@@ -17,7 +17,7 @@ from typing import Any, Literal, cast
 from semantic_version import SimpleSpec, Version
 import yaml
 
-from . import __version__
+from . import __version__, buildenv
 from ._plugin_worker import run_plugin_validate_in_worker
 from .buildenv import collect_build_env
 from .config import Config, config_error_summary
@@ -547,6 +547,10 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
         )
 
 
+def _staged_path(stage_dir: Path, path: Path) -> Path:
+    return stage_dir.resolve() / os.path.normpath(str(path)).lstrip("/")
+
+
 def _verify_staged_nginx_binary(
     stage_dir: Path,
     inventory: dict[str, dict[str, Any]],
@@ -565,7 +569,7 @@ def _verify_staged_nginx_binary(
             f"executable at {norm_sbin}"
         )
 
-    staged_bin = stage_dir.resolve() / norm_sbin.lstrip("/")
+    staged_bin = _staged_path(stage_dir, sbin_path)
     if staged_bin.is_symlink() or not staged_bin.is_file():
         raise WorkspaceError(
             f"Staged NGINX executable is missing or not a regular file: {norm_sbin}"
@@ -826,10 +830,23 @@ class _WorkspaceSession:
             return root
 
         path = self.open_existing(root)
-        if self.generation is None:
-            raise WorkspaceError(f"Workspace {root} has no published build generation")
-        self.prebuilt = _validate_prebuilt(self.generation, self.config)
+        self.prebuilt = self.check_prebuilt(root, self.generation)
         return path
+
+    def check_prebuilt(self, root: Path, generation: Generation | None) -> dict[str, Any]:
+        """Validate the published build and refuse it if this server differs."""
+        if generation is None:
+            raise WorkspaceError(f"Workspace {root} has no published build generation")
+        meta = _validate_prebuilt(generation, self.config)
+        warnings = buildenv.check_host_matches_build(
+            meta,
+            _staged_path(generation.stage_dir, self.config.core.sbin_path),
+            buildenv.current_host_facts(),
+        )
+        if not self.args.quiet:
+            for warning in warnings:
+                sys.stderr.write(f"Warning: {warning}\n")
+        return meta
 
     def for_build(self, user: str) -> Path:
         root = self.root
@@ -867,6 +884,15 @@ class _WorkspaceSession:
         owner = user if plugins else None
         root = self.root
         if self.args.dry:
+            if (
+                self.args.action == "install"
+                and self.args.no_build
+                and root is not None
+                and is_managed_workspace(root)
+            ):
+                # Read-only: no operation lock and no writes.
+                workspace = Workspace.open_or_create(root, allow_create=False)
+                self.check_prebuilt(root, workspace.get_current_generation())
             return self.scratch("dry", owner)
         if self.args.action == "uninstall":
             scratch = self.scratch("uninstall", owner)

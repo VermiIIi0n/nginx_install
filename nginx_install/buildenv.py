@@ -7,10 +7,13 @@ import platform
 import re
 import shlex
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from . import __version__, cpu
+from .sources import elf_machine
+from .workspace import WorkspaceError
 
 if TYPE_CHECKING:
     from .context import Context
@@ -18,6 +21,9 @@ if TYPE_CHECKING:
 SUPPORTED_OS: frozenset[tuple[str, str]] = frozenset(
     {("debian", "13"), ("ubuntu", "24.04"), ("ubuntu", "26.04")}
 )
+
+# platform.machine() -> ELF e_machine (EM_X86_64, EM_AARCH64)
+_ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 
 _CFLAGS_LINE = re.compile(r"^CFLAGS\s*=(.*)$", re.MULTILINE)
 
@@ -142,3 +148,112 @@ def collect_build_env(ctx: Context) -> dict[str, Any]:
         "required_cpu_features": required_cpu_features(ctx),
         "configure_cpu_shim": ctx.configure_cpu_shim,
     }
+
+
+@dataclass(frozen=True)
+class HostFacts:
+    """What a prebuilt nginx must match on the server it is installed on."""
+
+    os_id: str
+    os_version_id: str
+    dpkg_arch: str | None
+    machine: str
+    cpu_flags: frozenset[str]
+
+
+def current_host_facts() -> HostFacts:
+    osr = read_os_release()
+    try:
+        flags = cpu.cpuinfo_flags()
+    except OSError:
+        flags = frozenset()
+    return HostFacts(
+        os_id=osr.get("ID", ""),
+        os_version_id=osr.get("VERSION_ID", ""),
+        dpkg_arch=_dpkg_arch(),
+        machine=platform.machine(),
+        cpu_flags=flags,
+    )
+
+
+def _recorded(env: dict[str, Any], key: str) -> str | None:
+    value = env.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _describe(*parts: str | None) -> str:
+    return " ".join(p for p in parts if p) or "unknown"
+
+
+def check_host_matches_build(
+    meta: dict[str, Any], staged_sbin: Path, host: HostFacts
+) -> list[str]:
+    """Refuse a prebuilt nginx made for another OS, architecture or CPU.
+
+    Returns warnings; raises WorkspaceError on a mismatch. Keys missing from
+    build_env are not checked.
+    """
+    env = meta.get("build_env")
+    if env is None:
+        return [
+            "Prebuilt workspace records no build environment (built by an older "
+            "nginx-install); its OS, architecture and CPU were not checked "
+            "against this server"
+        ]
+    if not isinstance(env, dict):
+        raise WorkspaceError("Workspace generation build_env must be a mapping")
+
+    built_id = _recorded(env, "os_id")
+    built_ver = _recorded(env, "os_version_id")
+    if (built_id is not None and built_id != host.os_id) or (
+        built_ver is not None and built_ver != host.os_version_id
+    ):
+        raise WorkspaceError(
+            f"Refusing prebuilt nginx: built on {_describe(built_id, built_ver)}, "
+            f"this server is {_describe(host.os_id, host.os_version_id)}"
+        )
+
+    built_arch = _recorded(env, "dpkg_arch")
+    if built_arch is not None and host.dpkg_arch and built_arch != host.dpkg_arch:
+        raise WorkspaceError(
+            "Refusing prebuilt nginx for another architecture: built for "
+            f"{built_arch}/{_describe(_recorded(env, 'machine'))}, "
+            f"this server is {host.dpkg_arch}/{_describe(host.machine)}"
+        )
+    expected = _ELF_MACHINES.get(host.machine)
+    if expected is not None:
+        try:
+            actual = elf_machine(staged_sbin)
+        except (OSError, ValueError) as exc:
+            raise WorkspaceError(
+                f"Cannot check the architecture of the staged nginx: {exc}"
+            ) from exc
+        if actual != expected:
+            names = {v: k for k, v in _ELF_MACHINES.items()}
+            raise WorkspaceError(
+                "Refusing prebuilt nginx for another architecture: built for "
+                f"{names.get(actual, 'unknown')} (ELF machine {actual}), "
+                f"this server is {host.machine} (ELF machine {expected})"
+            )
+
+    required = env.get("required_cpu_features")
+    if required is not None:
+        if not isinstance(required, list) or not all(isinstance(f, str) for f in required):
+            raise WorkspaceError(
+                "Workspace build_env required_cpu_features must be a list of strings"
+            )
+        missing = sorted(set(required) - host.cpu_flags)
+        if missing:
+            raise WorkspaceError(
+                f"Refusing prebuilt nginx: this server's CPU lacks {', '.join(missing)} "
+                f"required by target_cpu {_describe(_recorded(env, 'target_cpu'))}"
+            )
+
+    warnings: list[str] = []
+    built_pkg = _recorded(env, "package_version")
+    if built_pkg is not None and built_pkg != __version__:
+        warnings.append(
+            f"Prebuilt nginx was built by nginx-install {built_pkg}; "
+            f"this is nginx-install {__version__}"
+        )
+    return warnings
