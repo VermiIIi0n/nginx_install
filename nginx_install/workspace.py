@@ -166,12 +166,17 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) -
         raise
 
 
-def _read_workspace_json(path: Path, what: str) -> Any:
+def _read_workspace_json(
+    path: Path,
+    what: str,
+    *,
+    missing: tuple[type[OSError], ...] = (FileNotFoundError,),
+) -> Any:
     """Parse a workspace JSON file found and read through a single open.
 
     There is no separate lookup that could hide an error, and the outcome is
     classified here, with the OSError kept as __cause__:
-    - missing: WorkspaceMissingError;
+    - missing (one of the missing errors): WorkspaceMissingError;
     - permission denied: WorkspaceReadError;
     - a symlink: WorkspaceError ("Refusing to read symlinked ...");
     - a directory, another non-regular file or any other OSError: WorkspaceError;
@@ -192,7 +197,7 @@ def _read_workspace_json(path: Path, what: str) -> Any:
                 chunks.append(chunk)
         finally:
             os.close(fd)
-    except (FileNotFoundError, NotADirectoryError) as exc:
+    except missing as exc:
         raise WorkspaceMissingError(f"{what.capitalize()} missing at {path}") from exc
     except OSError as exc:
         if exc.errno == errno.ELOOP:
@@ -206,7 +211,10 @@ def _read_workspace_json(path: Path, what: str) -> Any:
 
 def _read_marker_json(root: Path) -> dict[str, Any]:
     marker = root / WORKSPACE_MARKER
-    data = _read_workspace_json(marker, "workspace marker")
+    # ENOTDIR too: a regular file given as the build directory has no marker.
+    data = _read_workspace_json(
+        marker, "workspace marker", missing=(FileNotFoundError, NotADirectoryError)
+    )
     if (
         not isinstance(data, dict)
         or data.get("owner") != "nginx_install"
@@ -697,7 +705,7 @@ def validate_legacy_build_dir(build_dir: Path, flavor: str) -> Path:
     return nginx_src
 
 
-def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation | None:
+def _current_generation_id(marker_data: dict[str, Any]) -> str | None:
     val = marker_data.get("current")
     if val is None:
         return None
@@ -706,36 +714,66 @@ def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation |
         raise WorkspaceError(
             f"Workspace current generation {cid!r} is not in recorded generations"
         )
+    return cid
+
+
+def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation | None:
+    cid = _current_generation_id(marker_data)
+    if cid is None:
+        return None
     gen_dir = _safe_generation_path(root, cid)
     if not gen_dir.is_dir():
         return None
     return Generation(root, cid)
 
 
+def _lookup_managed_dir(path: Path, what: str) -> bool:
+    """lstat a managed directory once and classify that one result.
+
+    False means it does not exist. A permission problem raises
+    WorkspaceReadError. A symlink, anything else that is not a directory, or
+    any other OSError raises WorkspaceError chained from an OSError, so the
+    dry run refuses it as a real run does.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _checked_path_error(f"{what} {path}", exc) from exc
+    if stat.S_ISDIR(st.st_mode):
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        message = f"Refusing to traverse symlinked {what}: {path}"
+    else:
+        message = f"{what.capitalize()} is not a directory: {path}"
+    raise WorkspaceError(message) from NotADirectoryError(
+        errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path)
+    )
+
+
 def read_current_generation(root: Path) -> Generation | None:
     """Return the published generation without locking, creating or writing anything.
 
     None means nothing is published. A missing marker raises
-    WorkspaceMissingError, the only one this raises. A published generation
-    whose directory is gone raises WorkspaceError; one whose directory
-    cannot be looked up raises the classified error, with its OSError cause.
+    WorkspaceMissingError, the only one this raises. The generations
+    directory and the generation's own directory are each looked up once
+    (_lookup_managed_dir): if either is gone, the generation is dangling
+    and a WorkspaceError with no OSError cause is raised.
     """
     resolved = root.resolve()
     marker_data = _read_marker_json(resolved)
-    generation = _current_generation(resolved, marker_data)
-    if generation is None and marker_data.get("current") is not None:
-        gen_dir = Generation(resolved, str(marker_data["current"])).root
-        try:
-            # is_dir() reports a lookup error as "not a directory"; stat
-            # again to tell a missing directory from one that cannot be read.
-            os.stat(gen_dir)
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        except OSError as exc:
-            raise _checked_path_error(f"generation directory {gen_dir}", exc) from exc
+    cid = _current_generation_id(marker_data)
+    if cid is None:
+        return None
+    generation = Generation(resolved, cid)
+    gen_dir = generation.root
+    if not (
+        _lookup_managed_dir(gen_dir.parent, "generations directory")
+        and _lookup_managed_dir(gen_dir, "generation directory")
+    ):
         raise WorkspaceError(
-            f"Workspace {resolved} current generation "
-            f"{marker_data['current']!r} has no directory"
+            f"Workspace {resolved} current generation {cid!r} has no directory"
         )
     return generation
 

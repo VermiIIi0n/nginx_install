@@ -551,6 +551,7 @@ _SKIPPED = "prebuilt checks were skipped in the dry run"
         pytest.param("unreadable_staged_binary", marks=_AS_ROOT),
         pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
         pytest.param("unreadable_stage_root", marks=_AS_ROOT),
+        pytest.param("unreadable_generations", marks=_AS_ROOT),
         "invalid_marker",
         "dangling_generation",
         "elf_read_error",
@@ -576,6 +577,7 @@ async def test_dry_run_read_failures_warn_and_continue(
         "unreadable_staged_binary": gen.stage_dir / "usr" / "sbin" / "nginx",
         "unreadable_stage_dir": gen.stage_dir / "usr" / "sbin",
         "unreadable_stage_root": gen.stage_dir,
+        "unreadable_generations": gen.root.parent,
     }.get(failure)
     if failure == "invalid_marker":
         (ws_dir / workspace.WORKSPACE_MARKER).write_text("{", encoding="utf-8")
@@ -751,7 +753,7 @@ async def test_dry_run_validation_failures_still_refuse(
     assert _SKIPPED not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("kind", ["legacy_dir", "missing_dir"])
+@pytest.mark.parametrize("kind", ["legacy_dir", "missing_dir", "regular_file"])
 async def test_dry_run_on_readable_dir_without_marker_is_silent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -762,6 +764,9 @@ async def test_dry_run_on_readable_dir_without_marker_is_silent(
     if kind == "legacy_dir":
         build_dir.mkdir()
         (build_dir / "keep.bin").write_bytes(b"keep")
+    elif kind == "regular_file":
+        # Opening the marker under it gives ENOTDIR: still "no marker here".
+        build_dir.write_bytes(b"keep")
     cfg = Config()
     cfg.installers = []
     cfg_path = tmp_path / "config.yaml"
@@ -873,22 +878,26 @@ def _named(path: Any, name: str) -> bool:
     return isinstance(path, (str, os.PathLike)) and os.path.basename(os.fspath(path)) == name
 
 
-def _fail_lookup(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
-    """Fail with EIO every stat or open that looks up a path called name."""
-    real_stat, real_open = os.stat, os.open
+def _fail_lookup(monkeypatch: pytest.MonkeyPatch, name: str, *, times: int | None = None) -> None:
+    """Fail with EIO the stat, lstat or open lookups of a path called name.
 
-    def _stat(path: Any, *a: Any, **k: Any) -> os.stat_result:
-        if _named(path, name):
-            _raise_eio()
-        return real_stat(path, *a, **k)
+    With times, only that many lookups fail; later ones succeed.
+    """
+    real = {fn: getattr(os, fn) for fn in ("stat", "lstat", "open")}
+    failed = 0
 
-    def _open(path: Any, *a: Any, **k: Any) -> int:
-        if _named(path, name):
-            _raise_eio()
-        return real_open(path, *a, **k)
+    def _wrap(fn: str) -> Any:
+        def _lookup(path: Any, *a: Any, **k: Any) -> Any:
+            nonlocal failed
+            if _named(path, name) and (times is None or failed < times):
+                failed += 1
+                _raise_eio()
+            return real[fn](path, *a, **k)
 
-    monkeypatch.setattr(os, "stat", _stat)
-    monkeypatch.setattr(os, "open", _open)
+        return _lookup
+
+    for fn in real:
+        monkeypatch.setattr(os, fn, _wrap(fn))
 
 
 def _fail_read(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
@@ -927,7 +936,11 @@ def _fail_read(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
         "meta_is_directory",
         "meta_is_fifo",
         "meta_is_symlink",
+        "meta_parent_is_file",
         "generation_lookup",
+        "generation_lookup_once",
+        "generation_is_file",
+        "generation_is_symlink",
         "staged_file",
         "elf_header",
         "root",
@@ -953,12 +966,35 @@ async def test_dry_run_other_os_errors_refuse(
         "meta": gen.meta_path,
         "generation": gen.root,
     }.get(target)
-    if step == "lookup":
+    moved_gen = tmp_path / "moved_gen"
+    if step in ("lookup", "lookup_once"):
         assert path is not None
-        _fail_lookup(monkeypatch, path.name)
+        # lookup_once: a single failing lookup must not be retried away.
+        _fail_lookup(monkeypatch, path.name, times=1 if step == "lookup_once" else None)
     elif step == "read":
         assert path is not None
         _fail_read(monkeypatch, path.name)
+    elif step == "parent_is_file":
+        # The generation directory is found, then turns into a regular file
+        # before meta.json is opened: ENOTDIR is not "missing".
+        real_open = os.open
+
+        def _open(p: Any, *a: Any, **k: Any) -> int:
+            if _named(p, workspace.META_FILENAME) and not moved_gen.exists():
+                gen.root.rename(moved_gen)
+                gen.root.write_bytes(b"not a directory")
+            return real_open(p, *a, **k)
+
+        monkeypatch.setattr(os, "open", _open)
+        expected = "Not a directory"
+    elif step.startswith("is_") and target == "generation":
+        gen.root.rename(moved_gen)
+        if step == "is_file":
+            gen.root.write_bytes(b"not a directory")
+            expected = "not a directory"
+        else:
+            gen.root.symlink_to(moved_gen, target_is_directory=True)
+            expected = "symlinked"
     elif step.startswith("is_"):
         assert path is not None
         path.unlink()
@@ -984,6 +1020,21 @@ async def test_dry_run_other_os_errors_refuse(
     err = capsys.readouterr().err
     assert expected in err
     assert _SKIPPED not in err
+
+
+def test_only_the_marker_treats_enotdir_as_missing(tmp_path: Path) -> None:
+    not_a_dir = tmp_path / "file"
+    not_a_dir.write_bytes(b"x")
+    with pytest.raises(workspace.WorkspaceMissingError):
+        workspace._read_marker_json(not_a_dir)
+
+    (tmp_path / workspace.GENERATIONS_DIR).mkdir()
+    gen = workspace.Generation(tmp_path, "gen-x")
+    gen.root.write_bytes(b"x")
+    with pytest.raises(WorkspaceError, match="Not a directory") as exc_info:
+        gen.load_meta()
+    assert not isinstance(exc_info.value, workspace.WorkspaceMissingError)
+    assert isinstance(exc_info.value.__cause__, NotADirectoryError)
 
 
 def _vanish_when_read(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
