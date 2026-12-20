@@ -98,3 +98,26 @@ def test_lto_link_gets_codegen_flags_once() -> None:
                               ld_opts=["-O3", "-march=ivybridge", "-flto"])
     ld3 = _ld(explicit)
     assert ld3.count("-march=ivybridge") == 1 and "-O2" not in ld3
+
+
+def test_bundled_zlib_gets_optimisation_and_target() -> None:
+    core = NginxInstaller(target_cpu="x86-64-v2", configure_opts=["--with-zlib=../modules/zlib"])
+    assert _opt(core, "--with-zlib-opt=") == ["-O3 -march=x86-64-v2"]
+
+
+def test_user_zlib_opt_merged_last() -> None:
+    core = NginxInstaller(cc_opts=["-march=ivybridge"],
+                          configure_opts=["--with-zlib-opt=-O2 -DFOO", "--with-zlib=../modules/zlib"])
+    assert _opt(core, "--with-zlib-opt=") == ["-O3 -march=ivybridge -O2 -DFOO"]
+
+
+def test_system_zlib_gets_no_zlib_opt() -> None:
+    assert _opt(NginxInstaller(target_cpu="x86-64-v2"), "--with-zlib-opt=") == []
+    passthrough = NginxInstaller(configure_opts=["--with-zlib-opt=-O2"])
+    assert _opt(passthrough, "--with-zlib-opt=") == ["-O2"]
+
+
+def test_bundled_openssl_gets_no_tests_and_target() -> None:
+    core = NginxInstaller(target_cpu="native", configure_opts=[
+        "--with-openssl-opt=enable-ktls", "--with-openssl=../deps/openssl-3.5.10"])
+    assert _opt(core, "--with-openssl-opt=") == ["no-tests -march=native enable-ktls"]

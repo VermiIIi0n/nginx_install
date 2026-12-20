@@ -476,10 +476,16 @@ class NginxInstaller(BuiltinInstaller):
             if not any(opt.startswith(f"{flag}=") for opt in self.configure_opts):
                 ret.append(f"{flag}={self.cache_path / subdir}")
 
+        zlib_user: list[str] = []
+        openssl_user: list[str] = []
         for opt in self.configure_opts:
             if opt.startswith("--with-cc-opt="):
                 continue
-            if opt.startswith("--with-ld-opt="):
+            if opt.startswith("--with-zlib-opt="):
+                zlib_user.append(opt.removeprefix("--with-zlib-opt="))
+            elif opt.startswith("--with-openssl-opt="):
+                openssl_user.append(opt.removeprefix("--with-openssl-opt="))
+            elif opt.startswith("--with-ld-opt="):
                 val = opt.removeprefix("--with-ld-opt=").strip()
                 if val:
                     ld_parts.append(val)
@@ -503,6 +509,22 @@ class NginxInstaller(BuiltinInstaller):
                 o_tokens = [t for t in cc_tokens if t.startswith("-O")]
                 if o_tokens:
                     ld_parts.append(o_tokens[-1])
+
+        # nginx builds a bundled zlib with CFLAGS="$ZLIB_OPT" only, and
+        # Cloudflare zlib's configure adds no -O for set-but-empty or -g-only
+        # CFLAGS, so it would compile at -O0; hence the -O3 prefix. nginx keeps
+        # only the last occurrence of an option, so the user's values are
+        # merged after the derived prefix, where they win on conflicts.
+        for with_flag, opt_flag, prefix, user_vals in (
+            ("--with-zlib=", "--with-zlib-opt=", "-O3", zlib_user),
+            ("--with-openssl=", "--with-openssl-opt=", "no-tests", openssl_user),
+        ):
+            if any(o.startswith(with_flag) for o in self.configure_opts):
+                vals = [f"{prefix} -march={self.effective_target_cpu}", *user_vals]
+            else:
+                vals = user_vals
+            if vals:
+                ret.append(f"{opt_flag}{' '.join(vals)}")
 
         if cc_parts:
             ret.append(f"--with-cc-opt={' '.join(cc_parts)}")
