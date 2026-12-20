@@ -67,7 +67,7 @@ _HEADER_DEFINE_RE = re.compile(
     r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]*(\S*)", re.MULTILINE
 )
 _AUTOCONF_ERR_TAIL = 40
-CPU_SHIM_DIRNAME = ".cpu-shim"
+_BARE_COMPILER_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 
 
 def find_auto_config_header(nginx_src_dir: Path, flavor: str) -> Path:
@@ -805,28 +805,38 @@ class NginxInstaller(BuiltinInstaller):
         opts = self.build_options
         configure_argv = ["./configure", *opts]
         ctx.configure_cpu_shim = False
-        if not ctx.dry_run:
-            missing = await self._missing_target_features(ctx, opts)
-            if missing:
-                shim_dir = self._write_cpu_shim(ctx, opts, missing)
-                # An argv prefix, not env=: commands may run through `sudo -u`,
-                # which resets the environment. make keeps the normal PATH.
-                path = os.environ.get("PATH", os.defpath)
-                configure_argv = ["env", f"PATH={shim_dir}:{path}", *configure_argv]
-                ctx.configure_cpu_shim = True
-                ctx.logger.warning(
-                    "%s: target CPU %s needs instructions this machine lacks (%s); "
-                    "./configure test programs are built without them",
-                    self,
-                    self.effective_target_cpu,
-                    ", ".join(missing),
-                )
+        shim_dir: Path | None = None
+        try:
+            if not ctx.dry_run:
+                missing = await self._missing_target_features(ctx, opts)
+                if missing:
+                    shim_dir = self._make_cpu_shim(opts, missing)
+                    # An argv prefix, not env=: commands may run through
+                    # `sudo -u`, which resets the environment. make keeps the
+                    # normal PATH.
+                    path = os.environ.get("PATH", os.defpath)
+                    configure_argv = [
+                        "env",
+                        f"PATH={shim_dir}:{path}",
+                        *configure_argv,
+                    ]
+                    ctx.configure_cpu_shim = True
+                    ctx.logger.warning(
+                        "%s: target CPU %s needs instructions this machine lacks "
+                        "(%s); ./configure test programs are built without them",
+                        self,
+                        self.effective_target_cpu,
+                        ", ".join(missing),
+                    )
 
-        rs = await ctx.run_cmd(
-            configure_argv,
-            cwd=ctx.nginx_src_dir,
-            user=ctx.build_user,
-        )
+            rs = await ctx.run_cmd(
+                configure_argv,
+                cwd=ctx.nginx_src_dir,
+                user=ctx.build_user,
+            )
+        finally:
+            if shim_dir is not None:
+                shutil.rmtree(shim_dir, ignore_errors=True)
         ctx.progress.update(task, advance=1)
         rs.raise_for_returncode()
         if not ctx.dry_run:
@@ -852,6 +862,17 @@ class NginxInstaller(BuiltinInstaller):
         ctx.logger.info("Nginx build completed")
         ctx.progress.update(task, advance=1)
 
+    @staticmethod
+    def _bare_with_cc(opts: Iterable[str]) -> str | None:
+        """The compiler a bare ``--with-cc=NAME`` selects; None for none or a path."""
+        name: str | None = None
+        for opt in opts:
+            if opt.startswith("--with-cc="):
+                name = opt.removeprefix("--with-cc=")
+        if name and _BARE_COMPILER_RE.match(name) and name not in (".", ".."):
+            return name
+        return None
+
     async def _missing_target_features(
         self, ctx: Context, opts: list[str]
     ) -> list[str]:
@@ -861,19 +882,15 @@ class NginxInstaller(BuiltinInstaller):
             if opt.startswith("--with-cc-opt="):
                 cc_opt = opt.removeprefix("--with-cc-opt=")
         flags = shlex.split(cc_opt)
-        target = await ctx.run_in_thread(cpu.compiler_isa_features, "cc", flags)
-        host = await ctx.run_in_thread(cpu.host_isa_features)
+        cc = self._bare_with_cc(opts) or "cc"
+        target = await ctx.run_in_thread(cpu.compiler_isa_features, cc, flags)
+        host = await ctx.run_in_thread(cpu.host_isa_features, cc)
         return sorted(target - host)
 
-    def _write_cpu_shim(
-        self, ctx: Context, opts: list[str], missing: list[str]
-    ) -> Path:
-        compilers = ["cc", "gcc"]
+    def _make_cpu_shim(self, opts: list[str], missing: list[str]) -> Path:
+        """Write the configure stand-in to a new private directory; caller removes it."""
         for opt in opts:
-            if not opt.startswith("--with-cc="):
-                continue
-            with_cc = opt.removeprefix("--with-cc=")
-            if "/" in with_cc:
+            if opt.startswith("--with-cc=") and "/" in opt.removeprefix("--with-cc="):
                 raise RuntimeError(
                     f"target CPU {self.effective_target_cpu} needs instructions this "
                     f"machine lacks ({', '.join(missing)}), and {opt} names the "
@@ -881,19 +898,20 @@ class NginxInstaller(BuiltinInstaller):
                     "built for this machine; use a compiler name found on PATH, "
                     "or build on a machine with those instructions"
                 )
-            if with_cc and with_cc not in compilers:
-                compilers.append(with_cc)
-        # As root this writes into the build user's tree: replace whatever is
-        # there and create the directory afresh, so a planted symlink is never
-        # followed, and hand it to the build user only once the files exist.
-        shim_dir = ctx.build_dir / CPU_SHIM_DIRNAME
-        if shim_dir.is_symlink() or (shim_dir.exists() and not shim_dir.is_dir()):
-            shim_dir.unlink()
-        elif shim_dir.exists():
-            shutil.rmtree(shim_dir)
-        shim_dir.mkdir(mode=0o755)
-        cpu.write_configure_shim(shim_dir, missing, compilers=compilers)
-        ctx.ensure_build_dir_owned(shim_dir)
+        compilers = ["cc", "gcc"]
+        with_cc = self._bare_with_cc(opts)
+        if with_cc and with_cc not in compilers:
+            compilers.append(with_cc)
+        # Owned by this process (root when the CLI runs as root) outside the
+        # build tree; 0755 so the build user can run, but not change, the
+        # stand-ins.
+        shim_dir = Path(tempfile.mkdtemp(prefix="nginx-install-cpu-"))
+        try:
+            shim_dir.chmod(0o755)
+            cpu.write_configure_shim(shim_dir, missing, compilers=compilers)
+        except BaseException:
+            shutil.rmtree(shim_dir, ignore_errors=True)
+            raise
         return shim_dir
 
     def _check_configure_results(self, ctx: Context) -> None:
