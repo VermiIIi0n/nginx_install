@@ -128,14 +128,48 @@ class _SecretScanner:
     def found_in_text(self, text: str) -> bool:
         return self.found(text.encode("utf-8", "surrogateescape"))
 
+    def redact(self, text: str) -> str:
+        for value in self._values:
+            text = text.replace(value, "***")
+        return text
+
     def refusal(self, name: str, what: str) -> BundleError:
         """The error for a member holding a value; it never contains the value."""
-        for value in self._values:
-            name = name.replace(value, "[redacted]")
         return BundleError(
-            f"Refusing to pack {name}: {what} a value that must not leave this "
-            "machine (a secret from the config)"
+            f"Refusing to pack {self.redact(name)}: {what} a value that must not "
+            "leave this machine (a secret from the config)"
         )
+
+    def _shows_value(self, exc: BaseException) -> bool:
+        try:
+            texts = (str(exc), repr(exc))
+        except Exception:
+            return True
+        return any(value in text for text in texts for value in self._values)
+
+    def scrub(self, exc: BaseException) -> None:
+        """Replace every value with *** in the args of each BundleError in exc's
+        chain, and cut the chain at any other exception that still shows one."""
+        if not self._values:
+            return
+        todo, seen = [exc], set()
+        while todo:
+            link = todo.pop()
+            if id(link) in seen:
+                continue
+            seen.add(id(link))
+            if isinstance(link, BundleError):
+                link.args = tuple(
+                    self.redact(arg) if isinstance(arg, str) else arg for arg in link.args
+                )
+            for attr in ("__cause__", "__context__"):
+                chained = getattr(link, attr)
+                if chained is None:
+                    continue
+                if not isinstance(chained, BundleError) and self._shows_value(chained):
+                    setattr(link, attr, None)
+                else:
+                    todo.append(chained)
 
 
 class _ScanningReader:
@@ -202,7 +236,15 @@ def _tarinfo(
 _Pending = tuple[tarfile.TarInfo, bytes | Path | None]
 
 
-def _pending_tree(gen: Generation, staged_files: dict[str, Any]) -> list[_Pending]:
+# An entry under stage/ or logs/: member name, path, lstat and symlink target.
+_Found = tuple[str, Path, os.stat_result, str | None]
+
+
+def _collect_generation(gen: Generation) -> list[_Found]:
+    """lstat stage/ and logs/ and everything under them, and read symlink targets.
+
+    Nothing here quotes a file's contents or a symlink target in an error.
+    """
     prefix = "/".join(_gen_parts(gen.gen_id))
     found: list[tuple[str, Path, os.stat_result]] = []
     for sub, required in ((_STAGE, True), (_LOGS, False)):
@@ -216,18 +258,43 @@ def _pending_tree(gen: Generation, staged_files: dict[str, Any]) -> list[_Pendin
         if not stat.S_ISDIR(st.st_mode):
             raise BundleError(f"Generation {sub} path is not a directory: {top}")
         _collect_tree(top, f"{prefix}/{sub}", found)
+    return [
+        (name, path, st, os.readlink(path) if stat.S_ISLNK(st.st_mode) else None)
+        for name, path, st in found
+    ]
 
+
+def _scan_collected(
+    scanner: _SecretScanner, found: list[_Found], meta_name: str, meta_bytes: bytes
+) -> None:
+    """Refuse a forbidden value in a member path, a symlink target or meta.json.
+
+    This runs before any check whose error could quote a target or contents.
+    """
+    for name in (*(entry[0] for entry in found), meta_name):
+        if scanner.found_in_text(name):
+            raise scanner.refusal(name, "its path contains")
+    for name, _, _, target in found:
+        if target is not None and scanner.found_in_text(target):
+            raise scanner.refusal(name, "its symlink target contains")
+    if scanner.found(meta_bytes):
+        raise scanner.refusal(meta_name, "it contains")
+
+
+def _pending_tree(
+    gen: Generation, found: list[_Found], staged_files: dict[str, Any]
+) -> list[_Pending]:
+    prefix = "/".join(_gen_parts(gen.gen_id))
     pending: list[_Pending] = []
     stage_prefix = f"{prefix}/{_STAGE}/"
-    for name, path, st in found:
+    for name, path, st, target in found:
         if stat.S_ISDIR(st.st_mode):
             pending.append((_tarinfo(name, tarfile.DIRTYPE, 0o755, st.st_mtime), None))
         elif stat.S_ISREG(st.st_mode):
             # The size is taken from the open file when it is added.
             info = _tarinfo(name, tarfile.REGTYPE, st.st_mode & 0o777, st.st_mtime)
             pending.append((info, path))
-        elif stat.S_ISLNK(st.st_mode):
-            target = os.readlink(path)
+        elif stat.S_ISLNK(st.st_mode) and target is not None:
             if not name.startswith(stage_prefix):
                 raise BundleError(
                     f"Cannot pack symlink {path}: it is outside stage/, "
@@ -246,9 +313,10 @@ def _pending_tree(gen: Generation, staged_files: dict[str, Any]) -> list[_Pendin
 
 
 def _check_before_writing(pending: list[_Pending], scanner: _SecretScanner) -> None:
-    """Refuse forbidden values in paths, symlink targets and in-memory members,
-    and JSON members a reader would refuse as too large. Files are scanned as
-    they are written."""
+    """Refuse forbidden values in every member's path, symlink target and
+    in-memory bytes (the collected ones were scanned already; this adds the
+    generated members), and JSON members a reader would refuse as too large.
+    Files are scanned as they are written."""
     for info, _ in pending:
         if scanner.found_in_text(info.name):
             raise scanner.refusal(info.name, "its path contains")
@@ -316,12 +384,27 @@ def write_bundle(
     bytes, path or symlink target contain one as UTF-8, BundleError names the
     member, never the value, and nothing is published.
 
+    The paths and symlink targets under the generation and meta.json are
+    scanned before any other check, so no error quotes a value. As a second
+    layer, every value is replaced with *** in each BundleError this raises,
+    and its chain is cut at any other exception that still shows one.
+
     The file is written to "<out_path>.part", created exclusively (an
     existing one is a BundleError) and private until it is complete, then
     renamed into place. On failure only the .part file this call created is
     removed.
     """
     scanner = _SecretScanner(forbidden_values)
+    try:
+        return _write_bundle(workspace, generation, Path(out_path), scanner)
+    except BundleError as exc:
+        scanner.scrub(exc)
+        raise
+
+
+def _write_bundle(
+    workspace: Workspace, generation: Generation, out_path: Path, scanner: _SecretScanner
+) -> Path:
     gen_id = _validate_gen_id(generation.gen_id)
     if Path(generation.workspace_root).resolve() != workspace.root:
         raise BundleError(
@@ -329,18 +412,19 @@ def write_bundle(
         )
     gen = Generation(workspace.root, gen_id)
     gen_dir = _safe_generation_path(workspace.root, gen_id)
-    out_path = Path(out_path)
     if out_path.resolve().is_relative_to(gen_dir.resolve()):
         raise BundleError(
             f"Refusing to write the bundle inside the generation it packs: {out_path}"
         )
 
     meta_bytes = _read_regular(gen.meta_path)
+    found = _collect_generation(gen)
+    _scan_collected(scanner, found, _meta_name(gen_id), meta_bytes)
     try:
         meta = json.loads(meta_bytes.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise BundleError(f"Invalid generation metadata at {gen.meta_path}: {exc}") from exc
-    pending = _pending_tree(gen, _staged_files(meta))
+    pending = _pending_tree(gen, found, _staged_files(meta))
 
     now_utc = datetime.now(timezone.utc)
     now, created_at = now_utc.timestamp(), now_utc.isoformat()
@@ -380,13 +464,19 @@ def write_bundle(
             f"Temporary bundle file {part} already exists: another pack may be "
             "writing it; remove it if none is"
         ) from exc
+    # The exclusive create makes part this call's own. Until its identity is
+    # recorded, any failure closes the descriptor and removes the path.
     try:
         created = os.fstat(fd)
+        raw = os.fdopen(fd, "wb")
     except BaseException:
-        os.close(fd)
+        with suppress(OSError):
+            os.close(fd)
+        with suppress(OSError):
+            os.unlink(part)
         raise
     try:
-        with os.fdopen(fd, "wb") as raw:
+        with raw:
             with tarfile.open(fileobj=raw, mode="w:gz") as tf:
                 for info, source in pending:
                     _add_member(tf, info, source, scanner)

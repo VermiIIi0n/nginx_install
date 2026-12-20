@@ -691,7 +691,16 @@ def _exception_texts(exc: BaseException | None) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "where", ["staged_file", "split_across_reads", "log_file", "symlink_target", "meta", "path"]
+    "where",
+    [
+        "staged_file",
+        "split_across_reads",
+        "log_file",
+        "symlink_target",
+        "unlisted_symlink_target",
+        "meta",
+        "path",
+    ],
 )
 def test_write_refuses_forbidden_values(built: Built, tmp_path: Path, where: str) -> None:
     gen, stage = built.gen, built.gen.stage_dir
@@ -718,6 +727,10 @@ def test_write_refuses_forbidden_values(built: Built, tmp_path: Path, where: str
             "link_target": target,
         }
         gen.save_meta(meta)
+    elif where == "unlisted_symlink_target":
+        # Not in staged_files: the inventory check must not quote the target.
+        member = f"{built.prefix}/stage/usr/local/lib/libgeo.so"
+        os.symlink(f"/opt/{SECRET}/libgeo.so", stage / "usr" / "local" / "lib" / "libgeo.so")
     elif where == "meta":
         member = f"{built.prefix}/meta.json"
         meta = gen.load_meta()
@@ -931,3 +944,67 @@ def test_failure_cleanup_spares_a_part_file_it_did_not_create(
 
     assert part.read_bytes() == b"someone else's file"
     assert not out.exists()
+
+
+# --- fix round 2: every write_bundle error is scrubbed; the .part file is owned ---
+
+
+@pytest.mark.parametrize("source", ["message", "chained_cause"])
+def test_write_scrubs_forbidden_values_from_its_errors(
+    built: Built, tmp_path: Path, source: str
+) -> None:
+    # The value is in a path outside the bundle, so no member holds it and the
+    # first-layer scan cannot refuse it; only the error text would leak it.
+    value = "Zq7xK2pLw9-dir"
+    if source == "message":
+        # The workspace path is quoted by the "inside the generation" refusal.
+        out = built.gen.logs_dir / "bundle.tar.gz"
+        values = ["prebuilt_ws"]
+        value = "prebuilt_ws"
+    else:
+        # The .part refusal quotes the path and chains the FileExistsError,
+        # whose own text holds the path too.
+        out_dir = tmp_path / value
+        out_dir.mkdir()
+        out = out_dir / "bundle.tar.gz"
+        (out_dir / "bundle.tar.gz.part").write_bytes(b"another pack")
+        values = [value]
+
+    with pytest.raises(BundleError) as excinfo:
+        write_bundle(built.ws, built.gen, out, forbidden_values=values)
+
+    assert "***" in str(excinfo.value)
+    assert not any(value in text for text in _exception_texts(excinfo.value))
+    assert not any(
+        value in text
+        for link in (excinfo.value.__cause__, excinfo.value.__context__)
+        for text in _exception_texts(link)
+    )
+
+
+def test_transient_fstat_failure_leaves_no_part_file(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "bundle.tar.gz"
+    part = tmp_path / "bundle.tar.gz.part"
+    real_fstat = os.fstat
+    failures: list[int] = []
+
+    def fstat_failing_once_on_part(fd: int) -> os.stat_result:
+        # The first fstat after the .part file appears is the one that records it.
+        if part.exists() and not failures:
+            failures.append(fd)
+            raise OSError(errno.EIO, "transient fstat failure")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(os, "fstat", fstat_failing_once_on_part)
+    with pytest.raises(OSError, match="transient fstat failure"):
+        write_bundle(built.ws, built.gen, out)
+
+    assert failures
+    assert not part.exists()
+    assert not out.exists()
+    with pytest.raises(OSError):
+        os.fstat(failures[0])  # the descriptor was closed
+    assert write_bundle(built.ws, built.gen, out) == out
+    assert read_bundle_manifest(out)["generation"] == built.gen.gen_id
