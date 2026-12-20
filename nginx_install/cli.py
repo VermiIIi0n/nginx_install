@@ -24,7 +24,12 @@ from . import __version__, buildenv
 from ._plugin_worker import run_plugin_validate_in_worker
 from .buildenv import collect_build_env
 from .bundle import BundleError, extract_bundle, write_bundle
-from .config import Config, config_error_summary
+from .config import (
+    GEOIP2_RUNTIME_ONLY_FIELDS as _GEOIP2_RUNTIME_ONLY_FIELDS,
+    SENSITIVE_FIELD_NAMES as _SENSITIVE_FIELD_NAMES,
+    Config,
+    config_error_summary,
+)
 from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
     Context,
@@ -72,35 +77,6 @@ _OPENRESTY_FORBIDDEN_INSTALLERS = frozenset(
     }
 )
 _OPENRESTY_DOT_VER_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
-_SENSITIVE_FIELD_NAMES = frozenset(
-    {
-        "license_key",
-        "licensekey",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "access_token",
-        "api_key",
-        "apikey",
-    }
-)
-_GEOIP2_RUNTIME_ONLY_FIELDS = frozenset(
-    {
-        "account_id",
-        "license_key",
-        "edition_ids",
-        "conf_path",
-        "database_dir",
-        "enable_auto_update",
-        "auto_update_cron",
-        "auto_update_user",
-        "geoipupdate_version",
-        "geoipupdate_sha256",
-    }
-)
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         "nginx_install",

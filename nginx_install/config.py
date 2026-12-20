@@ -43,6 +43,35 @@ _VALID_LOG_LEVELS = frozenset(
 )
 
 
+SENSITIVE_FIELD_NAMES = frozenset(
+    {
+        "license_key",
+        "licensekey",
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "access_token",
+        "api_key",
+        "apikey",
+    }
+)
+GEOIP2_RUNTIME_ONLY_FIELDS = frozenset(
+    {
+        "account_id",
+        "license_key",
+        "edition_ids",
+        "conf_path",
+        "database_dir",
+        "enable_auto_update",
+        "auto_update_cron",
+        "auto_update_user",
+        "geoipupdate_version",
+        "geoipupdate_sha256",
+    }
+)
+
+
 def _should_defer_external_plugins(info: ValidationInfo) -> bool:
     ctx = info.context
     if isinstance(ctx, dict) and "defer_external_plugins" in ctx:
