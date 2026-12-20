@@ -8,10 +8,10 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
 import httpx
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 from semantic_version import SimpleSpec, Version
 
 from ..context import Context
@@ -33,6 +33,18 @@ _EXACT_OPENRESTY_DOT_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
 _EXACT_OPENRESTY_DASH_RE = re.compile(r"^(\d+\.\d+\.\d+)-(\d+)$")
 _POSIX_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_.-]*[$]?$")
 _LEGACY_IGNORE_QUALIFIERS_RE = re.compile(r"(?<!\S)-Wno-ignore-qualifiers(?!\S)")
+_TARGET_CPU_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+_MARCH_CHECKED_OPTS = ("--with-cc-opt=", "--with-zlib-opt=", "--with-openssl-opt=")
+
+
+def march_from_opts(opts: Iterable[str]) -> str | None:
+    """Return the value of the last ``-march=`` token found in ``opts``."""
+    found: str | None = None
+    for opt in opts:
+        for token in opt.split():
+            if token.startswith("-march="):
+                found = token.removeprefix("-march=")
+    return found
 
 
 def normalize_cc_opt(opt: str) -> str:
@@ -336,16 +348,62 @@ class NginxInstaller(BuiltinInstaller):
             "-Wno-deprecated-declarations",
             "-Wno-ignored-qualifiers",
             "-O3",
-            "-march=native",
-            "-fPIC",
             "-Wdate-time",
             "-D_FORTIFY_SOURCE=2",
-            "-funroll-loops",
             "-ffunction-sections",
             "-fdata-sections",
         ]
     )
     ld_opts: list[str] = Field(default_factory=lambda: ["-Wl,--gc-sections"])
+    target_cpu: str | None = None
+
+    @field_validator("target_cpu")
+    @classmethod
+    def validate_target_cpu(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        if not v:
+            return None
+        if not _TARGET_CPU_RE.match(v):
+            raise ValueError(f"Invalid target_cpu {v!r}")
+        return v
+
+    @model_validator(mode="after")
+    def check_target_cpu_conflicts(self) -> NginxInstaller:
+        if self.target_cpu is None:
+            return self
+        where: str | None = None
+        if march_from_opts(self.cc_opts) is not None:
+            where = "cc_opts"
+        else:
+            for opt in self.configure_opts:
+                for prefix in _MARCH_CHECKED_OPTS:
+                    if opt.startswith(prefix) and march_from_opts(
+                        [opt.removeprefix(prefix)]
+                    ):
+                        where = prefix.removesuffix("=")
+                        break
+                if where:
+                    break
+        if where:
+            raise ValueError(
+                f"core.target_cpu is set to {self.target_cpu!r} but -march also "
+                f"appears in {where}; remove it from there"
+            )
+        return self
+
+    @property
+    def effective_target_cpu(self) -> str:
+        if self.target_cpu:
+            return self.target_cpu
+        opts = list(self.cc_opts)
+        opts.extend(
+            o.removeprefix("--with-cc-opt=")
+            for o in self.configure_opts
+            if o.startswith("--with-cc-opt=")
+        )
+        return march_from_opts(opts) or "native"
 
     @field_validator("user", "group")
     @classmethod
@@ -428,6 +486,19 @@ class NginxInstaller(BuiltinInstaller):
             cleaned = lopt.strip()
             if cleaned:
                 ld_parts.append(cleaned)
+
+        if march_from_opts(cc_parts) is None:
+            cc_parts.append(f"-march={self.effective_target_cpu}")
+
+        if any(p.startswith("-flto") for p in cc_parts + ld_parts):
+            if not any(p.startswith("-march=") for p in ld_parts):
+                ld_parts.append(f"-march={self.effective_target_cpu}")
+            if not any(p.startswith("-O") for p in ld_parts):
+                o_tokens = [
+                    t for p in cc_parts for t in p.split() if t.startswith("-O")
+                ]
+                if o_tokens:
+                    ld_parts.append(o_tokens[-1])
 
         if cc_parts:
             ret.append(f"--with-cc-opt={' '.join(cc_parts)}")
