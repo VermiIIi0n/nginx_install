@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from html.parser import HTMLParser
-import multiprocessing as mp
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +14,7 @@ import httpx
 from pydantic import Field, field_validator, model_validator
 from semantic_version import SimpleSpec, Version
 
+from .. import cpu
 from ..context import Context
 from ..sources import (
     get_vendor_keyring_bytes,
@@ -49,6 +50,52 @@ def march_from_opts(opts: Iterable[str]) -> str | None:
 
 def normalize_cc_opt(opt: str) -> str:
     return _LEGACY_IGNORE_QUALIFIERS_RE.sub("-Wno-ignored-qualifiers", opt)
+
+
+# Features ./configure finds on every glibc Linux server. Several are found by
+# running a test program, so a test that crashes on the build machine (target
+# instructions it lacks) silently drops the feature, e.g. epoll falls back to poll.
+REQUIRED_NGINX_FEATURES: tuple[str, ...] = (
+    "NGX_HAVE_EPOLL",
+    "NGX_HAVE_SENDFILE",
+    "NGX_HAVE_GCC_ATOMIC",
+    "NGX_HAVE_MAP_ANON",
+    "NGX_HAVE_SYSVSHM",
+    "NGX_HAVE_POSIX_SEM",
+)
+_HEADER_DEFINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]*(\S*)", re.MULTILINE
+)
+_AUTOCONF_ERR_TAIL = 40
+CPU_SHIM_DIRNAME = ".cpu-shim"
+
+
+def find_auto_config_header(nginx_src_dir: Path, flavor: str) -> Path:
+    """Return the ``ngx_auto_config.h`` that nginx's ./configure generated."""
+    if flavor == "vanilla":
+        header = nginx_src_dir / "objs" / "ngx_auto_config.h"
+        if header.is_file():
+            return header
+        raise RuntimeError(f"./configure did not generate {header}")
+    if flavor == "openresty":
+        matches = sorted(
+            (nginx_src_dir / "build").glob("nginx-*/objs/ngx_auto_config.h")
+        )
+        if len(matches) == 1:
+            return matches[0]
+        raise RuntimeError(
+            "Expected exactly one build/nginx-*/objs/ngx_auto_config.h under "
+            f"{nginx_src_dir}, found {len(matches)}"
+        )
+    raise RuntimeError(f"Unknown nginx flavor: {flavor}")
+
+
+def missing_nginx_features(header_text: str) -> list[str]:
+    """Required features that ``header_text`` does not define (or defines to 0)."""
+    defined = {
+        name for name, value in _HEADER_DEFINE_RE.findall(header_text) if value != "0"
+    }
+    return [f for f in REQUIRED_NGINX_FEATURES if f not in defined]
 
 
 BUILD_APT_PACKAGES: tuple[str, ...] = (
@@ -755,16 +802,38 @@ class NginxInstaller(BuiltinInstaller):
         ctx.logger.info("Start building nginx")
         task = ctx.progress.add_task("Build core", total=3)
 
+        opts = self.build_options
+        configure_argv = ["./configure", *opts]
+        ctx.configure_cpu_shim = False
+        if not ctx.dry_run:
+            missing = await self._missing_target_features(ctx, opts)
+            if missing:
+                shim_dir = self._write_cpu_shim(ctx, opts, missing)
+                # An argv prefix, not env=: commands may run through `sudo -u`,
+                # which resets the environment. make keeps the normal PATH.
+                path = os.environ.get("PATH", os.defpath)
+                configure_argv = ["env", f"PATH={shim_dir}:{path}", *configure_argv]
+                ctx.configure_cpu_shim = True
+                ctx.logger.warning(
+                    "%s: target CPU %s needs instructions this machine lacks (%s); "
+                    "./configure test programs are built without them",
+                    self,
+                    self.effective_target_cpu,
+                    ", ".join(missing),
+                )
+
         rs = await ctx.run_cmd(
-            ["./configure", *self.build_options],
+            configure_argv,
             cwd=ctx.nginx_src_dir,
             user=ctx.build_user,
         )
         ctx.progress.update(task, advance=1)
         rs.raise_for_returncode()
+        if not ctx.dry_run:
+            await ctx.run_in_thread(self._check_configure_results, ctx)
 
         rs = await ctx.run_cmd(
-            ["make", "-j", str(mp.cpu_count())],
+            ["make", "-j", str(ctx.jobs)],
             cwd=ctx.nginx_src_dir,
             user=ctx.build_user,
         )
@@ -782,6 +851,67 @@ class NginxInstaller(BuiltinInstaller):
 
         ctx.logger.info("Nginx build completed")
         ctx.progress.update(task, advance=1)
+
+    async def _missing_target_features(
+        self, ctx: Context, opts: list[str]
+    ) -> list[str]:
+        """Instruction-set extensions the compile flags enable but this CPU lacks."""
+        cc_opt = ""
+        for opt in opts:
+            if opt.startswith("--with-cc-opt="):
+                cc_opt = opt.removeprefix("--with-cc-opt=")
+        flags = shlex.split(cc_opt)
+        target = await ctx.run_in_thread(cpu.compiler_isa_features, "cc", flags)
+        host = await ctx.run_in_thread(cpu.host_isa_features)
+        return sorted(target - host)
+
+    def _write_cpu_shim(
+        self, ctx: Context, opts: list[str], missing: list[str]
+    ) -> Path:
+        compilers = ["cc", "gcc"]
+        for opt in opts:
+            if not opt.startswith("--with-cc="):
+                continue
+            with_cc = opt.removeprefix("--with-cc=")
+            if "/" in with_cc:
+                raise RuntimeError(
+                    f"target CPU {self.effective_target_cpu} needs instructions this "
+                    f"machine lacks ({', '.join(missing)}), and {opt} names the "
+                    "compiler by path, so ./configure test programs cannot be "
+                    "built for this machine; use a compiler name found on PATH, "
+                    "or build on a machine with those instructions"
+                )
+            if with_cc and with_cc not in compilers:
+                compilers.append(with_cc)
+        # As root this writes into the build user's tree: replace whatever is
+        # there and create the directory afresh, so a planted symlink is never
+        # followed, and hand it to the build user only once the files exist.
+        shim_dir = ctx.build_dir / CPU_SHIM_DIRNAME
+        if shim_dir.is_symlink() or (shim_dir.exists() and not shim_dir.is_dir()):
+            shim_dir.unlink()
+        elif shim_dir.exists():
+            shutil.rmtree(shim_dir)
+        shim_dir.mkdir(mode=0o755)
+        cpu.write_configure_shim(shim_dir, missing, compilers=compilers)
+        ctx.ensure_build_dir_owned(shim_dir)
+        return shim_dir
+
+    def _check_configure_results(self, ctx: Context) -> None:
+        header = find_auto_config_header(ctx.nginx_src_dir, self.flavor)
+        missing = missing_nginx_features(header.read_text(errors="replace"))
+        if not missing:
+            return
+        err_log = header.parent / "autoconf.err"
+        try:
+            lines = err_log.read_text(errors="replace").splitlines()
+            tail = "\n".join(lines[-_AUTOCONF_ERR_TAIL:])
+        except OSError as exc:
+            tail = f"(cannot read {err_log}: {exc})"
+        raise RuntimeError(
+            f"./configure did not detect {', '.join(missing)}, which every "
+            "supported Linux server has; a configure test program probably "
+            f"failed. Last {_AUTOCONF_ERR_TAIL} lines of {err_log}:\n{tail}"
+        )
 
     def build_staged_policy(self, ctx: Context) -> dict[str, Any]:
         """Derive permitted destinations independently of build artifacts."""

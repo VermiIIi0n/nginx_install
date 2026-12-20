@@ -556,6 +556,10 @@ class Context:
         self.required_shared_libs: list[str] = []
         self.runtime_packages: list[str] = []
         self.workspace_lock: Any = None
+        self.jobs: int = os.cpu_count() or 1
+        """Parallel jobs for `make` (the `--jobs` CLI option)."""
+        self.configure_cpu_shim: bool = False
+        """Whether ./configure ran with the foreign-CPU compiler stand-in."""
 
         self._secrets_lock = threading.Lock()
         self._secrets: set[str] = set()

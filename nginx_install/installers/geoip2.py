@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from multiprocessing import cpu_count
 import os
 from os.path import relpath
 from pathlib import Path
@@ -228,7 +227,7 @@ class GeoIP2Installer(BuiltinInstaller):
         rs.raise_for_returncode()
 
         rs = await ctx.run_cmd(
-            ["make", "-j", str(cpu_count())],
+            ["make", "-j", str(ctx.jobs)],
             cwd=src_dir,
             user=ctx.build_user,
         )

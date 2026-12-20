@@ -173,7 +173,25 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print debug information",
     )
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="Parallel make jobs (default: number of CPUs)",
+    )
     return parser
+
+
+def _positive_int(value: str) -> int:
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {n}")
+    return n
 
 
 def _resolve_build_user(
@@ -1139,6 +1157,8 @@ async def _execute(args: argparse.Namespace, config: Config) -> int:
             workspace_root=root or path,
             log_dir=session.log_dir,
         )
+        if args.jobs is not None:
+            ctx.jobs = args.jobs
         ctx.active_owners = ["core", *enabled_installer_names]
         session.initialize(ctx)
         logger = ctx.logger
