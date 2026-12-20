@@ -43,6 +43,7 @@ from .workspace import (
     Workspace,
     WorkspaceError,
     WorkspaceLock,
+    WorkspaceMissingError,
     WorkspaceReadError,
     collect_runtime_requirements,
     collect_staged_inventory,
@@ -553,10 +554,16 @@ def _staged_path(stage_dir: Path, path: Path) -> Path:
     return stage_dir.resolve() / os.path.normpath(str(path)).lstrip("/")
 
 
-def _non_permission_os_error(exc: BaseException) -> bool:
-    """Whether exc is, or was caused by, an OSError other than PermissionError."""
+def _dry_read_refuses(exc: BaseException) -> bool:
+    """Whether a failure to read the workspace refuses --dry instead of skipping.
+
+    A missing file, a permission problem or contents that are not valid skip
+    the checks. Any other OSError, raised or kept as the cause, refuses.
+    """
+    if isinstance(exc, (WorkspaceMissingError, WorkspaceReadError, PermissionError)):
+        return False
     err = exc if isinstance(exc, OSError) else exc.__cause__
-    return isinstance(err, OSError) and not isinstance(err, PermissionError)
+    return isinstance(err, OSError)
 
 
 def _verify_staged_nginx_binary(
@@ -873,24 +880,19 @@ class _WorkspaceSession:
         directory or meta.json skips the checks with a warning. Everything
         else refuses as a real run would: validation failures (including
         malformed, symlinked or overlong staged paths and missing staged
-        files) and OS errors other than a permission error.
+        files) and OS errors other than a permission error. Each file is
+        classified on the one open that reads it, so a file that vanishes
+        meanwhile counts as missing.
         """
         skipped = "prebuilt checks were skipped in the dry run"
-        marker = root / WORKSPACE_MARKER
         try:
-            os.lstat(marker)
-        except (FileNotFoundError, NotADirectoryError):
-            return
-        except PermissionError as exc:
-            self.warn(f"{skipped}: {exc}")
-            return
-        except OSError as exc:
-            raise WorkspaceError(f"Cannot read workspace marker {marker}: {exc}") from exc
-        try:
-            generation = read_current_generation(root)
+            try:
+                generation = read_current_generation(root)
+            except WorkspaceMissingError:
+                return  # no marker: not a managed workspace
             meta = generation.load_meta() if generation is not None else None
         except (OSError, WorkspaceError) as exc:
-            if _non_permission_os_error(exc):
+            if _dry_read_refuses(exc):
                 raise
             self.warn(f"{skipped}: {exc}")
             return

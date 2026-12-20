@@ -605,6 +605,7 @@ async def test_dry_run_read_failures_warn_and_continue(
     "failure",
     [
         "dangling_generation",
+        "missing_meta",
         "elf_read_error",
         pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
     ],
@@ -620,6 +621,8 @@ async def test_read_failures_still_refuse_a_real_install(
     locked = gen.stage_dir / "usr" / "sbin"
     if failure == "dangling_generation":
         shutil.rmtree(gen.root)
+    elif failure == "missing_meta":
+        gen.meta_path.unlink()
     elif failure == "elf_read_error":
 
         def _unreadable_elf(path: Path) -> int:
@@ -866,7 +869,70 @@ def _raise_eio(*_: Any, **__: Any) -> Any:
     raise OSError(errno.EIO, "Input/output error")
 
 
-@pytest.mark.parametrize("where", ["marker", "meta", "staged_file", "elf_header", "root"])
+def _named(path: Any, name: str) -> bool:
+    return isinstance(path, (str, os.PathLike)) and os.path.basename(os.fspath(path)) == name
+
+
+def _fail_lookup(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Fail with EIO every stat or open that looks up a path called name."""
+    real_stat, real_open = os.stat, os.open
+
+    def _stat(path: Any, *a: Any, **k: Any) -> os.stat_result:
+        if _named(path, name):
+            _raise_eio()
+        return real_stat(path, *a, **k)
+
+    def _open(path: Any, *a: Any, **k: Any) -> int:
+        if _named(path, name):
+            _raise_eio()
+        return real_open(path, *a, **k)
+
+    monkeypatch.setattr(os, "stat", _stat)
+    monkeypatch.setattr(os, "open", _open)
+
+
+def _fail_read(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Let a file called name open, then fail reading it with EIO."""
+    real_open, real_read, real_close = os.open, os.read, os.close
+    opened: set[int] = set()
+
+    def _open(path: Any, *a: Any, **k: Any) -> int:
+        fd = real_open(path, *a, **k)
+        if _named(path, name):
+            opened.add(fd)
+        return fd
+
+    def _read(fd: int, *a: Any, **k: Any) -> bytes:
+        if fd in opened:
+            _raise_eio()
+        return real_read(fd, *a, **k)
+
+    def _close(fd: int) -> None:
+        opened.discard(fd)
+        real_close(fd)
+
+    monkeypatch.setattr(os, "open", _open)
+    monkeypatch.setattr(os, "read", _read)
+    monkeypatch.setattr(os, "close", _close)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "marker_lookup",
+        "marker_read",
+        "marker_is_directory",
+        "meta_lookup",
+        "meta_read",
+        "meta_is_directory",
+        "meta_is_fifo",
+        "meta_is_symlink",
+        "generation_lookup",
+        "staged_file",
+        "elf_header",
+        "root",
+    ],
+)
 async def test_dry_run_other_os_errors_refuse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -875,20 +941,36 @@ async def test_dry_run_other_os_errors_refuse(
 ) -> None:
     """Only a permission problem lets --dry skip the checks; other OS errors refuse."""
     ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
     _record_host_actions(monkeypatch)
     monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
     build_dir = ws_dir
     expected = "Input/output error"
-    if where in ("marker", "meta"):
-        name = workspace.WORKSPACE_MARKER if where == "marker" else workspace.META_FILENAME
-        real_read_text = Path.read_text
-
-        def _read_text(self: Path, *a: Any, **k: Any) -> str:
-            if self.name == name:
-                _raise_eio()
-            return real_read_text(self, *a, **k)
-
-        monkeypatch.setattr(Path, "read_text", _read_text)
+    target, _, step = where.partition("_")
+    path = {
+        "marker": ws_dir / workspace.WORKSPACE_MARKER,
+        "meta": gen.meta_path,
+        "generation": gen.root,
+    }.get(target)
+    if step == "lookup":
+        assert path is not None
+        _fail_lookup(monkeypatch, path.name)
+    elif step == "read":
+        assert path is not None
+        _fail_read(monkeypatch, path.name)
+    elif step.startswith("is_"):
+        assert path is not None
+        path.unlink()
+        if step == "is_directory":
+            path.mkdir()
+            expected = "Is a directory"
+        elif step == "is_fifo":
+            os.mkfifo(path)
+            expected = "Not a regular file"
+        else:
+            path.symlink_to(tmp_path / "elsewhere.json")
+            expected = "symlinked"
     elif where == "staged_file":
         monkeypatch.setattr(workspace, "sha256_file", _raise_eio)
     elif where == "elf_header":
@@ -902,3 +984,57 @@ async def test_dry_run_other_os_errors_refuse(
     err = capsys.readouterr().err
     assert expected in err
     assert _SKIPPED not in err
+
+
+def _vanish_when_read(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    """Delete path once a lookup has found it, or just before it is opened."""
+    real_stat, real_open = os.stat, os.open
+
+    def _stat(p: Any, *a: Any, **k: Any) -> os.stat_result:
+        result = real_stat(p, *a, **k)
+        if _named(p, path.name):
+            path.unlink(missing_ok=True)
+        return result
+
+    def _open(p: Any, *a: Any, **k: Any) -> int:
+        if _named(p, path.name):
+            path.unlink(missing_ok=True)
+        return real_open(p, *a, **k)
+
+    monkeypatch.setattr(os, "stat", _stat)
+    monkeypatch.setattr(os, "open", _open)
+
+
+@pytest.mark.parametrize("target", ["marker", "meta"])
+async def test_dry_run_file_vanishing_mid_read_counts_as_missing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    """A marker or meta.json gone by the time it is read is missing, not a refusal."""
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    _record_host_actions(monkeypatch)
+    facts_calls: list[bool] = []
+
+    def _host_facts(**_: Any) -> buildenv.HostFacts:
+        facts_calls.append(True)
+        return _DEBIAN_HOST
+
+    monkeypatch.setattr(buildenv, "current_host_facts", _host_facts)
+    path = ws_dir / workspace.WORKSPACE_MARKER if target == "marker" else gen.meta_path
+    _vanish_when_read(monkeypatch, path)
+
+    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path)]
+    assert await cli.main(argv) == 0
+    assert not path.exists()
+    assert facts_calls == []
+    err = capsys.readouterr().err
+    if target == "marker":
+        # Like any directory without a marker: nothing to check, silently.
+        assert "Warning" not in err
+    else:
+        assert err.count(_SKIPPED) == 1
+        assert "Generation metadata missing" in err

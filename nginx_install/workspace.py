@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import fcntl
 import json
 import os
@@ -52,6 +53,10 @@ class WorkspaceError(RuntimeError):
 class WorkspaceReadError(WorkspaceError):
     """Permission to read a workspace path that passed its checks was denied,
     so it was not verified."""
+
+
+class WorkspaceMissingError(WorkspaceError):
+    """A workspace file (the marker or a generation's meta.json) does not exist."""
 
 
 def _get_thread_lock(ws_root: Path) -> threading.RLock:
@@ -161,16 +166,47 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o644) -
         raise
 
 
+def _read_workspace_json(path: Path, what: str) -> Any:
+    """Parse a workspace JSON file found and read through a single open.
+
+    There is no separate lookup that could hide an error, and the outcome is
+    classified here, with the OSError kept as __cause__:
+    - missing: WorkspaceMissingError;
+    - permission denied: WorkspaceReadError;
+    - a symlink: WorkspaceError ("Refusing to read symlinked ...");
+    - a directory, another non-regular file or any other OSError: WorkspaceError;
+    - contents that are not JSON: WorkspaceError, with no OSError cause.
+    """
+    # O_NOFOLLOW refuses a symlink; O_NONBLOCK stops a FIFO from hanging the open.
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISDIR(mode):
+                raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR), str(path))
+            if not stat.S_ISREG(mode):
+                raise OSError(errno.EINVAL, "Not a regular file", str(path))
+            chunks: list[bytes] = []
+            while chunk := os.read(fd, 1 << 16):
+                chunks.append(chunk)
+        finally:
+            os.close(fd)
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise WorkspaceMissingError(f"{what.capitalize()} missing at {path}") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise WorkspaceError(f"Refusing to read symlinked {what}: {path}") from exc
+        raise _checked_path_error(f"{what} {path}", exc) from exc
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except ValueError as exc:
+        raise WorkspaceError(f"Invalid {what} at {path}: {exc}") from exc
+
+
 def _read_marker_json(root: Path) -> dict[str, Any]:
     marker = root / WORKSPACE_MARKER
-    if marker.is_symlink():
-        raise WorkspaceError(f"Refusing to read symlinked workspace marker: {marker}")
-    if not marker.is_file():
-        raise WorkspaceError(f"Workspace marker missing at {marker}")
-    try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        raise WorkspaceError(f"Invalid workspace marker at {marker}: {exc}") from exc
+    data = _read_workspace_json(marker, "workspace marker")
     if (
         not isinstance(data, dict)
         or data.get("owner") != "nginx_install"
@@ -321,14 +357,7 @@ class Generation:
             sub.mkdir(exist_ok=True)
 
     def load_meta(self) -> dict[str, Any]:
-        if self.meta_path.is_symlink():
-            raise WorkspaceError(f"Refusing to read symlinked generation metadata: {self.meta_path}")
-        if not self.meta_path.is_file():
-            raise WorkspaceError(f"Generation metadata missing at {self.meta_path}")
-        try:
-            data = json.loads(self.meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise WorkspaceError(f"Invalid generation metadata at {self.meta_path}: {exc}") from exc
+        data = _read_workspace_json(self.meta_path, "generation metadata")
         if not isinstance(data, dict):
             raise WorkspaceError(f"Invalid generation metadata format at {self.meta_path}")
         return data
@@ -686,13 +715,24 @@ def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation |
 def read_current_generation(root: Path) -> Generation | None:
     """Return the published generation without locking, creating or writing anything.
 
-    None means nothing is published; a published generation whose directory
-    is gone raises WorkspaceError.
+    None means nothing is published. A missing marker raises
+    WorkspaceMissingError, the only one this raises. A published generation
+    whose directory is gone raises WorkspaceError; one whose directory
+    cannot be looked up raises the classified error, with its OSError cause.
     """
     resolved = root.resolve()
     marker_data = _read_marker_json(resolved)
     generation = _current_generation(resolved, marker_data)
     if generation is None and marker_data.get("current") is not None:
+        gen_dir = Generation(resolved, str(marker_data["current"])).root
+        try:
+            # is_dir() reports a lookup error as "not a directory"; stat
+            # again to tell a missing directory from one that cannot be read.
+            os.stat(gen_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            raise _checked_path_error(f"generation directory {gen_dir}", exc) from exc
         raise WorkspaceError(
             f"Workspace {resolved} current generation "
             f"{marker_data['current']!r} has no directory"
