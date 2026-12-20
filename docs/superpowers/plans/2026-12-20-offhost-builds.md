@@ -558,7 +558,7 @@ git commit -m "Record the build environment and required CPU features in meta.js
   - `_ELF_MACHINES = {"x86_64": 62, "aarch64": 183}`.
 
 - [ ] **Step 1: Write the failing tests**
-  - **Helper:** `_elf(tmp_path, machine)` writes `b"\x7fELF" + bytes([2, 1]) + b"\0" * 10 + machine.to_bytes(2, "little") + b"\0" * 44`.
+  - **Helper:** `_elf(tmp_path, machine)` writes `b"\x7fELF" + bytes([2, 1]) + b"\0" * 12 + machine.to_bytes(2, "little") + b"\0" * 44` (`e_machine` is at offset 18).
   - **Base meta:** `{"build_env": {"package_version": nginx_install.__version__, "os_id": "debian", "os_version_id": "13", "dpkg_arch": "amd64", "machine": "x86_64", "required_cpu_features": ["avx2", "sse2"]}}`.
   - **Tests:**
     - `test_matching_host_passes_without_warnings`: the result `== []`.
@@ -604,7 +604,8 @@ git commit -m "Refuse prebuilt installs for a different OS, architecture or CPU"
   - `BUNDLE_FORMAT = 1`
   - `BundleError(WorkspaceError)`
   - `write_bundle(workspace: Workspace, generation: Generation, out_path: Path) -> Path`
-  - `read_bundle_manifest(bundle_path: Path) -> dict[str, Any]`
+  - `read_bundle_manifest(bundle_path: Path) -> dict[str, Any]`, which returns the parsed `bundle.json`.
+  - `read_bundle_meta(bundle_path: Path) -> dict[str, Any]`, which returns the parsed generation `meta.json` after checking it against `meta_sha256`.
   - `extract_bundle(bundle_path: Path, dest_dir: Path) -> Path`, which returns the extracted workspace root, `dest_dir / "workspace"`.
 
 **Layout inside the tarball** (all members relative):
@@ -787,7 +788,7 @@ git commit -m "Prepare container builds: sanitised config, refusals and builder 
 - Test: `tests/test_container.py`
 
 **Interfaces:**
-- Consumes: Task 10, `bundle.read_bundle_manifest` (Task 8), and `buildenv.SUPPORTED_OS` and `buildenv.parse_os_release` (Task 6).
+- Consumes: Task 10, `bundle.read_bundle_meta` (Task 8), and `buildenv.SUPPORTED_OS` and `buildenv.parse_os_release` (Task 6).
 - Produces: `run_container_build(*, config: Config, config_path: Path, image: str, output: Path | None, platform: str, engine: str, jobs: int | None, keep_failed_logs: bool, quiet: bool) -> int`.
 
 - [ ] **Step 1: Write the failing tests.** Use a fake engine: a Python script in `tmp_path/bin/docker` that appends its argv as JSON to `calls.jsonl` and behaves as follows.
@@ -828,7 +829,7 @@ git commit -m "Prepare container builds: sanitised config, refusals and builder 
   5. Run `create`, with `-t` only if `sys.stdout.isatty()` and a name `nginx-install-<secrets.token_hex(4)>`. The command is `sh -c` with the two `python -I -m nginx_install` lines joined by `&&` and the arguments `shlex.quote`d. `--jobs N` is passed when given.
   6. Run `cp` in, then `start -a`, then `cp` out to `<output>.part`. On a `start` failure with `keep_failed_logs`, copy the logs first.
   7. In `finally`: `rm -f <name>`, and unlink `<output>.part` if it exists. Install a `SIGTERM` handler that raises `SystemExit(143)` for the duration, and restore the previous one.
-  8. Run `os.replace(part, output)`. Unless quiet, print the path, the size in MB, and the `target_cpu`, `required_cpu_features` and OS read from the bundle's `meta.json` (`read_bundle_manifest`, plus meta). Then print `nginx-install install <name> --no-build -c config.yaml`.
+  8. Run `os.replace(part, output)`. Unless quiet, print the path, the size in MB, and the `target_cpu`, `required_cpu_features` and OS read from `read_bundle_meta(output)["build_env"]`. Then print `nginx-install install <name> --no-build -c config.yaml`.
   9. Run every engine command through `_run(argv: list[str], *, capture: bool = False) -> subprocess.CompletedProcess[str]`.
 
   **CLI:** if `args.container`:
