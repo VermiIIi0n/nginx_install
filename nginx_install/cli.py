@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from contextlib import suppress
 from getpass import getuser
 import os
 from pathlib import Path
 import pwd
 import re
 import shutil
+import stat
 from subprocess import CalledProcessError
 import sys
 import tempfile
@@ -595,11 +597,12 @@ def _verify_staged_nginx_binary(
     """Require a nonempty regular file at the configured sbin_path inside stage_dir."""
     norm_sbin = os.path.normpath(str(sbin_path))
     entry = inventory.get(norm_sbin)
-    if (
-        not isinstance(entry, dict)
-        or entry.get("kind") != "file"
-        or int(entry.get("size", 0)) <= 0
-    ):
+    size = entry.get("size", 0) if isinstance(entry, dict) else 0
+    if not isinstance(size, int) or isinstance(size, bool):
+        raise WorkspaceError(
+            f"Staged inventory entry for {norm_sbin} has an invalid size {size!r}"
+        )
+    if not isinstance(entry, dict) or entry.get("kind") != "file" or size <= 0:
         raise WorkspaceError(
             f"Staged build does not contain a nonempty regular NGINX "
             f"executable at {norm_sbin}"
@@ -695,6 +698,31 @@ def _install_helper(args: argparse.Namespace) -> int:
     return 0
 
 
+def _names_regular_file(path: str | None) -> bool:
+    """Whether path is a regular file, by one stat; any error means no."""
+    if path is None:
+        return False
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _missing_config_refusal(args: argparse.Namespace) -> str | None:
+    """Why pack and install FILE refuse a missing config instead of offering one.
+
+    A new default config could never match the build, so both only refuse.
+    """
+    if args.action == "pack":
+        return "pack checks the build against the config it was built with (pass -c FILE)"
+    if args.action == "install" and _names_regular_file(args.build_dir):
+        return (
+            "installing a bundle needs this server's config, which must match the "
+            "build's (pass -c FILE)"
+        )
+    return None
+
+
 def _offer_config(config_path: Path, quiet: bool) -> int:
     if quiet:
         return 1
@@ -775,12 +803,32 @@ def _packable_generation(
     return generation
 
 
+def _check_bundle_output(out: Path, root: Path) -> None:
+    """Refuse an output path that is a symlink or whose directory is inside the workspace.
+
+    write_bundle creates "<out>.part" beside out and renames it over out's own
+    directory entry, so both that entry and its real parent directory count.
+    """
+    try:
+        st = os.lstat(out)
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(st.st_mode):
+            raise WorkspaceError(f"Refusing to write the bundle through a symlink: {out}")
+    if out.parent.resolve().is_relative_to(root):
+        raise WorkspaceError(
+            f"Refusing to write the bundle inside the workspace it packs: {out}"
+        )
+
+
 def _pack(args: argparse.Namespace, config: Config) -> int:
     """Write the workspace's published build to one bundle file.
 
-    The workspace is only read: pack holds the operation lock while it
-    validates and packs, and never changes the marker or a generation.
-    With --dry it validates without the lock and writes nothing.
+    The workspace is only read. pack holds the operation lock while it
+    validates and packs, but opens both lock files without creating them: a
+    workspace missing either is refused and left as it was. With --dry it
+    validates without any lock and writes nothing.
     """
     if args.build_dir is None:
         sys.stderr.write("No build directory specified for pack\n")
@@ -790,25 +838,23 @@ def _pack(args: argparse.Namespace, config: Config) -> int:
         return 1
     root = Path(args.build_dir).resolve()
     out = Path(args.output)
-    forbidden = _pack_secrets(config)
+    forbidden = sorted(_pack_secrets(config))
     lock: WorkspaceLock | None = None
     try:
-        if not is_managed_workspace(root):
+        try:
+            current = read_current_generation(root)  # lock-free, writes nothing
+        except WorkspaceMissingError as exc:
             raise WorkspaceError(
                 f"Refusing to pack {root}: not a managed nginx_install workspace"
-            )
-        if out.resolve().is_relative_to(root):
-            raise WorkspaceError(
-                f"Refusing to write the bundle inside the workspace it packs: {out}"
-            )
+            ) from exc
+        _check_bundle_output(out, root)
         if args.dry:
-            generation = _packable_generation(
-                root, read_current_generation(root), config
-            )
+            generation = _packable_generation(root, current, config)
             if not args.quiet:
-                print(f"[dry-run] Pack generation {generation.gen_id} into {out}")
+                target = redact_text(str(out), forbidden)
+                print(f"[dry-run] Pack generation {generation.gen_id} into {target}")
             return 0
-        workspace = Workspace.open_or_create(root, allow_create=False)
+        workspace = Workspace.open_without_creating(root)
         lock = workspace.acquire_operation_lock()
         generation = _packable_generation(
             root, workspace.get_current_generation(), config
@@ -816,15 +862,13 @@ def _pack(args: argparse.Namespace, config: Config) -> int:
         written = write_bundle(workspace, generation, out, forbidden_values=forbidden)
     except (WorkspaceError, OSError) as exc:
         # write_bundle keeps secrets out of its own errors; this covers the rest.
-        sys.stderr.write(
-            f"An error occurred: {redact_text(str(exc), sorted(forbidden))}\n"
-        )
+        sys.stderr.write(f"An error occurred: {redact_text(str(exc), forbidden)}\n")
         return 1
     finally:
         if lock is not None:
             lock.release()
     if not args.quiet:
-        print(f"Wrote bundle {written}")
+        print(f"Wrote bundle {redact_text(str(written), forbidden)}")
     return 0
 
 
@@ -889,6 +933,19 @@ async def _validate_plugins(
         config.check_enabled_module_destinations()
 
 
+_DRY_SKIPPED = "prebuilt checks were skipped in the dry run"
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a directory tree. Entries already gone are fine; any other error raises."""
+
+    def onexc(func: Callable[..., Any], failed: str, exc: BaseException) -> None:
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    shutil.rmtree(path, onexc=onexc)
+
+
 class _WorkspaceSession:
     """Own the lock and temporary paths for the lifetime of one CLI action."""
 
@@ -896,8 +953,10 @@ class _WorkspaceSession:
         self.args = args
         self.config = config
         self.root = Path(args.build_dir).resolve() if args.build_dir else None
-        # A regular file is a bundle from pack, never a legacy build directory.
-        self.bundle = self.root if self.root is not None and self.root.is_file() else None
+        # Set by classify_root: a regular file is a bundle from pack, never a
+        # legacy build directory.
+        self.bundle: Path | None = None
+        self.dry_checks_skipped = False
         self.workspace: Workspace | None = None
         self.lock: WorkspaceLock | None = None
         self.generation: Generation | None = None
@@ -909,7 +968,32 @@ class _WorkspaceSession:
         self.prebuilt: dict[str, Any] | None = None
         self.retained: Path | None = None
         self.temporary: list[Path] = []
+        self.cleanup_failures: list[str] = []
         self.log_dir: Path | None = None
+
+    def classify_root(self) -> None:
+        """Find out, with one stat, whether install --no-build was given a bundle file.
+
+        A regular file is a bundle. A missing path is not; the usual checks
+        report it. A permission error skips the --dry checks with a warning,
+        as the dry run does for an unreadable workspace, and refuses a real
+        run. Any other error refuses.
+        """
+        root = self.root
+        if root is None or self.args.action != "install" or not self.args.no_build:
+            return
+        try:
+            st = os.stat(root)
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if not self.args.dry:
+                raise
+            self.warn(f"{_DRY_SKIPPED}: {exc}")
+            self.dry_checks_skipped = True
+            return
+        if stat.S_ISREG(st.st_mode):
+            self.bundle = root
 
     def needs_build_user(self) -> bool:
         if self.args.dry:
@@ -928,6 +1012,22 @@ class _WorkspaceSession:
         if owner and owner != "root" and os.geteuid() == 0:
             _chown_tree_to_user(path, owner)
         return path
+
+    def discard(self, path: Path) -> None:
+        """Remove a temp dir this session made: the one place that removes them.
+
+        The path is unregistered first, so it is never removed twice. A
+        failure, other than the directory being gone already, is recorded
+        in cleanup_failures; close() reports it and the action fails.
+        """
+        with suppress(ValueError):
+            self.temporary.remove(path)
+        try:
+            _remove_tree(path)
+        except OSError as exc:
+            self.cleanup_failures.append(
+                f"Could not remove temporary directory {path}: {exc}"
+            )
 
     def open_existing(self, root: Path) -> Path:
         # Hold the lock from generation selection through its last use, even
@@ -950,13 +1050,13 @@ class _WorkspaceSession:
         self.log_dir = self.scratch("clean-log")
         return path
 
-    def extract(self, bundle_path: Path) -> Path:
-        """Extract a bundle into a fresh private temp dir and return its workspace root.
+    def extract(self, bundle_path: Path, dest: Path) -> Path:
+        """Extract a bundle into dest, a private temp dir, and return its workspace root.
 
-        The bundle file is only read. The temp dir (0700, from mkdtemp) is
-        removed when the session closes, whatever the outcome.
+        dest comes from scratch() (0700, from mkdtemp), so discard() or
+        close() removes it whatever the outcome. The bundle file is only read.
         """
-        root = extract_bundle(bundle_path, self.scratch("bundle"))
+        root = extract_bundle(bundle_path, dest)
         # extract_bundle requires the marker; never let a bundle reach the
         # legacy build-directory path.
         if not is_managed_workspace(root):
@@ -965,7 +1065,7 @@ class _WorkspaceSession:
 
     def for_bundle(self, bundle_path: Path) -> Path:
         """Install from a bundle: extract it, then validate it as any prebuilt workspace."""
-        return self.for_prebuilt(self.extract(bundle_path))
+        return self.for_prebuilt(self.extract(bundle_path, self.scratch("bundle")))
 
     def dry_check_bundle(self, bundle_path: Path) -> None:
         """Run the bundle checks for --dry, writing only inside a private temp dir.
@@ -973,11 +1073,12 @@ class _WorkspaceSession:
         Extracts, validates and runs the host check (dry host facts, so no
         subprocess) without any lock, then removes the extraction.
         """
-        root = self.extract(bundle_path)
+        dest = self.scratch("bundle")
         try:
+            root = self.extract(bundle_path, dest)
             self.check_prebuilt(root, read_current_generation(root))
         finally:
-            shutil.rmtree(root.parent, ignore_errors=True)
+            self.discard(dest)
 
     def for_prebuilt(self, root: Path) -> Path:
         if not is_managed_workspace(root):
@@ -1024,7 +1125,7 @@ class _WorkspaceSession:
         classified on the one open that reads it, so a file that vanishes
         meanwhile counts as missing.
         """
-        skipped = "prebuilt checks were skipped in the dry run"
+        skipped = _DRY_SKIPPED
         try:
             try:
                 generation = read_current_generation(root)
@@ -1081,7 +1182,12 @@ class _WorkspaceSession:
         owner = user if plugins else None
         root = self.root
         if self.args.dry:
-            if self.args.action == "install" and self.args.no_build and root is not None:
+            if (
+                self.args.action == "install"
+                and self.args.no_build
+                and root is not None
+                and not self.dry_checks_skipped
+            ):
                 if self.bundle is not None:
                     self.dry_check_bundle(self.bundle)
                 else:
@@ -1121,6 +1227,12 @@ class _WorkspaceSession:
             ctx.resolved_version = self.legacy_version
 
     def close(self, failed: bool, user: str) -> None:
+        """Release the lock and remove every temp dir, reporting what failed.
+
+        Removal runs even when an earlier step raises, the lock release
+        included. Failures go to stderr and stay in cleanup_failures, which
+        makes the action fail.
+        """
         try:
             if (
                 failed
@@ -1140,12 +1252,20 @@ class _WorkspaceSession:
             ):
                 self.assign_owner(user)
         finally:
-            if self.lock is not None:
-                self.lock.release()
-            if failed and self.retained is not None:
-                self.temporary.append(self.retained)
-            for path in self.temporary:
-                shutil.rmtree(path, ignore_errors=True)
+            try:
+                if self.lock is not None:
+                    self.lock.release()
+            except OSError as exc:
+                self.cleanup_failures.append(
+                    f"Could not release the workspace lock: {exc}"
+                )
+            finally:
+                if failed and self.retained is not None:
+                    self.temporary.append(self.retained)
+                for path in list(self.temporary):
+                    self.discard(path)
+                for message in self.cleanup_failures:
+                    sys.stderr.write(f"Error: {message}\n")
 
 
 def _active_extras(ctx: Context) -> list[BaseInstaller]:
@@ -1344,6 +1464,7 @@ def _report_failure(exc: Exception, ctx: Context | None) -> None:
 
 
 async def _select_workspace(session: _WorkspaceSession) -> tuple[str, Path | None]:
+    session.classify_root()
     config = session.config
     enabled_installers = config.installers
     external_plugins = [
@@ -1370,33 +1491,35 @@ async def _execute(args: argparse.Namespace, config: Config) -> int:
     ctx: Context | None = None
     build_user = ""
     failed = False
+    rc = 1
     try:
         build_user, path = await _select_workspace(session)
         if path is None:
-            return 0
-        root = session.workspace.root if session.workspace else session.root
-        ctx = Context(
-            config,
-            path,
-            args.dry,
-            args.verbose,
-            args.quiet,
-            build_user,
-            workspace_root=root or path,
-            log_dir=session.log_dir,
-        )
-        if args.jobs is not None:
-            ctx.jobs = args.jobs
-        ctx.active_owners = ["core", *enabled_installer_names]
-        session.initialize(ctx)
-        logger = ctx.logger
-        logger.debug("All extra installers in config: %s", all_installer_names)
-        logger.info("Enabled extra installers: %s", enabled_installer_names)
-        return await _dispatch(ctx, session)
+            rc = 0
+        else:
+            root = session.workspace.root if session.workspace else session.root
+            ctx = Context(
+                config,
+                path,
+                args.dry,
+                args.verbose,
+                args.quiet,
+                build_user,
+                workspace_root=root or path,
+                log_dir=session.log_dir,
+            )
+            if args.jobs is not None:
+                ctx.jobs = args.jobs
+            ctx.active_owners = ["core", *enabled_installer_names]
+            session.initialize(ctx)
+            logger = ctx.logger
+            logger.debug("All extra installers in config: %s", all_installer_names)
+            logger.info("Enabled extra installers: %s", enabled_installer_names)
+            rc = await _dispatch(ctx, session)
     except Exception as exc:
         failed = True
         _report_failure(exc, ctx)
-        return 1
+        rc = 1
     finally:
         try:
             if ctx is not None:
@@ -1405,6 +1528,9 @@ async def _execute(args: argparse.Namespace, config: Config) -> int:
                 await ctx.aclose()
         finally:
             session.close(failed, build_user)
+    # A temp dir that could not be removed, or a lock that could not be
+    # released, fails the action even when everything else succeeded.
+    return 1 if session.cleanup_failures else rc
 
 
 async def main(argv: Sequence[str] | None = None) -> int:
@@ -1424,8 +1550,17 @@ async def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     config_path = Path(args.config)
-    if not config_path.exists():
+    try:
+        os.stat(config_path)
+    except (FileNotFoundError, NotADirectoryError):
+        refusal = _missing_config_refusal(args)
+        if refusal is not None:
+            sys.stderr.write(f"Config file {config_path} does not exist; {refusal}\n")
+            return 1
         return _offer_config(config_path, args.quiet)
+    except OSError as exc:
+        sys.stderr.write(f"Cannot read config file {config_path}: {exc.strerror}\n")
+        return 1
 
     # Validate declarative configuration BEFORE touching any workspace or elevating.
     try:

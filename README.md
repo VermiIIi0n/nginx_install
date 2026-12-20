@@ -83,7 +83,7 @@ When you first run the script, you will be asked to create a `config.yaml` under
 
 The first positional argument is the action to be performed.
 
-The second positional argument is optional and is used to specify the managed workspace directory. If not specified, an ephemeral temporary workspace is used.
+The second positional argument specifies the managed workspace directory. For `prepare`, `build`, `install` and `uninstall` it is optional: if not specified, an ephemeral temporary workspace is used. `clean`, `pack` and `install --no-build` require it, and `install --no-build` also accepts a bundle file written by `pack` (see below).
 
 Sources are downloaded, verified, and compiled under an unprivileged build user. NGINX, OpenResty, and OpenSSL follow future upstream releases dynamically (`stable`, `mainline`, `latest`, `lts`, or semantic version ranges) and verify every archive via its official detached `.tar.gz.asc` PGP signature against bundled vendor keyrings (`nginx.asc`, `openresty.asc`, `openssl.asc`) without hardcoded SHA-256 digests (optional `sha256` overrides are also supported). Only upstream artifacts that do not publish PGP signatures (`libmaxminddb` and `geoipupdate`) use pinned SHA-256 digests. Root privileges are requested only for package installation and isolated host deployment/uninstallation.
 
@@ -122,9 +122,9 @@ nginx-install pack ./build -o server.tar.gz
 nginx-install install server.tar.gz --no-build -c config.yaml
 ```
 
-`pack` needs a workspace whose current build has finished and still passes validation against the config. It does not change the workspace. The bundle is a gzip tarball (mode 0644) that holds the staged files, the build metadata and the build logs. It never holds the config, and `pack` refuses to write one that contains a license key, a credential from a URL in the config, or `MAXMIND_KEY`.
+`pack` requires a managed workspace (`./build` above) whose current build has finished and still passes validation against the config. It does not change the workspace, and it refuses to write the bundle inside the workspace or through a symlink. `pack` and installing a bundle never offer to create a missing config: pass the config the build was made with. The bundle is a gzip tarball (mode 0644) that holds the staged files, the build metadata and the build logs. It never holds the config, and `pack` refuses to write one that contains a license key, a credential from a URL in the config, or `MAXMIND_KEY`.
 
-The server's config must match the build's config, apart from the MaxMind credentials (`account_id` and `license_key`), which are used only at install time. Before changing anything on the host, `install` refuses a bundle that is damaged, was built from a different config, or was built for a different OS, architecture or CPU. It extracts the bundle into a private temporary directory, which is always removed, and never modifies the bundle file. `--dry` runs the same checks.
+The server's config must match the build's config, apart from the MaxMind credentials (`account_id` and `license_key`), which are used only at install time. Before changing anything on the host, `install` refuses a bundle that is damaged, was built from a different config, or was built for a different OS, architecture or CPU. A build made by an older nginx-install records no build environment: it installs with a warning, and its OS, architecture and CPU are not checked. It extracts the bundle into a private temporary directory, which is always removed, and never modifies the bundle file. `--dry` runs the same checks.
 
 **Set `core.target_cpu` in `config.yaml` if you are installing on systems with different CPUs**
 

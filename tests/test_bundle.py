@@ -89,6 +89,7 @@ def _published_workspace(tmp_path: Path) -> Built:
     meta["staged_files"] = collect_staged_inventory(stage)
     gen.save_meta(meta)
     ws.publish_generation(gen.gen_id)
+    ws.acquire_operation_lock().release()  # build leaves both lock files behind
     return Built(ws, gen, cfg, cfg_path)
 
 
@@ -1123,6 +1124,24 @@ def _snapshot(root: Path, skip: Path | None = None) -> dict[str, tuple[int, int,
     return state
 
 
+def _workspace_state(root: Path) -> dict[str, tuple[int, int, str]]:
+    """Every path under root, itself included: its mode, mtime and content or link target."""
+    paths = [root]
+    for dirpath, dirnames, filenames in os.walk(root):
+        paths += [Path(dirpath, name) for name in dirnames + filenames]
+    state: dict[str, tuple[int, int, str]] = {}
+    for path in paths:
+        st = path.lstat()
+        if stat.S_ISREG(st.st_mode):
+            content = _sha256(path.read_bytes())
+        elif stat.S_ISLNK(st.st_mode):
+            content = os.readlink(path)
+        else:
+            content = ""
+        state[str(path.relative_to(root))] = (st.st_mode, st.st_mtime_ns, content)
+    return state
+
+
 def _forbid(what: str) -> Callable[..., Any]:
     def forbidden(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError(f"{what}: {args} {kwargs}")
@@ -1155,6 +1174,7 @@ async def test_pack_then_install_from_file(
 ) -> None:
     marker = built.ws.root / WORKSPACE_MARKER
     before = (marker.read_bytes(), built.gen.meta_path.read_bytes())
+    workspace_before = _workspace_state(built.ws.root)
     out = tmp_path / "server.tar.gz"
 
     with monkeypatch.context() as m:
@@ -1164,6 +1184,7 @@ async def test_pack_then_install_from_file(
         assert await _pack(built, out) == 0
     assert str(out) in capsys.readouterr().out
     assert (marker.read_bytes(), built.gen.meta_path.read_bytes()) == before
+    assert _workspace_state(built.ws.root) == workspace_before
     built.ws.acquire_operation_lock().release()  # pack released its lock
     assert stat.S_IMODE(out.stat().st_mode) == 0o644
     assert list(scratch_root.iterdir()) == []
@@ -1464,3 +1485,334 @@ async def test_bundle_dry_run_writes_only_its_temp_dir(
 
     assert _snapshot(tmp_path, skip=scratch_root) == before
     assert list(scratch_root.iterdir()) == []
+
+
+# --- fix round 1 --------------------------------------------------------------
+
+
+def _fail_stat(monkeypatch: pytest.MonkeyPatch, path: Path, err: int) -> None:
+    real_stat = os.stat
+
+    def failing(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if os.fspath(p) == str(path):
+            raise OSError(err, os.strerror(err), str(path))
+        return real_stat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", failing)
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("error", ["too_long", "eio", "eacces"])
+async def test_build_dir_lookup_errors_are_classified(
+    built: Built,
+    bundle_path: Path,
+    tmp_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: str,
+    dry: bool,
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+    if error == "too_long":
+        target = tmp_path / ("x" * 300)  # ENAMETOOLONG from a real lookup
+        expected = "too long"
+    else:
+        target = bundle_path
+        err = errno.EIO if error == "eio" else errno.EACCES
+        _fail_stat(monkeypatch, bundle_path, err)
+        expected = os.strerror(err)
+    argv = ["install", str(target), "--no-build", "-c", str(built.cfg_path)]
+
+    rc = await cli.main([*argv, *(["--dry"] if dry else [])])
+
+    err_text = capsys.readouterr().err
+    assert list(scratch_root.iterdir()) == []
+    if error == "eacces" and dry:
+        # Task 7's rule: a permission problem skips the dry run's checks. (The
+        # dry run goes on; the fake replaces run_host_action's dry guard.)
+        assert rc == 0
+        assert "prebuilt checks were skipped in the dry run" in err_text
+    else:
+        assert rc == 1
+        assert host_actions == []
+        assert expected in err_text
+        assert "skipped" not in err_text
+
+
+@pytest.mark.parametrize("action", ["pack", "pack --dry", "install", "install --dry"])
+async def test_missing_config_is_refused_without_offering_one(
+    built: Built,
+    bundle_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    action: str,
+) -> None:
+    monkeypatch.setattr("builtins.input", _forbid("offered to create a config"))
+    monkeypatch.setattr(cli, "write_private_yaml", _forbid("wrote a config"))
+    missing = tmp_path / "missing.yaml"
+    name, *flags = action.split()
+    if name == "pack":
+        argv = ["pack", str(built.ws.root), "-o", str(tmp_path / "server.tar.gz")]
+    else:
+        argv = ["install", str(bundle_path), "--no-build"]
+
+    assert await cli.main([*argv, *flags, "-c", str(missing)]) == 1
+
+    assert f"Config file {missing} does not exist" in capsys.readouterr().err
+    assert not missing.exists()
+    assert not (tmp_path / "server.tar.gz").exists()
+
+
+async def test_other_actions_still_offer_to_create_a_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    answers: list[str] = []
+
+    def answer(prompt: str) -> str:
+        answers.append(prompt)
+        return "n"
+
+    monkeypatch.setattr("builtins.input", answer)
+    missing = tmp_path / "missing.yaml"
+    assert await cli.main(["prepare", str(tmp_path / "ws"), "--dry", "-c", str(missing)]) == 1
+    assert len(answers) == 1
+    assert not missing.exists()
+
+
+@pytest.mark.parametrize("where", ["link_in_workspace", "link_outside", "parent_in_workspace"])
+async def test_pack_refuses_output_symlinks(
+    built: Built, tmp_path: Path, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    elsewhere = tmp_path / "elsewhere.tar.gz"
+    if where == "link_in_workspace":
+        out = built.ws.root / "server.tar.gz"
+        out.symlink_to(elsewhere)
+        expected = "symlink"
+    elif where == "link_outside":
+        out = tmp_path / "server.tar.gz"
+        out.symlink_to(elsewhere)
+        expected = "symlink"
+    else:
+        (tmp_path / "wslink").symlink_to(built.ws.root, target_is_directory=True)
+        out = tmp_path / "wslink" / "server.tar.gz"
+        expected = "inside the workspace"
+    workspace_before = _workspace_state(built.ws.root)
+
+    assert await _pack(built, out) == 1
+
+    assert expected in capsys.readouterr().err
+    if where != "parent_in_workspace":
+        assert os.readlink(out) == str(elsewhere)
+    assert not elsewhere.exists()
+    assert _workspace_state(built.ws.root) == workspace_before
+    assert list(tmp_path.glob("*.part")) == []
+
+
+@pytest.mark.parametrize("lock_name", [WORKSPACE_LOCK, WORKSPACE_OP_LOCK])
+async def test_pack_refuses_missing_lock_files(
+    built: Built, tmp_path: Path, capsys: pytest.CaptureFixture[str], lock_name: str
+) -> None:
+    (built.ws.root / lock_name).unlink()
+    workspace_before = _workspace_state(built.ws.root)
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == 1
+
+    assert lock_name in capsys.readouterr().err
+    assert _workspace_state(built.ws.root) == workspace_before
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("bad", ["null_entry", "list_entry", "text_size", "null_size"])
+async def test_pack_refuses_malformed_inventory_entries(
+    built: Built, tmp_path: Path, capsys: pytest.CaptureFixture[str], bad: str
+) -> None:
+    meta = built.gen.load_meta()
+    nginx = meta["staged_files"]["/usr/sbin/nginx"]
+    if bad == "null_entry":
+        meta["staged_files"]["/usr/local/lib/libx.so.1"] = None
+        expected = "Invalid staged inventory entry for /usr/local/lib/libx.so.1"
+    elif bad == "list_entry":
+        meta["staged_files"]["/usr/local/lib/libx.so.1"] = ["file"]
+        expected = "Invalid staged inventory entry for /usr/local/lib/libx.so.1"
+    else:
+        nginx["size"] = "abc" if bad == "text_size" else None
+        expected = "invalid size"
+    built.gen.save_meta(meta)
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == 1  # an error message, not a traceback
+
+    assert expected in capsys.readouterr().err
+    assert not out.exists()
+
+
+async def test_pack_messages_redact_the_output_path(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("MAXMIND_KEY", SECRET)
+    out = tmp_path / f"{SECRET}.tar.gz"
+
+    assert await _pack(built, out, "--dry") == 0
+    assert await _pack(built, out) == 0
+
+    captured = capsys.readouterr()
+    assert SECRET not in captured.out + captured.err
+    assert captured.out.count("***.tar.gz") == 2
+    assert out.is_file()
+
+
+def _spy_rmtree(monkeypatch: pytest.MonkeyPatch, fail: Callable[[Path], bool]) -> list[Path]:
+    """Record every rmtree call; raise EACCES for paths where fail() is true."""
+    calls: list[Path] = []
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(Path(path))
+        if fail(Path(path)):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", rmtree)
+    return calls
+
+
+async def test_dry_run_removes_each_temp_dir_once(
+    built: Built, bundle_path: Path, scratch_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _spy_rmtree(monkeypatch, lambda path: False)
+
+    assert await _install(bundle_path, built, "--dry") == 0
+
+    assert [p.name.split("-")[1] for p in calls] == ["bundle", "dry"]
+    assert list(scratch_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("dry", [False, True])
+async def test_extraction_removal_failure_is_reported(
+    built: Built,
+    bundle_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry: bool,
+) -> None:
+    _record_host_actions(monkeypatch)
+    _spy_rmtree(monkeypatch, lambda path: path.name.startswith("nginx_install-bundle-"))
+
+    rc = await _install(bundle_path, built, *(["--dry"] if dry else []))
+
+    err = capsys.readouterr().err
+    left = [p.name for p in scratch_root.iterdir()]
+    monkeypatch.undo()
+    for name in left:
+        shutil.rmtree(scratch_root / name)
+    assert rc == 1
+    assert len(left) == 1 and left[0].startswith("nginx_install-bundle-")
+    assert f"Could not remove temporary directory {scratch_root / left[0]}" in err
+    assert err.count("Could not remove temporary directory") == 1
+
+
+async def test_lock_release_failure_still_removes_the_extraction(
+    built: Built,
+    bundle_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+    real_release = workspace.WorkspaceLock.release
+
+    def release(self: workspace.WorkspaceLock) -> None:
+        real_release(self)
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(workspace.WorkspaceLock, "release", release)
+
+    # --keep-build: no workspace clean, so close() is the only release.
+    assert await _install(bundle_path, built, "--keep-build") == 1
+
+    assert any(action == "deploy" for action, _ in host_actions)
+    assert "release the workspace lock" in capsys.readouterr().err
+    assert list(scratch_root.iterdir()) == []
+
+
+class _Escape(BaseException):
+    """An exception _execute does not catch."""
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, _Escape])
+async def test_unexpected_exception_still_removes_the_extraction(
+    built: Built,
+    bundle_path: Path,
+    scratch_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raised: type[BaseException],
+) -> None:
+    host_actions = _record_host_actions(monkeypatch)
+
+    def boom(self: Any, ctx: Context) -> None:
+        raise raised("boom")
+
+    monkeypatch.setattr(cli._WorkspaceSession, "initialize", boom)
+
+    if raised is RuntimeError:
+        assert await _install(bundle_path, built) == 1
+    else:
+        with pytest.raises(_Escape):
+            await _install(bundle_path, built)
+
+    assert host_actions == []
+    assert list(scratch_root.iterdir()) == []
+
+
+def test_an_already_removed_temp_dir_is_not_a_failure(
+    scratch_root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = cli.build_parser().parse_args(["install", "--dry"])
+    session = cli._WorkspaceSession(args, Config())
+    gone = session.scratch("gone")
+    gone.rmdir()
+
+    session.close(False, "")
+
+    assert session.cleanup_failures == []
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize("failure", ["eio", "vanished"])
+def test_discard_reports_real_removal_errors_only(
+    scratch_root: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    args = cli.build_parser().parse_args(["install", "--dry"])
+    session = cli._WorkspaceSession(args, Config())
+    path = session.scratch("x")
+    (path / "victim").write_bytes(b"x")
+    real_unlink = os.unlink
+
+    def unlink(p: Any, *a: Any, **k: Any) -> None:
+        if os.path.basename(os.fspath(p)) == "victim":
+            if failure == "vanished":  # someone else removed it first
+                real_unlink(p, *a, **k)
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), "victim")
+            raise OSError(errno.EIO, os.strerror(errno.EIO), "victim")
+        real_unlink(p, *a, **k)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    session.discard(path)
+    monkeypatch.undo()
+
+    assert session.temporary == []
+    if failure == "eio":
+        assert len(session.cleanup_failures) == 1
+        assert f"Could not remove temporary directory {path}" in session.cleanup_failures[0]
+        assert "Input/output error" in session.cleanup_failures[0]
+        shutil.rmtree(path)
+    else:
+        assert session.cleanup_failures == []
+        assert not path.exists()

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -69,24 +69,32 @@ def _get_thread_lock(ws_root: Path) -> threading.RLock:
         return lock
 
 
-def _open_lock_fd(lock_path: Path) -> int:
+def _open_lock_fd(lock_path: Path, *, create: bool = True) -> int:
+    """Open a lock file; with create=False a missing one is a WorkspaceError."""
     if lock_path.is_symlink():
         raise WorkspaceError(f"Refusing to follow symlinked workspace lock file: {lock_path}")
-    flags = os.O_CREAT | os.O_RDWR
+    flags = os.O_RDWR | (os.O_CREAT if create else 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     try:
         return os.open(lock_path, flags, 0o600)
+    except FileNotFoundError as exc:
+        if not create:
+            raise WorkspaceError(
+                f"Workspace lock file {lock_path} does not exist, and this "
+                "operation does not create one"
+            ) from exc
+        raise WorkspaceError(f"Unable to open workspace lock file {lock_path}: {exc}") from exc
     except OSError as exc:
         raise WorkspaceError(f"Unable to open workspace lock file {lock_path}: {exc}") from exc
 
 
 @contextmanager
-def _workspace_marker_lock(ws_root: Path) -> Iterator[None]:
+def _workspace_marker_lock(ws_root: Path, *, create: bool = True) -> Iterator[None]:
     resolved = ws_root.resolve()
     tlock = _get_thread_lock(resolved)
     with tlock:
-        fd = _open_lock_fd(resolved / WORKSPACE_LOCK)
+        fd = _open_lock_fd(resolved / WORKSPACE_LOCK, create=create)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             yield
@@ -105,14 +113,15 @@ class WorkspaceLock:
         self._fd: int | None = fd
 
     @classmethod
-    def acquire(cls, ws_root: Path) -> WorkspaceLock:
+    def acquire(cls, ws_root: Path, *, create: bool = True) -> WorkspaceLock:
+        """Take the operation lock; with create=False a missing lock file refuses."""
         resolved = ws_root.resolve()
         with _OP_LOCKS_GUARD:
             if resolved in _ACTIVE_OP_LOCKS:
                 raise WorkspaceError(
                     f"Workspace {resolved} is already in use by another nginx_install operation"
                 )
-            fd = _open_lock_fd(resolved / WORKSPACE_OP_LOCK)
+            fd = _open_lock_fd(resolved / WORKSPACE_OP_LOCK, create=create)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -421,6 +430,11 @@ def verify_staged_inventory(stage_dir: Path, expected_inventory: dict[str, dict[
         raise WorkspaceError("Staged build inventory is empty")
 
     for host_path, entry in expected_inventory.items():
+        if not isinstance(entry, dict):
+            raise WorkspaceError(
+                f"Invalid staged inventory entry for {host_path}: expected a "
+                f"mapping, got {type(entry).__name__}"
+            )
         if not host_path.startswith("/") or ".." in Path(host_path).parts:
             raise WorkspaceError(f"Invalid host path in staged inventory: {host_path!r}")
         staged_path = stage_root / host_path.lstrip("/")
@@ -781,9 +795,15 @@ def read_current_generation(root: Path) -> Generation | None:
 class Workspace:
     """Manages an installer-owned workspace with atomic generations and safe cleanup."""
 
-    def __init__(self, root: Path, marker_data: dict[str, Any]):
+    def __init__(
+        self, root: Path, marker_data: dict[str, Any], *, create_locks: bool = True
+    ):
         self.root = root.resolve()
         self._data = marker_data
+        self._create_locks = create_locks
+
+    def _marker_lock(self) -> AbstractContextManager[None]:
+        return _workspace_marker_lock(self.root, create=self._create_locks)
 
     @property
     def marker_path(self) -> Path:
@@ -809,15 +829,15 @@ class Workspace:
         _atomic_write_json(self.marker_path, self._data)
 
     def reload(self) -> None:
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
 
     def acquire_operation_lock(self) -> WorkspaceLock:
-        return WorkspaceLock.acquire(self.root)
+        return WorkspaceLock.acquire(self.root, create=self._create_locks)
 
     def iter_recorded_generation_dirs(self) -> list[Path]:
         """Return validated directories for all recorded generations in this workspace."""
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
             dirs: list[Path] = []
             for gen_id in self.generation_ids:
@@ -825,6 +845,19 @@ class Workspace:
                 if gen_dir.is_dir() and not gen_dir.is_symlink():
                     dirs.append(gen_dir)
             return dirs
+
+    @classmethod
+    def open_without_creating(cls, root: Path) -> Workspace:
+        """Open an existing managed workspace without creating anything in it.
+
+        Neither this nor any lock the workspace takes later creates a lock
+        file: a missing one is a WorkspaceError, and the workspace is left
+        exactly as it was.
+        """
+        resolved = root.resolve()
+        with _workspace_marker_lock(resolved, create=False):
+            data = _read_marker_json(resolved)
+        return cls(resolved, data, create_locks=False)
 
     @classmethod
     def open_or_create(cls, root: Path, *, allow_create: bool = True) -> Workspace:
@@ -876,7 +909,7 @@ class Workspace:
             return ws
 
     def create_generation(self, initial_meta: dict[str, Any] | None = None) -> Generation:
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             gen_id = f"gen-{stamp}-{secrets.token_hex(4)}"
@@ -899,13 +932,13 @@ class Workspace:
             return gen
 
     def get_current_generation(self) -> Generation | None:
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
             return _current_generation(self.root, self._data)
 
     def publish_generation(self, gen_id: str, *, prune_previous: bool = True) -> None:
         _validate_gen_id(gen_id)
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
             if gen_id not in self.generation_ids:
                 raise WorkspaceError(f"Cannot publish unrecorded generation {gen_id!r}")
@@ -929,7 +962,7 @@ class Workspace:
 
     def remove_generation(self, gen_id: str) -> None:
         _validate_gen_id(gen_id)
-        with _workspace_marker_lock(self.root):
+        with self._marker_lock():
             self._reload_marker_locked()
             if gen_id == self.current_id:
                 return

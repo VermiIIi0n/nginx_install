@@ -15,6 +15,7 @@ import yaml
 
 import nginx_install
 from nginx_install import buildenv, cli, host
+from nginx_install.bundle import write_bundle
 from nginx_install.config import Config
 from nginx_install.context import Context
 from nginx_install.installers import (
@@ -327,16 +328,20 @@ async def test_managed_no_build_dry_run_starts_no_subprocess(
     monkeypatch.setattr(subprocess, "Popen", _forbid)
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
 
-    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
-    assert await cli.main(argv) == 0
-    assert "Unexpected process execution" not in capsys.readouterr().err
+    # The same build as a bundle file from pack goes through the same checks.
+    bundle_file = write_bundle(ws, gen, tmp_path / "server.tar.gz")
+    for build_dir in (ws_dir, bundle_file):
+        os_release.write_text('ID=debian\nVERSION_ID="13"\n', encoding="utf-8")
+        argv = ["install", str(build_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
+        assert await cli.main(argv) == 0
+        assert "Unexpected process execution" not in capsys.readouterr().err
 
-    # The check really ran: a different OS in os-release is refused.
-    os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
-    assert await cli.main(argv) == 1
-    err = capsys.readouterr().err
-    assert "built on debian 13, this server is ubuntu 24.04" in err
-    assert "Unexpected process execution" not in err
+        # The check really ran: a different OS in os-release is refused.
+        os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+        assert await cli.main(argv) == 1
+        err = capsys.readouterr().err
+        assert "built on debian 13, this server is ubuntu 24.04" in err
+        assert "Unexpected process execution" not in err
 
 
 # ---------------------------------------------------------------------------
