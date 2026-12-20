@@ -31,7 +31,7 @@ def _stub_current_host_facts(request, monkeypatch):
 
     monkeypatch.setattr(
         "nginx_install.buildenv.current_host_facts",
-        lambda: HostFacts(
+        lambda **kwargs: HostFacts(
             os_id="", os_version_id="", dpkg_arch=None, machine="", cpu_flags=frozenset()
         ),
     )

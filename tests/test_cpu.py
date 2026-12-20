@@ -94,13 +94,26 @@ def test_host_isa_features_uses_march_native(tmp_path: Path) -> None:
     assert host_isa_features(str(cc)) == frozenset({"avx"})
 
 
-def test_cpuinfo_flags_reads_first_flags_line(tmp_path: Path) -> None:
+def test_cpuinfo_flags_reads_every_flags_line(tmp_path: Path) -> None:
     p = tmp_path / "cpuinfo"
-    p.write_text("processor\t: 0\nflags\t\t: fpu avx2 bmi2\nflags\t\t: other\n")
+    p.write_text(
+        "processor\t: 0\nflags\t\t: fpu avx2 bmi2\n\n"
+        "processor\t: 1\nflags\t\t: bmi2 fpu avx2\n"
+    )
     assert cpuinfo_flags(p) == frozenset({"fpu", "avx2", "bmi2"})
     q = tmp_path / "empty"
     q.write_text("processor : 0\n")
     assert cpuinfo_flags(q) == frozenset()
+
+
+def test_cpuinfo_flags_keeps_only_flags_every_processor_has(tmp_path: Path) -> None:
+    p = tmp_path / "cpuinfo"
+    p.write_text(
+        "processor\t: 0\nvendor_id\t: GenuineIntel\nflags\t\t: fpu sse2 avx2 bmi2\n\n"
+        "processor\t: 1\nvendor_id\t: GenuineIntel\nflags\t\t: fpu sse2 bmi2\n\n"
+        "processor\t: 2\nvendor_id\t: GenuineIntel\nflags\t\t: fpu sse2 avx2\n"
+    )
+    assert cpuinfo_flags(p) == frozenset({"fpu", "sse2"})
 
 
 def test_configure_shim_rewrites_march_and_drops_missing_isa_flags(

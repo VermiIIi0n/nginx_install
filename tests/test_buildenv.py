@@ -5,6 +5,7 @@ import dataclasses
 from getpass import getuser
 import os
 from pathlib import Path
+import shutil
 from typing import Any
 
 import pytest
@@ -394,7 +395,9 @@ def test_unreadable_cpu_flags_refused_only_when_features_required(tmp_path: Path
         assert buildenv.check_host_matches_build(meta, _elf(tmp_path, 62), host) == []
 
 
-def _prebuilt_workspace(tmp_path: Path, build_env: dict[str, Any] | None) -> tuple[Path, Path]:
+def _prebuilt_workspace(
+    tmp_path: Path, build_env: dict[str, Any] | None, *, pre_branch_fingerprint: bool = False
+) -> tuple[Path, Path]:
     """A published, built generation like tests/test_installer.py's prebuilt setup."""
     ws_dir = tmp_path / "prebuilt_ws"
     ws = Workspace.open_or_create(ws_dir)
@@ -404,7 +407,10 @@ def _prebuilt_workspace(tmp_path: Path, build_env: dict[str, Any] | None) -> tup
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
 
-    gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    fingerprint = cli._config_fingerprint(cfg)
+    if pre_branch_fingerprint:
+        fingerprint.pop("target_cpu")
+    gen = ws.create_generation({"config_fingerprint": fingerprint})
     staged_bin = gen.stage_dir / "usr" / "sbin" / "nginx"
     staged_bin.parent.mkdir(parents=True, exist_ok=True)
     _elf(staged_bin.parent, 62)
@@ -451,7 +457,7 @@ async def test_install_refuses_mismatched_build_before_host_change(
     ubuntu_env = _meta(os_id="ubuntu", os_version_id="24.04")["build_env"]
     ws_dir, cfg_path = _prebuilt_workspace(tmp_path, ubuntu_env)
     host_actions = _record_host_actions(monkeypatch)
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
     base = ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"]
 
     rc = await cli.main(base)
@@ -474,12 +480,12 @@ async def test_install_refuses_mismatched_build_before_host_change(
         # The same workspace passes on a matching server, in --dry and for real.
         # (The fake replaces run_host_action's own dry-run guard, so it records.)
         ubuntu_host = dataclasses.replace(_DEBIAN_HOST, os_id="ubuntu", os_version_id="24.04")
-        m.setattr(buildenv, "current_host_facts", lambda: ubuntu_host)
+        m.setattr(buildenv, "current_host_facts", lambda **_: ubuntu_host)
         assert await cli.main([*base, "--dry"]) == 0
         host_actions.clear()
     assert _tree_state(ws_dir) == before
 
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: ubuntu_host)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: ubuntu_host)
     assert await cli.main(base) == 0
     assert "deploy" in host_actions
 
@@ -489,7 +495,7 @@ async def test_install_without_build_env_warns_once(
 ) -> None:
     ws_dir, cfg_path = _prebuilt_workspace(tmp_path, None)
     host_actions = _record_host_actions(monkeypatch)
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
 
     base = ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path)]
     assert await cli.main(base) == 0
@@ -520,43 +526,238 @@ async def test_dry_run_creates_no_lock_file(
     argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
 
     ubuntu_host = dataclasses.replace(_DEBIAN_HOST, os_id="ubuntu", os_version_id="24.04")
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: ubuntu_host)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: ubuntu_host)
     assert await cli.main(argv) == 1
     assert "built on debian 13, this server is ubuntu 24.04" in capsys.readouterr().err
 
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
     assert await cli.main(argv) == 0
 
     assert not any((ws_dir / name).exists() for name in _LOCK_FILES)
     assert _tree_state(ws_dir) == before
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
-@pytest.mark.parametrize("target", ["workspace", "meta", "staged_binary"])
-async def test_dry_run_on_unreadable_workspace_warns_and_continues(
+_AS_ROOT = pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+_SKIPPED = "prebuilt checks were skipped in the dry run"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param("unreadable_workspace", marks=_AS_ROOT),
+        pytest.param("unreadable_marker", marks=_AS_ROOT),
+        pytest.param("unreadable_meta", marks=_AS_ROOT),
+        pytest.param("unreadable_staged_binary", marks=_AS_ROOT),
+        pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
+        "invalid_marker",
+        "dangling_generation",
+        "elf_read_error",
+    ],
+)
+async def test_dry_run_read_failures_warn_and_continue(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    target: str,
+    failure: str,
 ) -> None:
     ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
     gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
     assert gen is not None
-    locked = {
-        "workspace": ws_dir,
-        "meta": gen.meta_path,
-        "staged_binary": gen.stage_dir / "usr" / "sbin" / "nginx",
-    }[target]
     _record_host_actions(monkeypatch)
-    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
     argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path)]
 
-    mode = locked.stat().st_mode
-    locked.chmod(0)
+    unreadable = {
+        "unreadable_workspace": ws_dir,
+        "unreadable_marker": ws_dir / workspace.WORKSPACE_MARKER,
+        "unreadable_meta": gen.meta_path,
+        "unreadable_staged_binary": gen.stage_dir / "usr" / "sbin" / "nginx",
+        "unreadable_stage_dir": gen.stage_dir / "usr" / "sbin",
+    }.get(failure)
+    if failure == "invalid_marker":
+        (ws_dir / workspace.WORKSPACE_MARKER).write_text("{", encoding="utf-8")
+    elif failure == "dangling_generation":
+        shutil.rmtree(gen.root)
+    elif failure == "elf_read_error":
+
+        def _unreadable_elf(path: Path) -> int:
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(buildenv, "elf_machine", _unreadable_elf)
+
+    mode = unreadable.stat().st_mode if unreadable is not None else 0
+    if unreadable is not None:
+        unreadable.chmod(0)
     try:
         assert await cli.main(argv) == 0
-        assert capsys.readouterr().err.count("prebuilt checks were skipped in the dry run") == 1
+        assert capsys.readouterr().err.count(_SKIPPED) == 1
         assert await cli.main([*argv, "-q"]) == 0
-        assert "skipped" not in capsys.readouterr().err
+        assert _SKIPPED not in capsys.readouterr().err
     finally:
-        locked.chmod(mode)
+        if unreadable is not None:
+            unreadable.chmod(mode)
+
+
+@pytest.mark.parametrize("failure", ["dangling_generation", "elf_read_error"])
+async def test_read_failures_still_refuse_a_real_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    host_actions = _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+    if failure == "dangling_generation":
+        shutil.rmtree(gen.root)
+    else:
+
+        def _unreadable_elf(path: Path) -> int:
+            raise PermissionError(13, "Permission denied", str(path))
+
+        monkeypatch.setattr(buildenv, "elf_machine", _unreadable_elf)
+    argv = ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path), "-q"]
+    assert await cli.main(argv) == 1
+    assert host_actions == []
+
+
+@pytest.mark.parametrize("failure", ["inventory", "fingerprint", "os"])
+async def test_dry_run_validation_failures_still_refuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    _record_host_actions(monkeypatch)
+    host = _DEBIAN_HOST
+    if failure == "inventory":
+        staged = gen.stage_dir / "usr" / "sbin" / "nginx"
+        staged.write_bytes(staged.read_bytes() + b"tampered")
+    elif failure == "fingerprint":
+        cfg = Config()
+        cfg.core.sbin_path = Path("/usr/local/sbin/nginx")
+        cfg.installers = []
+        cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
+    else:
+        host = dataclasses.replace(_DEBIAN_HOST, os_id="ubuntu", os_version_id="24.04")
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: host)
+
+    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path)]
+    assert await cli.main(argv) == 1
+    assert _SKIPPED not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["legacy_dir", "missing_dir"])
+async def test_dry_run_on_readable_dir_without_marker_is_silent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    build_dir = tmp_path / "legacy_build"
+    if kind == "legacy_dir":
+        build_dir.mkdir()
+        (build_dir / "keep.bin").write_bytes(b"keep")
+    cfg = Config()
+    cfg.installers = []
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
+    _record_host_actions(monkeypatch)
+
+    def _no_host_facts(**_: Any) -> buildenv.HostFacts:
+        raise AssertionError("a directory without a marker has nothing to check")
+
+    monkeypatch.setattr(buildenv, "current_host_facts", _no_host_facts)
+    argv = ["install", str(build_dir), "--no-build", "--dry", "-c", str(cfg_path)]
+    assert await cli.main(argv) == 0
+    assert "Warning" not in capsys.readouterr().err
+
+
+async def test_pre_branch_workspace_without_target_cpu_or_build_env_installs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, None, pre_branch_fingerprint=True)
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    meta = gen.load_meta()
+    assert "target_cpu" not in meta["config_fingerprint"]
+    assert "build_env" not in meta
+    host_actions = _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+
+    argv = ["install", str(ws_dir), "--no-build", "--keep-build", "-c", str(cfg_path)]
+    assert await cli.main(argv) == 0
+    assert "deploy" in host_actions
+    err = capsys.readouterr().err
+    assert err.count("Warning:") == 1
+    assert err.count("build environment") == 1
+
+
+def test_unknown_host_arch_refused_when_build_records_one(tmp_path: Path) -> None:
+    host = dataclasses.replace(_DEBIAN_HOST, dpkg_arch=None)
+    with pytest.raises(WorkspaceError) as exc_info:
+        buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host)
+    msg = str(exc_info.value)
+    assert "could not determine this server's architecture" in msg
+    assert "dpkg --print-architecture" in msg
+    assert "amd64" in msg
+
+    warnings = buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host, dry=True)
+    assert len(warnings) == 1
+    assert "architecture" in warnings[0] and "amd64" in warnings[0]
+
+
+def test_elf_read_error_is_not_a_validation_failure(tmp_path: Path) -> None:
+    with pytest.raises(OSError):
+        buildenv.check_host_matches_build(_meta(), tmp_path / "absent", _DEBIAN_HOST)
+
+
+def _host_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, os_release: str, cpuinfo: str
+) -> None:
+    (tmp_path / "os-release").write_text(os_release, encoding="utf-8")
+    (tmp_path / "cpuinfo").write_text(cpuinfo, encoding="utf-8")
+    monkeypatch.setattr(buildenv, "_OS_RELEASE", tmp_path / "os-release")
+    monkeypatch.setattr(buildenv, "_CPUINFO", tmp_path / "cpuinfo")
+
+
+@pytest.mark.parametrize(
+    ("machine", "dpkg_arch"), [("x86_64", "amd64"), ("aarch64", "arm64"), ("riscv64", None)]
+)
+def test_current_host_facts_dry_starts_no_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str, dpkg_arch: str | None
+) -> None:
+    _host_files(
+        tmp_path, monkeypatch, 'ID=debian\nVERSION_ID="13"\n', "flags\t\t: fpu sse2\n"
+    )
+
+    def _no_dpkg() -> str | None:
+        raise AssertionError("a dry run must not run dpkg")
+
+    monkeypatch.setattr(buildenv, "_dpkg_arch", _no_dpkg)
+    monkeypatch.setattr(buildenv.platform, "machine", lambda: machine)
+    assert buildenv.current_host_facts(dry=True) == buildenv.HostFacts(
+        os_id="debian",
+        os_version_id="13",
+        dpkg_arch=dpkg_arch,
+        machine=machine,
+        cpu_flags=frozenset({"fpu", "sse2"}),
+    )
+
+
+def test_cpu_check_uses_flags_common_to_all_processors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _host_files(
+        tmp_path,
+        monkeypatch,
+        'ID=debian\nVERSION_ID="13"\n',
+        "processor\t: 0\nflags\t\t: fpu sse2 avx2\n\n"
+        "processor\t: 1\nflags\t\t: fpu sse2\n",
+    )
+    monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
+    host = buildenv.current_host_facts(dry=True)
+    with pytest.raises(WorkspaceError, match="lacks avx2 required"):
+        buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host)

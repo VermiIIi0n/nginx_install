@@ -552,6 +552,21 @@ def _staged_path(stage_dir: Path, path: Path) -> Path:
     return stage_dir.resolve() / os.path.normpath(str(path)).lstrip("/")
 
 
+def _probe_staged_paths(stage_dir: Path, staged_files: Any) -> None:
+    """Raise OSError if a recorded staged path cannot be reached.
+
+    Since Python 3.14, Path.is_file() reports a file under an unsearchable
+    directory as missing, which would look like a validation failure.
+    """
+    if not isinstance(staged_files, dict):
+        return
+    for host_path in staged_files:
+        try:
+            os.lstat(_staged_path(stage_dir, Path(str(host_path))))
+        except (FileNotFoundError, NotADirectoryError):
+            pass  # really missing: validation reports it
+
+
 def _verify_staged_nginx_binary(
     stage_dir: Path,
     inventory: dict[str, dict[str, Any]],
@@ -847,30 +862,44 @@ class _WorkspaceSession:
         if generation is None:
             raise WorkspaceError(f"Workspace {root} has no published build generation")
         meta = _validate_prebuilt(generation, self.config, meta)
+        dry = bool(self.args.dry)
         warnings = buildenv.check_host_matches_build(
             meta,
             _staged_path(generation.stage_dir, self.config.core.sbin_path),
-            buildenv.current_host_facts(),
+            buildenv.current_host_facts(dry=dry),
+            dry=dry,
         )
         for warning in warnings:
             self.warn(warning)
         return meta
 
     def dry_check_prebuilt(self, root: Path) -> None:
-        """Run the prebuilt checks for --dry without any lock or write.
+        """Run the prebuilt checks for --dry without any lock, write or subprocess.
 
-        A workspace this user cannot read, or one without a valid marker, is
-        skipped with a warning. Anything else fails as a real run would.
+        A directory without a workspace marker has nothing to check. Read
+        failures (an unreadable workspace, an invalid marker, a missing
+        generation or file) skip the checks with a warning. Validation
+        failures refuse, as in a real run.
         """
         try:
+            os.lstat(root / WORKSPACE_MARKER)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as exc:
+            self.warn(f"prebuilt checks were skipped in the dry run: {exc}")
+            return
+        try:
             generation = read_current_generation(root)
-            meta = generation.load_meta() if generation is not None else None
+            meta = None
+            if generation is not None:
+                meta = generation.load_meta()
+                _probe_staged_paths(generation.stage_dir, meta.get("staged_files"))
         except (OSError, WorkspaceError) as exc:
             self.warn(f"prebuilt checks were skipped in the dry run: {exc}")
             return
         try:
             self.check_prebuilt(root, generation, meta)
-        except PermissionError as exc:
+        except OSError as exc:
             self.warn(f"prebuilt checks were skipped in the dry run: {exc}")
 
     def warn(self, message: str) -> None:

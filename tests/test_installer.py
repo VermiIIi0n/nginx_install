@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 import nginx_install
-from nginx_install import cli, host
+from nginx_install import buildenv, cli, host
 from nginx_install.config import Config
 from nginx_install.context import Context
 from nginx_install.installers import (
@@ -276,6 +276,67 @@ async def test_dry_run_no_root_no_subprocesses_no_host_or_build_writes(
     assert live_db.read_bytes() == b"live-db-v1"
     assert dated_dir.is_dir()
     assert not geoip_conf.exists()
+
+
+@pytest.mark.real_buildenv
+@pytest.mark.asyncio
+async def test_managed_no_build_dry_run_starts_no_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws_dir = tmp_path / "prebuilt_ws"
+    ws = Workspace.open_or_create(ws_dir)
+    cfg = Config()
+    cfg.core.sbin_path = Path("/usr/sbin/nginx")
+    cfg.installers = []
+    cfg_path = _write_config(tmp_path / "config.yaml", cfg)
+    gen = ws.create_generation({"config_fingerprint": cli._config_fingerprint(cfg)})
+    staged_bin = gen.stage_dir / "usr" / "sbin" / "nginx"
+    staged_bin.parent.mkdir(parents=True)
+    # ELF64 little-endian header for x86_64 (e_machine 62 at offset 18)
+    staged_bin.write_bytes(
+        b"\x7fELF" + bytes([2, 1]) + b"\0" * 12 + (62).to_bytes(2, "little") + b"\0" * 44
+    )
+    meta = gen.load_meta()
+    meta["state"] = "built"
+    meta["staged_files"] = collect_staged_inventory(gen.stage_dir)
+    meta["build_env"] = {
+        "package_version": nginx_install.__version__,
+        "os_id": "debian",
+        "os_version_id": "13",
+        "dpkg_arch": "amd64",
+        "machine": "x86_64",
+        "target_cpu": "x86-64-v3",
+        "required_cpu_features": ["avx2", "sse2"],
+    }
+    gen.save_meta(meta)
+    ws.publish_generation(gen.gen_id)
+
+    # The real current_host_facts, reading these files instead of the host's.
+    os_release = tmp_path / "os-release"
+    os_release.write_text('ID=debian\nVERSION_ID="13"\n', encoding="utf-8")
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("processor\t: 0\nflags\t\t: fpu sse2 avx2\n", encoding="utf-8")
+    monkeypatch.setattr(buildenv, "_OS_RELEASE", os_release)
+    monkeypatch.setattr(buildenv, "_CPUINFO", cpuinfo)
+    monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
+
+    def _forbid(*args, **kwargs):
+        raise AssertionError(f"Unexpected process execution during dry run: {args} {kwargs}")
+
+    monkeypatch.setattr(os, "execlpe", _forbid)
+    monkeypatch.setattr(subprocess, "Popen", _forbid)
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+
+    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
+    assert await cli.main(argv) == 0
+    assert "Unexpected process execution" not in capsys.readouterr().err
+
+    # The check really ran: a different OS in os-release is refused.
+    os_release.write_text('ID=ubuntu\nVERSION_ID="24.04"\n', encoding="utf-8")
+    assert await cli.main(argv) == 1
+    err = capsys.readouterr().err
+    assert "built on debian 13, this server is ubuntu 24.04" in err
+    assert "Unexpected process execution" not in err
 
 
 # ---------------------------------------------------------------------------

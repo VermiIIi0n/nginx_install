@@ -649,9 +649,20 @@ def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation |
 
 
 def read_current_generation(root: Path) -> Generation | None:
-    """Return the published generation without locking, creating or writing anything."""
+    """Return the published generation without locking, creating or writing anything.
+
+    None means nothing is published; a published generation whose directory
+    is gone raises WorkspaceError.
+    """
     resolved = root.resolve()
-    return _current_generation(resolved, _read_marker_json(resolved))
+    marker_data = _read_marker_json(resolved)
+    generation = _current_generation(resolved, marker_data)
+    if generation is None and marker_data.get("current") is not None:
+        raise WorkspaceError(
+            f"Workspace {resolved} current generation "
+            f"{marker_data['current']!r} has no directory"
+        )
+    return generation
 
 
 class Workspace:

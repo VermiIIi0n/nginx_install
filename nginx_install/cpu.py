@@ -88,11 +88,14 @@ def host_isa_features(cc: str = "cc") -> frozenset[str]:
 
 
 def cpuinfo_flags(path: Path = Path("/proc/cpuinfo")) -> frozenset[str]:
+    """The flags every processor has: nginx may run on any of them."""
+    common: frozenset[str] | None = None
     for line in path.read_text().splitlines():
         key, sep, value = line.partition(":")
         if sep and key.strip() == "flags":
-            return frozenset(value.split())
-    return frozenset()
+            flags = frozenset(value.split())
+            common = flags if common is None else common & flags
+    return common if common is not None else frozenset()
 
 
 _SHIM = """#!/bin/sh

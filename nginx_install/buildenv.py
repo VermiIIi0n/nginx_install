@@ -25,6 +25,11 @@ SUPPORTED_OS: frozenset[tuple[str, str]] = frozenset(
 # platform.machine() -> ELF e_machine (EM_X86_64, EM_AARCH64)
 _ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 
+_OS_RELEASE = Path("/etc/os-release")
+_CPUINFO = Path("/proc/cpuinfo")
+# platform.machine() -> dpkg architecture, for dry runs, which must not run dpkg
+_DPKG_ARCHES = {"x86_64": "amd64", "aarch64": "arm64"}
+
 _CFLAGS_LINE = re.compile(r"^CFLAGS\s*=(.*)$", re.MULTILINE)
 
 
@@ -161,18 +166,21 @@ class HostFacts:
     cpu_flags: frozenset[str] | None  # None: /proc/cpuinfo could not be read
 
 
-def current_host_facts() -> HostFacts:
-    osr = read_os_release()
+def current_host_facts(*, dry: bool = False) -> HostFacts:
+    """This server's facts. A dry run starts no subprocess: it derives the
+    dpkg architecture from the machine name instead of running dpkg."""
+    osr = read_os_release(_OS_RELEASE)
     flags: frozenset[str] | None
     try:
-        flags = cpu.cpuinfo_flags()
+        flags = cpu.cpuinfo_flags(_CPUINFO)
     except OSError:
         flags = None
+    machine = platform.machine()
     return HostFacts(
         os_id=osr.get("ID", ""),
         os_version_id=osr.get("VERSION_ID", ""),
-        dpkg_arch=_dpkg_arch(),
-        machine=platform.machine(),
+        dpkg_arch=_DPKG_ARCHES.get(machine) if dry else _dpkg_arch(),
+        machine=machine,
         cpu_flags=flags,
     )
 
@@ -187,12 +195,13 @@ def _describe(*parts: str | None) -> str:
 
 
 def check_host_matches_build(
-    meta: dict[str, Any], staged_sbin: Path, host: HostFacts
+    meta: dict[str, Any], staged_sbin: Path, host: HostFacts, *, dry: bool = False
 ) -> list[str]:
     """Refuse a prebuilt nginx made for another OS, architecture or CPU.
 
-    Returns warnings; raises WorkspaceError on a mismatch. Keys missing from
-    build_env are not checked.
+    Returns warnings; raises WorkspaceError on a mismatch, and OSError if the
+    staged binary cannot be read. Keys missing from build_env are not checked.
+    With dry, an unknown host architecture is a warning, not a refusal.
     """
     env = meta.get("build_env")
     if env is None:
@@ -214,18 +223,31 @@ def check_host_matches_build(
             f"this server is {_describe(host.os_id, host.os_version_id)}"
         )
 
+    warnings: list[str] = []
     built_arch = _recorded(env, "dpkg_arch")
-    if built_arch is not None and host.dpkg_arch and built_arch != host.dpkg_arch:
-        raise WorkspaceError(
-            "Refusing prebuilt nginx for another architecture: built for "
-            f"{built_arch}/{_describe(_recorded(env, 'machine'))}, "
-            f"this server is {host.dpkg_arch}/{_describe(host.machine)}"
-        )
+    if built_arch is not None:
+        built_for = f"{built_arch}/{_describe(_recorded(env, 'machine'))}"
+        if not host.dpkg_arch:
+            if not dry:
+                raise WorkspaceError(
+                    "Refusing prebuilt nginx: could not determine this server's "
+                    "architecture (dpkg --print-architecture failed); the build is "
+                    f"for {built_for}"
+                )
+            warnings.append(
+                "The dry run could not determine this server's architecture from "
+                f"machine {_describe(host.machine)}; the build is for {built_for}"
+            )
+        elif built_arch != host.dpkg_arch:
+            raise WorkspaceError(
+                f"Refusing prebuilt nginx for another architecture: built for {built_for}, "
+                f"this server is {host.dpkg_arch}/{_describe(host.machine)}"
+            )
     expected = _ELF_MACHINES.get(host.machine)
     if expected is not None:
         try:
-            actual = elf_machine(staged_sbin)
-        except (OSError, ValueError) as exc:
+            actual = elf_machine(staged_sbin)  # OSError: a read failure, raised as is
+        except ValueError as exc:
             raise WorkspaceError(
                 f"Cannot check the architecture of the staged nginx: {exc}"
             ) from exc
@@ -256,7 +278,6 @@ def check_host_matches_build(
                 f"required by target_cpu {_describe(_recorded(env, 'target_cpu'))}"
             )
 
-    warnings: list[str] = []
     built_pkg = _recorded(env, "package_version")
     if built_pkg is not None and built_pkg != __version__:
         warnings.append(
