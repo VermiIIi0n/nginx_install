@@ -117,6 +117,11 @@ def write_configure_shim(
     compilers: Sequence[str] = ("cc", "gcc"),
     search_path: str | None = None,
 ) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_.+-]+", baseline_march):
+        raise ValueError(f"invalid baseline march: {baseline_march!r}")
+    for name in compilers:
+        if not name or os.path.basename(name) != name or name in (".", ".."):
+            raise ValueError(f"compiler must be a bare name, got {name!r}")
     missing_set = set(missing)
     drops = "|".join(
         e.option for e in ISA_EXTENSIONS if e.flag in missing_set
@@ -127,6 +132,7 @@ def write_configure_shim(
         real = shutil.which(name, path=search_path)
         if real is None:
             continue
+        real = os.path.abspath(real)
         script = (
             _SHIM.replace("@BASELINE@", baseline_march)
             .replace("@DROP_CASES@", drops)

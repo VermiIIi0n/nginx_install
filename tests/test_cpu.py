@@ -131,3 +131,51 @@ def test_configure_shim_raises_when_no_compiler(tmp_path: Path) -> None:
         write_configure_shim(
             tmp_path / "shim", set(), search_path=str(tmp_path / "bin")
         )
+
+
+def test_configure_shim_resolves_relative_search_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake(tmp_path / "bin" / "cc", "import sys\nprint('\\n'.join(sys.argv[1:]))\n")
+    monkeypatch.chdir(tmp_path)
+    shim = write_configure_shim(tmp_path / "shim", set(), search_path="bin")
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    out = subprocess.run(
+        [str(shim / "cc"), "-DX"], capture_output=True, text=True, check=True,
+        cwd=other,
+    ).stdout.splitlines()
+    assert out == ["-DX"]
+
+
+def test_configure_shim_rejects_compiler_paths(tmp_path: Path) -> None:
+    real = _fake(tmp_path / "bin" / "cc", "print('real')\n")
+    before = real.read_text()
+    for bad in (str(real), "../cc", "sub/cc"):
+        with pytest.raises(ValueError):
+            write_configure_shim(
+                tmp_path / "bin", set(), compilers=(bad,),
+                search_path=str(tmp_path / "bin"),
+            )
+    assert real.read_text() == before
+
+
+def test_configure_shim_rejects_bad_baseline(tmp_path: Path) -> None:
+    _fake(tmp_path / "bin" / "cc", "print('x')\n")
+    with pytest.raises(ValueError):
+        write_configure_shim(
+            tmp_path / "shim", set(), baseline_march='x"; rm -rf /',
+            search_path=str(tmp_path / "bin"),
+        )
+
+
+def test_configure_shim_passthrough_with_nothing_missing(tmp_path: Path) -> None:
+    _fake(tmp_path / "bin" / "cc", "import sys\nprint('\\n'.join(sys.argv[1:]))\n")
+    shim = write_configure_shim(
+        tmp_path / "shim", set(), search_path=str(tmp_path / "bin")
+    )
+    out = subprocess.run(
+        [str(shim / "cc"), "-mavx2", "-march=haswell", "-c", "x y.c", "-mbmi2"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    assert out == ["-mavx2", "-march=x86-64", "-c", "x y.c", "-mbmi2"]
