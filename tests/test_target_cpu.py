@@ -1,6 +1,9 @@
 import pytest
 from pydantic import ValidationError
+from nginx_install import cli
+from nginx_install.config import Config
 from nginx_install.installers import NginxInstaller
+from nginx_install.workspace import WorkspaceError
 
 
 def _opt(core: NginxInstaller, prefix: str) -> list[str]:
@@ -121,3 +124,20 @@ def test_bundled_openssl_gets_no_tests_and_target() -> None:
     core = NginxInstaller(target_cpu="native", configure_opts=[
         "--with-openssl-opt=enable-ktls", "--with-openssl=../deps/openssl-3.5.10"])
     assert _opt(core, "--with-openssl-opt=") == ["no-tests -march=native enable-ktls"]
+
+
+def test_old_fingerprint_without_target_cpu_still_validates() -> None:
+    cfg = Config()
+    fp = cli._config_fingerprint(cfg)
+    assert fp["target_cpu"] is None
+    fp.pop("target_cpu")
+    cli._check_build_compatibility({"config_fingerprint": fp}, cfg)
+
+
+def test_target_cpu_change_is_a_fingerprint_mismatch() -> None:
+    old = cli._config_fingerprint(Config())
+    old.pop("target_cpu")
+    cfg = Config()
+    cfg.core.target_cpu = "skylake-avx512"
+    with pytest.raises(WorkspaceError, match="target_cpu"):
+        cli._check_build_compatibility({"config_fingerprint": old}, cfg)

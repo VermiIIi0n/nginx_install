@@ -369,6 +369,7 @@ def _config_fingerprint(config: Config) -> dict[str, Any]:
         "configure_opts": list(config.core.configure_opts),
         "cc_opts": list(config.core.cc_opts),
         "ld_opts": list(config.core.ld_opts),
+        "target_cpu": config.core.target_cpu,
         "enabled_installers": [i.classname for i in effective_installers],
         "installers": installer_fps,
     }
@@ -492,6 +493,7 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
         "configure_opts",
         "cc_opts",
         "ld_opts",
+        "target_cpu",
     )
     for key in core_keys:
         rec_val = recorded.get(key)
