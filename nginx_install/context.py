@@ -103,10 +103,11 @@ def refusal_secrets(cfg: Config) -> set[str]:
     """The withheld values a bundle, or a build's kept files, is refused for.
 
     License keys (the config's and MAXMIND_KEY), and the passwords,
-    user:password pairs and sensitive query values in the proxy and installer
-    URLs, each of at least 8 characters. Bare URL user names and shorter
-    values are left out: they are often ordinary words that a build may hold
-    by chance. Output and messages are still redacted with withheld_secrets.
+    user:password pairs, tokens (a user part with no password) and sensitive
+    query values in the proxy and installer URLs, each of at least 8
+    characters. User names that come with a password, and shorter values, are
+    left out: they are often ordinary words that a build may hold by chance.
+    Output and messages are still redacted with withheld_secrets.
     """
     found: set[str] = set()
     for url in [cfg.network.proxy, *(getattr(inst, "url", None) for inst in cfg.installers)]:

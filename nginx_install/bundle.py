@@ -120,6 +120,12 @@ _ACCOUNT_GAP_RE = re.compile(rb"[ \t\r\n\f\v'\"]*")
 _DIGITS_RE = re.compile(rb"[0-9]*")
 
 
+def _run_end(buf: bytes, pos: int) -> int:
+    """Where the run of digits at pos in buf ends."""
+    digits = _DIGITS_RE.match(buf, pos)
+    return digits.end() if digits else pos
+
+
 class AccountMatcher:
     """Finds a MaxMind account id given as an account key's value, in a stream.
 
@@ -128,11 +134,12 @@ class AccountMatcher:
     then digits that equal one of the ids and are followed by a non-digit or
     the end. A bare number never matches. State carries from one feed() to
     the next, so a match split between them is found; digits at the end of a
-    feed are decided by the next byte, or by close(). Ids that are not all
-    digits are ignored.
+    feed are decided by the next byte, or by close(), unless there are
+    already more of them than in the longest id: the rest of that run is
+    skipped. Ids that are not all digits are ignored.
     """
 
-    _IDLE, _GAP, _DIGITS = range(3)
+    _IDLE, _GAP, _DIGITS, _SKIP = range(4)
 
     def __init__(self, account_ids: Iterable[str]) -> None:
         self._ids = frozenset(
@@ -185,17 +192,23 @@ class AccountMatcher:
                     self._state, self._digits, self._digits_at = self._DIGITS, b"", base + pos
                 else:
                     self._state = self._IDLE  # that byte may begin a key
-            else:
-                digits = _DIGITS_RE.match(buf, pos)
-                run_end = digits.end() if digits else pos
-                # One digit more than the longest id is enough to rule it out.
-                take = min(run_end - pos, max(self._longest + 1 - len(self._digits), 0))
-                self._digits += buf[pos : pos + take]
+            elif self._state == self._DIGITS:
+                run_end = _run_end(buf, pos)
+                if len(self._digits) + run_end - pos > self._longest:
+                    # Too long for any id: no longer pending, whatever follows.
+                    self._state, self._digits = self._SKIP, b""
+                    continue
+                self._digits += buf[pos:run_end]
                 pos = run_end
                 if pos == end:
                     break
                 if self._digits in self._ids:
                     found.append((self._digits_at, self._digits_at + len(self._digits)))
+                self._state = self._IDLE
+            else:  # the rest of a run too long for any id
+                pos = _run_end(buf, pos)
+                if pos == end:
+                    break
                 self._state = self._IDLE
         if self._state == self._IDLE:
             self._tail = buf[max(pos, end - (_ACCOUNT_KEY_LONGEST - 1)) :]
@@ -218,18 +231,52 @@ def account_ids_in(data: bytes, account_ids: Iterable[str]) -> list[tuple[int, i
     return matcher.feed(data) + matcher.close()
 
 
-def redact_account_ids(text: str, account_ids: Iterable[str]) -> str:
-    """text with each account id given as an account key's value replaced by ***."""
+def secret_pattern(values: Iterable[str]) -> re.Pattern[bytes] | None:
+    """A pattern that matches, empty, at each offset where one of values (as
+    UTF-8) starts, with the longest one there as group 1; so values that
+    overlap one another are all found. None without any value."""
+    needles = sorted({value.encode("utf-8") for value in values if value}, key=len, reverse=True)
+    if not needles:
+        return None
+    return re.compile(b"(?=(" + b"|".join(re.escape(needle) for needle in needles) + b"))")
+
+
+def merge_spans(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """spans sorted, with each run of overlapping ones made one."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _redact(text: str, pattern: re.Pattern[bytes] | None, account_ids: Iterable[str]) -> str:
     data = text.encode("utf-8", "surrogateescape")
+    # Both kinds are found in the original, so that neither can hide the other.
     spans = account_ids_in(data, account_ids)
+    if pattern is not None:
+        spans += [match.span(1) for match in pattern.finditer(data)]
     if not spans:
         return text
     parts, pos = [], 0
-    for start, end in spans:
+    for start, end in merge_spans(spans):
         parts += [data[pos:start], b"***"]
         pos = end
     parts.append(data[pos:])
     return b"".join(parts).decode("utf-8", "surrogateescape")
+
+
+def redact_secrets(text: str, values: Iterable[str], account_ids: Iterable[str]) -> str:
+    """text with *** for each stretch that holds one of values, or an account
+    id given as an account key's value (see AccountMatcher)."""
+    return _redact(text, secret_pattern(values), account_ids)
+
+
+def redact_account_ids(text: str, account_ids: Iterable[str]) -> str:
+    """text with each account id given as an account key's value replaced by ***."""
+    return _redact(text, None, account_ids)
 
 
 class _SecretScanner:
@@ -244,6 +291,7 @@ class _SecretScanner:
     ) -> None:
         self._values = tuple(dict.fromkeys(value for value in values if value))
         self._needles = tuple(value.encode("utf-8") for value in self._values)
+        self._pattern = secret_pattern(self._values)
         self._action = action
         self._account_ids = tuple(account_ids)
         self._accounts = bool(AccountMatcher(self._account_ids))
@@ -268,9 +316,7 @@ class _SecretScanner:
         )
 
     def redact(self, text: str) -> str:
-        for value in self._values:
-            text = text.replace(value, "***")
-        return redact_account_ids(text, self._account_ids) if self._accounts else text
+        return _redact(text, self._pattern, self._account_ids if self._accounts else ())
 
     def refusal(self, name: str, what: str) -> BundleError:
         """The error for a member holding a value; it never contains the value."""

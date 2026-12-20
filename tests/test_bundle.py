@@ -948,6 +948,57 @@ def test_redact_account_ids() -> None:
     assert bundle.redact_account_ids(text, []) == text
 
 
+def test_account_matcher_lets_go_of_a_run_too_long_to_be_an_id() -> None:
+    matcher = bundle.AccountMatcher(["42", ACCOUNT_ID])
+
+    assert matcher.feed(b"AccountID 735") == []
+    assert matcher.pending == len("AccountID ")
+    assert matcher.feed(b"1937") == []  # seven digits: longer than any id
+    assert matcher.pending is None
+    assert matcher.feed(b"0" * (1 << 20)) == []  # the rest of the run is skipped
+    assert matcher.pending is None
+    data = f"\nAccountID {ACCOUNT_ID}\n".encode()
+    start = (1 << 20) + len("AccountID 7351937\nAccountID ")
+    assert matcher.feed(data) == [(start, start + len(ACCOUNT_ID))]
+    assert matcher.close() == []
+
+
+# A value that overlaps the account key: replaced first, it would hide the key
+# and leave the id after it on show.
+_OVERLAPPING = "s3cr3t-Account"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (f"token {_OVERLAPPING}_ID: {ACCOUNT_ID} end", "token ***_ID: *** end"),
+        ("xabcdefx", "x***x"),  # two values that overlap each other
+        (f"{_OVERLAPPING}{_OVERLAPPING} AccountID {ACCOUNT_ID}", "****** AccountID ***"),
+    ],
+    ids=["value_over_the_key", "overlapping_values", "adjacent"],
+)
+def test_redaction_matches_values_and_account_ids_in_the_original_text(
+    text: str, expected: str
+) -> None:
+    values = [_OVERLAPPING, "abcd", "cdef"]
+
+    assert bundle.redact_secrets(text, values, [ACCOUNT_ID]) == expected
+
+
+def test_refusal_naming_a_value_over_the_account_key_shows_neither(tmp_path: Path) -> None:
+    name = f"{_OVERLAPPING}_ID={ACCOUNT_ID}.txt"
+    path = _write_entries(tmp_path / "b.tar.gz", [_member(name, data=b"fine\n")])
+
+    with pytest.raises(BundleError) as excinfo:
+        bundle.scan_bundle_for_secrets(
+            path, forbidden_values=[_OVERLAPPING], account_ids=[ACCOUNT_ID]
+        )
+
+    for text in (str(excinfo.value), repr(excinfo.value)):
+        assert _OVERLAPPING not in text and ACCOUNT_ID not in text
+    assert "***_ID=***.txt" in str(excinfo.value)
+
+
 @pytest.mark.parametrize(
     "where", ["data", "split_across_reads", "path", "symlink_target", "account_value"]
 )
@@ -1548,8 +1599,13 @@ async def test_pack_refuses_a_staged_secret(
 
 def _use_proxy(built: Built, proxy: str) -> None:
     """Set the config's proxy, and record the new fingerprint in the build."""
+    _edit_config(built, lambda cfg: setattr(cfg.network, "proxy", proxy))
+
+
+def _edit_config(built: Built, edit: Callable[[Config], None]) -> None:
+    """Change the config, and record the new fingerprint in the build."""
     cfg = cli._load_and_validate_config(built.cfg_path)
-    cfg.network.proxy = proxy
+    edit(cfg)
     built.cfg_path.write_text(model_dump_yaml(cfg), encoding="utf-8")
     meta = built.gen.load_meta()
     meta["config_fingerprint"] = cli._config_fingerprint(
@@ -1580,6 +1636,33 @@ async def test_pack_refuses_only_refusal_grade_secrets(
         captured = capsys.readouterr()
         assert "Refusing to pack" in captured.err
         assert "longpassword" not in captured.err + captured.out
+
+
+_URL_TOKEN = "ghp_exampletoken123"
+
+
+async def test_pack_refuses_a_token_from_a_source_url(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A URL user part with no password is a token, not a user name.
+    monkeypatch.delenv("MAXMIND_KEY", raising=False)
+
+    def use_token_url(cfg: Config) -> None:
+        cfg.installers = [GeoIP2Installer(url=f"https://{_URL_TOKEN}@github.com/x.tar.gz")]
+
+    _edit_config(built, use_token_url)
+    _stage_text(built, f"fetched with {_URL_TOKEN}\n")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out) == 1
+
+    assert not out.exists()
+    captured = capsys.readouterr()
+    assert "Refusing to pack" in captured.err
+    assert _URL_TOKEN not in captured.err + captured.out
 
 
 async def test_pack_allows_the_maxmind_account_id(
@@ -1643,6 +1726,30 @@ def test_refusal_secrets_leave_out_user_names_and_short_values(
     geoip2.license_key = "lk-1234"
     monkeypatch.setenv("MAXMIND_KEY", "k" * 7)
     assert context.refusal_secrets(cfg) == {"query-token-99"}
+
+
+@pytest.mark.parametrize(
+    ("url", "refused"),
+    [
+        (f"https://{_URL_TOKEN}@github.com/x.tar.gz", {_URL_TOKEN}),
+        (f"https://{_URL_TOKEN}:@github.com/x.tar.gz", {_URL_TOKEN}),  # an empty password
+        ("https://tok%2Ben-abcdef@example.com/m.git", {"tok%2Ben-abcdef", "tok+en-abcdef"}),
+        ("https://gh-user@example.com/m.git", set()),  # too short to count
+        ("https://long-user-name:pw-Kd7mR2x@example.com/m.git", {
+            "pw-Kd7mR2x", "long-user-name:pw-Kd7mR2x"
+        }),
+    ],
+    ids=["token", "token_empty_password", "quoted_token", "short", "user_with_password"],
+)
+def test_refusal_secrets_take_a_url_token_but_not_a_user_name_with_a_password(
+    monkeypatch: pytest.MonkeyPatch, url: str, refused: set[str]
+) -> None:
+    monkeypatch.delenv("MAXMIND_KEY", raising=False)
+    cfg = Config()
+    geoip2 = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
+    geoip2.url = url
+
+    assert context.refusal_secrets(cfg) == refused
 
 
 @pytest.mark.parametrize("dry", [False, True])

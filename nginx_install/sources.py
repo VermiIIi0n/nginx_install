@@ -323,10 +323,12 @@ def redact_url(url: str) -> str:
 
 def extract_url_refusal_secrets(url: str) -> list[str]:
     """The credentials in a URL that stand on their own: a password (as written
-    and unquoted), the user:password pair, and sensitive query values.
+    and unquoted), the user:password pair, a user part with no password (a
+    token, as in https://TOKEN@host; as written and unquoted), and sensitive
+    query values.
 
-    Unlike extract_url_secrets, never a bare user name: that is often an
-    ordinary word, which a build may hold by chance.
+    Unlike extract_url_secrets, never a user name that comes with a password:
+    that is often an ordinary word, which a build may hold by chance.
     """
     found: set[str] = set()
     scp_match = _SCP_CRED_URL_RE.match(url.strip())
@@ -341,10 +343,11 @@ def extract_url_refusal_secrets(url: str) -> list[str]:
         return []
     if parsed.netloc and "@" in parsed.netloc:
         userinfo = parsed.netloc.rsplit("@", 1)[0]
-        if ":" in userinfo:
-            passwd = userinfo.split(":", 1)[1]
-            if passwd:
-                found.update((userinfo, passwd, unquote(passwd)))
+        user, _, passwd = userinfo.partition(":")
+        if passwd:
+            found.update((userinfo, passwd, unquote(passwd)))
+        elif user:
+            found.update((user, unquote(user)))
     if parsed.query:
         for k, v in parse_qsl(parsed.query, keep_blank_values=True):
             if k.lower() in _SENSITIVE_QUERY_KEYS and v:
