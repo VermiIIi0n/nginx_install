@@ -66,12 +66,22 @@ def check_container_config(config: Config) -> None:
             )
 
 
-def _scrub(obj: Any) -> None:
-    """Remove or reset secret-named keys at every depth, in place."""
+_SCRUBBED_KEYS = SENSITIVE_FIELD_NAMES | {"account_id"}
+
+
+def _is_secret_key(key: Any) -> bool:
+    return str(key).lower() in _SCRUBBED_KEYS
+
+
+def _scrub(obj: Any) -> Any:
+    """Remove or reset secret-named keys at every depth; returns the (possibly rebuilt) value.
+
+    Mappings, lists and models are changed in place; tuples are rebuilt.
+    """
     if isinstance(obj, BaseModel):
         is_geo = isinstance(obj, GeoIP2Installer)
         for name, field in type(obj).model_fields.items():
-            if name.lower() in SENSITIVE_FIELD_NAMES or (
+            if _is_secret_key(name) or (
                 is_geo and name in GEOIP2_RUNTIME_ONLY_FIELDS
             ):
                 if field.is_required():
@@ -81,18 +91,23 @@ def _scrub(obj: Any) -> None:
                     )
                 setattr(obj, name, field.get_default(call_default_factory=True))
             else:
-                _scrub(getattr(obj, name, None))
-        extra = obj.model_extra
-        if extra:
-            _scrub(extra)
+                old = getattr(obj, name, None)
+                new = _scrub(old)
+                if new is not old:
+                    setattr(obj, name, new)
+        if obj.model_extra:
+            _scrub(obj.model_extra)
     elif isinstance(obj, dict):
-        for key in [k for k in obj if str(k).lower() in SENSITIVE_FIELD_NAMES]:
+        for key in [k for k in obj if _is_secret_key(k)]:
             del obj[key]
-        for val in obj.values():
-            _scrub(val)
+        for key in list(obj):
+            obj[key] = _scrub(obj[key])
     elif isinstance(obj, list):
-        for val in obj:
-            _scrub(val)
+        for i, val in enumerate(obj):
+            obj[i] = _scrub(val)
+    elif isinstance(obj, tuple):
+        return tuple(_scrub(v) for v in obj)
+    return obj
 
 
 def sanitize_config(config: Config) -> Config:

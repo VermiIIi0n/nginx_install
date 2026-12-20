@@ -151,3 +151,24 @@ def test_pinned_requirements_marker_handling(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(metadata, "requires", lambda _n: ['a>=1; python_version < "3.13"'])
     with pytest.raises(ContainerConfigError, match="python_version"):
         pinned_requirements()
+
+
+def test_sanitize_scrubs_tuples_and_account_id_but_keeps_other_extras() -> None:
+    cfg = Config.model_validate(
+        {
+            "network": {
+                "extra": {
+                    "t": ({"token": "tuple-secret"}, [({"password": "pw-deep"},)]),
+                    "inner": {"account_id": "987654", "conf_path": "/keep/me"},
+                }
+            },
+        }
+    )
+    clean = sanitize_config(cfg)
+    dumped = model_dump_yaml(clean)
+    for gone in ("tuple-secret", "pw-deep", "987654"):
+        assert gone not in dumped
+    assert "/keep/me" in dumped
+    assert cli._config_fingerprint(clean) == cli._config_fingerprint(cfg)
+    Config.model_validate(clean.model_dump(mode="json"))
+    assert cfg.network.extra["t"][0]["token"] == "tuple-secret"
