@@ -179,3 +179,17 @@ def test_configure_shim_passthrough_with_nothing_missing(tmp_path: Path) -> None
         capture_output=True, text=True, check=True,
     ).stdout.splitlines()
     assert out == ["-mavx2", "-march=x86-64", "-c", "x y.c", "-mbmi2"]
+
+
+def test_configure_shim_keeps_dotdot_through_symlink(tmp_path: Path) -> None:
+    _fake(tmp_path / "real" / "bin" / "cc", "print('right')\n")
+    (tmp_path / "real" / "sub").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real" / "sub")
+    # Physically real/bin; lexically normalised it would be tmp/bin (missing).
+    shim = write_configure_shim(
+        tmp_path / "shim", set(), search_path=f"{tmp_path}/link/../bin"
+    )
+    out = subprocess.run(
+        [str(shim / "cc")], capture_output=True, text=True, check=True
+    ).stdout
+    assert out.strip() == "right"

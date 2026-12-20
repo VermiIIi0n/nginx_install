@@ -132,7 +132,7 @@ def write_configure_shim(
         real = shutil.which(name, path=search_path)
         if real is None:
             continue
-        real = os.path.abspath(real)
+        real = str(Path(real).absolute())
         script = (
             _SHIM.replace("@BASELINE@", baseline_march)
             .replace("@DROP_CASES@", drops)
