@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from getpass import getuser
 import logging
 import os
@@ -28,17 +28,22 @@ from nginx_install.utils import model_dump_yaml
 MakeCtx = Callable[..., tuple[Config, Context]]
 
 
-class _Ok:
+@dataclass
+class _Res:
+    returncode: int = 0
+    output: str = ""
+    argv: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0
+
+    def get_output_str(self) -> str:
+        return self.output
+
     def raise_for_returncode(self) -> None:
-        return None
-
-
-class _Fail:
-    def __init__(self, argv: list[str]) -> None:
-        self.argv = argv
-
-    def raise_for_returncode(self) -> None:
-        raise subprocess.CalledProcessError(1, self.argv)
+        if self.returncode:
+            raise subprocess.CalledProcessError(self.returncode, self.argv)
 
 
 @dataclass
@@ -50,11 +55,70 @@ class _ShimSeen:
     files: dict[str, tuple[int, str]]
 
 
+def _kind(argv: list[str]) -> str:
+    if argv[:2] == ["sh", "-c"]:
+        return "resolve"
+    if argv[0] == "env":
+        return "verify" if argv[2] == "sh" else "configure"
+    if argv[0] == "./configure":
+        return "configure"
+    if argv[:2] == ["make", "-j"]:
+        return "make"
+    if argv[0] == "make" and argv[-1] == "install":
+        return "install"
+    return argv[0]
+
+
 class _Runner:
+    """Fake ``Context.run_cmd``: records commands and answers the build user's shell."""
+
     def __init__(self) -> None:
         self.calls: list[list[str]] = []
+        self.kwargs: list[dict[str, Any]] = []
         self.shims: list[_ShimSeen] = []
+        # What the build user's environment reports.
+        self.user_path = "/home/builder/bin:/usr/bin"
+        self.compilers: dict[str, str] = {
+            n: f"/usr/bin/{n}" for n in ("cc", "gcc-14", "clang-19")
+        }
+        self.verify_lines: list[str] | None = None  # None: names hit the stand-ins
+        self.verify_rc = 0
         self.fail_configure = False
+
+    def kinds(self) -> list[str]:
+        return [_kind(c) for c in self.calls]
+
+    def call(self, kind: str) -> tuple[list[str], dict[str, Any]]:
+        i = self.kinds().index(kind)
+        return self.calls[i], self.kwargs[i]
+
+    def respond(self, argv: list[str]) -> _Res:
+        kind = _kind(argv)
+        if kind == "resolve":
+            found = self.compilers.get(argv[-1])
+            out = f"{self.user_path}\n" + (f"{found}\n" if found else "")
+            return _Res(0 if found else 1, out, argv)
+        if kind == "verify":
+            shim = argv[1].removeprefix("PATH=").split(":")[0]
+            lines = self.verify_lines
+            if lines is None:
+                lines = [f"{shim}/{n}" for n in argv[6:]]
+            return _Res(self.verify_rc, "".join(f"{x}\n" for x in lines), argv)
+        if kind == "configure" and argv[0] == "env":
+            shim_dir = Path(argv[1].removeprefix("PATH=").split(":")[0])
+            self.shims.append(
+                _ShimSeen(
+                    shim_dir,
+                    stat.S_IMODE(shim_dir.stat().st_mode),
+                    {
+                        f.name: (stat.S_IMODE(f.stat().st_mode), f.read_text())
+                        for f in shim_dir.iterdir()
+                    },
+                )
+            )
+        if kind == "configure" and self.fail_configure:
+            return _Res(1, "", argv)
+        return _Res(0, "", argv)
 
 
 def _header(features: Iterable[str]) -> str:
@@ -104,26 +168,15 @@ def runner(monkeypatch: pytest.MonkeyPatch) -> _Runner:
 
     async def fake_run_cmd(
         self: Context, cmds: Sequence[str], cwd: Any = None, **kw: Any
-    ) -> _Ok | _Fail:
+    ) -> _Res:
         argv = [str(c) for c in cmds]
         rec.calls.append(argv)
-        if argv[0] == "env":
-            shim = Path(argv[1].removeprefix("PATH=").split(":")[0])
-            rec.shims.append(
-                _ShimSeen(
-                    shim,
-                    stat.S_IMODE(shim.stat().st_mode),
-                    {
-                        f.name: (stat.S_IMODE(f.stat().st_mode), f.read_text())
-                        for f in shim.iterdir()
-                    },
-                )
-            )
-        if rec.fail_configure and "./configure" in argv:
-            return _Fail(argv)
-        return _Ok()
+        rec.kwargs.append(dict(kw, cwd=cwd))
+        return rec.respond(argv)
 
     monkeypatch.setattr(Context, "run_cmd", fake_run_cmd)
+    # The CLI's own PATH must not leak into configure: only the build user's.
+    monkeypatch.setenv("PATH", "/cli/only/bin")
     return rec
 
 
@@ -144,7 +197,7 @@ def systmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def _isa(
     monkeypatch: pytest.MonkeyPatch, target: set[str], host: set[str]
 ) -> list[tuple[str, list[str]]]:
-    """Fake both probes; records (cc, flags), with flags None for the host probe."""
+    """Fake both probes; records (cc, flags), flags ["<host>"] for the host probe."""
     probes: list[tuple[str, list[str]]] = []
 
     def fake_compiler(cc: str, flags: Sequence[str]) -> frozenset[str]:
@@ -160,14 +213,16 @@ def _isa(
     return probes
 
 
-def _fake_cc_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *names: str) -> Path:
+def _fake_user_bin(tmp_path: Path, runner: _Runner, *names: str) -> Path:
+    """Real fake compilers on the build user's PATH, where the stand-ins look."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name in names or ("cc",):
         exe = bin_dir / name
         exe.write_text(f"#!{sys.executable}\n")
         exe.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bin_dir))
+        runner.compilers[name] = str(exe)
+    runner.user_path = str(bin_dir)
     return bin_dir
 
 
@@ -197,15 +252,19 @@ async def test_native_build_runs_plain_configure_and_jobs(
     _write_tree(ctx)
     ctx.jobs = 3
     await cfg.core.build(ctx)
-    calls = runner.calls
-    assert calls[0] == ["./configure", *cfg.core.build_options]
-    assert ["make", "-j", "3"] == calls[1]
-    assert calls[2][0] == "make" and calls[2][-1] == "install"
+    assert runner.kinds() == ["resolve", "configure", "make", "install"]
+    resolve, resolve_kw = runner.call("resolve")
+    assert resolve[-1] == "cc"
+    assert resolve_kw["user"] == ctx.build_user
+    assert resolve_kw["mirror_output"] is False
+    assert runner.call("configure")[0] == ["./configure", *cfg.core.build_options]
+    assert runner.call("make")[0] == ["make", "-j", "3"]
     assert ctx.configure_cpu_shim is False
     assert runner.shims == [] and list(systmp.iterdir()) == []
-    # The target probe sees the full --with-cc-opt, including the target -march.
+    # Both probes use the compiler the build user resolves; the target probe
+    # sees the full --with-cc-opt, including the target -march.
+    assert [cc for cc, _ in probes] == ["/usr/bin/cc", "/usr/bin/cc"]
     assert f"-march={cfg.core.effective_target_cpu}" in probes[0][1]
-    assert [cc for cc, _ in probes] == ["cc", "cc"]
 
 
 async def test_foreign_build_wraps_only_configure(
@@ -215,20 +274,30 @@ async def test_foreign_build_wraps_only_configure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
-    bin_dir = _fake_cc_path(tmp_path, monkeypatch)
+    probes = _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    bin_dir = _fake_user_bin(tmp_path, runner)
     cfg, ctx = make_ctx()
     _write_tree(ctx)
     records = _warnings(ctx)
     await cfg.core.build(ctx)
-    calls = runner.calls
+    assert runner.kinds() == ["resolve", "verify", "configure", "make", "install"]
+    assert [cc for cc, _ in probes] == [str(bin_dir / "cc")] * 2
     [seen] = runner.shims
     shim = seen.path
-    assert calls[0][0] == "env" and calls[0][1] == f"PATH={shim}:{bin_dir}"
-    assert calls[0][2] == "./configure"
-    assert calls[0][3:] == cfg.core.build_options
-    assert calls[1][0] == "make" and calls[2][0] == "make"
+    configure, configure_kw = runner.call("configure")
+    # The stand-ins first, then the build user's PATH (not the CLI's).
+    assert configure[:3] == ["env", f"PATH={shim}:{bin_dir}", "./configure"]
+    assert configure[3:] == cfg.core.build_options
+    assert configure_kw["user"] == ctx.build_user
+    assert runner.call("make")[0] == ["make", "-j", str(ctx.jobs)]
+    assert runner.call("install")[0][0] == "make"
     assert ctx.configure_cpu_shim is True
+    # The stand-ins were checked as the build user with the same PATH.
+    verify, verify_kw = runner.call("verify")
+    assert verify[:3] == ["env", f"PATH={shim}:{bin_dir}", "sh"]
+    assert verify[6:] == ["cc"]
+    assert verify_kw["user"] == ctx.build_user
+    assert verify_kw["mirror_output"] is False
     # A private directory outside the build tree, runnable but not writable by
     # the build user, removed once configure is done.
     assert shim.parent == systmp and shim.name.startswith("nginx-install-cpu-")
@@ -237,9 +306,8 @@ async def test_foreign_build_wraps_only_configure(
     assert set(seen.files) == {"cc"}
     cc_mode, cc_text = seen.files["cc"]
     assert cc_mode == 0o755 and "-mavx2" in cc_text
-    assert str(bin_dir / "cc") in cc_text
+    assert str(bin_dir / "cc") in cc_text  # execs the compiler that was probed
     assert not shim.exists()
-    assert not (ctx.build_dir / ".cpu-shim").exists()
     warned = [r for r in records.records if r.levelno == logging.WARNING]
     assert len(warned) == 1 and "avx2" in warned[0].getMessage()
 
@@ -252,7 +320,7 @@ async def test_foreign_build_removes_shim_when_configure_fails(
     tmp_path: Path,
 ) -> None:
     _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
-    _fake_cc_path(tmp_path, monkeypatch)
+    _fake_user_bin(tmp_path, runner)
     cfg, ctx = make_ctx()
     _write_tree(ctx)
     runner.fail_configure = True
@@ -262,7 +330,50 @@ async def test_foreign_build_removes_shim_when_configure_fails(
     assert seen.mode == 0o755 and "cc" in seen.files
     assert not seen.path.exists()
     assert list(systmp.iterdir()) == []
-    assert [c[0] for c in runner.calls] == ["env"]
+    assert runner.kinds() == ["resolve", "verify", "configure"]
+
+
+@pytest.mark.parametrize(
+    "lines, rc",
+    [(["/usr/bin/cc"], 0), ([], 1)],
+    ids=["resolves-elsewhere", "not-runnable"],
+)
+async def test_foreign_build_fails_when_build_user_cannot_use_shim(
+    lines: list[str],
+    rc: int,
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    systmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    _fake_user_bin(tmp_path, runner)
+    runner.verify_lines = lines
+    runner.verify_rc = rc
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match="TMPDIR"):
+        await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve", "verify"]
+    assert list(systmp.iterdir()) == []
+
+
+async def test_build_fails_when_compiler_not_found_for_build_user(
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    systmp: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probes = _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    runner.compilers = {}
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match="'cc' not found"):
+        await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve"]
+    assert probes == []
+    assert list(systmp.iterdir()) == []
 
 
 async def test_foreign_build_shims_bare_with_cc(
@@ -273,15 +384,17 @@ async def test_foreign_build_shims_bare_with_cc(
     tmp_path: Path,
 ) -> None:
     probes = _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
-    _fake_cc_path(tmp_path, monkeypatch, "cc", "clang-19")
+    bin_dir = _fake_user_bin(tmp_path, runner, "cc", "clang-19")
     cfg, ctx = make_ctx()
     cfg.core.configure_opts.append("--with-cc=clang-19")
     _write_tree(ctx)
     await cfg.core.build(ctx)
-    assert runner.calls[0][0] == "env"
+    assert runner.call("resolve")[0][-1] == "clang-19"
+    assert [cc for cc, _ in probes] == [str(bin_dir / "clang-19")] * 2
+    assert runner.call("verify")[0][6:] == ["cc", "clang-19"]
     [seen] = runner.shims
     assert set(seen.files) == {"cc", "clang-19"}
-    assert [cc for cc, _ in probes] == ["clang-19", "clang-19"]
+    assert str(bin_dir / "clang-19") in seen.files["clang-19"][1]
     assert list(systmp.iterdir()) == []
 
 
@@ -306,43 +419,48 @@ async def test_probe_uses_bare_with_cc_compiler(
     cfg.core.configure_opts.append(with_cc)
     _write_tree(ctx)
     await cfg.core.build(ctx)
-    assert probes[0][0] == expected  # target probe
-    assert probes[1] == (expected, ["<host>"])  # host probe
-    assert runner.calls[0][0] == "./configure"
+    assert runner.call("resolve")[0][-1] == expected
+    resolved = f"/usr/bin/{expected}"
+    assert probes[0][0] == resolved  # target probe
+    assert probes[1] == (resolved, ["<host>"])  # host probe
+    assert runner.call("configure")[0][0] == "./configure"
 
 
-async def test_foreign_build_with_absolute_with_cc_is_refused(
+@pytest.mark.parametrize("path", ["/usr/bin/gcc-14", "toolchain/gcc"])
+async def test_foreign_build_with_path_with_cc_is_refused(
+    path: str,
     make_ctx: MakeCtx,
-    calls: list[list[str]],
+    runner: _Runner,
     systmp: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
     cfg, ctx = make_ctx()
     _write_tree(ctx)
-    cfg.core.configure_opts.append("--with-cc=/usr/bin/gcc-14")
+    cfg.core.configure_opts.append(f"--with-cc={path}")
     with pytest.raises(RuntimeError, match="--with-cc"):
         await cfg.core.build(ctx)
-    assert calls == []
+    assert runner.kinds() == ["resolve"]
     assert list(systmp.iterdir()) == []
 
 
 async def test_native_build_with_absolute_with_cc_is_allowed(
-    make_ctx: MakeCtx, calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+    make_ctx: MakeCtx, runner: _Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _isa(monkeypatch, {"sse2"}, {"sse2"})
     cfg, ctx = make_ctx()
     _write_tree(ctx)
     cfg.core.configure_opts.append("--with-cc=/usr/bin/gcc-14")
     await cfg.core.build(ctx)
-    assert calls[0][0] == "./configure"
+    assert runner.kinds() == ["resolve", "configure", "make", "install"]
+    assert runner.call("configure")[0][0] == "./configure"
 
 
 @pytest.mark.parametrize("flavor", ["vanilla", "openresty"])
 async def test_missing_epoll_fails_after_configure(
     flavor: str,
     make_ctx: MakeCtx,
-    calls: list[list[str]],
+    runner: _Runner,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _isa(monkeypatch, {"sse2"}, {"sse2"})
@@ -352,15 +470,16 @@ async def test_missing_epoll_fails_after_configure(
     _write_tree(ctx, flavor, features, autoconf_err=err)
     with pytest.raises(RuntimeError, match="NGX_HAVE_EPOLL") as exc:
         await cfg.core.build(ctx)
-    assert "SIGILL-marker" in str(exc.value)
-    assert "early-059" in str(exc.value)
-    assert "early-000" not in str(exc.value)
-    assert [c[0] for c in calls] == ["./configure"]
-    assert all(c[0] != "make" for c in calls)
+    msg = str(exc.value)
+    assert "SIGILL-marker" in msg
+    # Exactly the last 40 of 61 lines: early-021 .. early-059 and the marker.
+    assert "early-021" in msg and "early-059" in msg
+    assert "early-020" not in msg
+    assert runner.kinds() == ["resolve", "configure"]
 
 
 async def test_dry_run_skips_probe(
-    make_ctx: MakeCtx, calls: list[list[str]], monkeypatch: pytest.MonkeyPatch
+    make_ctx: MakeCtx, runner: _Runner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def boom(*a: Any, **kw: Any) -> frozenset[str]:
         raise AssertionError("probe must not run in a dry run")
@@ -370,8 +489,9 @@ async def test_dry_run_skips_probe(
     cfg, ctx = make_ctx(dry_run=True)
     ctx.jobs = 2
     await cfg.core.build(ctx)
-    assert calls[0][0] == "./configure"
-    assert ["make", "-j", "2"] == calls[1]
+    assert runner.kinds() == ["configure", "make", "install"]
+    assert runner.calls[0][0] == "./configure"
+    assert runner.call("make")[0] == ["make", "-j", "2"]
     assert ctx.configure_cpu_shim is False
 
 

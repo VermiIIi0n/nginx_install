@@ -68,6 +68,13 @@ _HEADER_DEFINE_RE = re.compile(
 )
 _AUTOCONF_ERR_TAIL = 40
 _BARE_COMPILER_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
+# Prints the PATH, then the absolute path of compiler "$1", as the build user.
+_RESOLVE_CC_SCRIPT = 'printf "%s\\n" "$PATH"; command -v "$1"'
+# Prints where each name resolves; fails if one is missing or not executable.
+_VERIFY_SHIM_SCRIPT = (
+    'for c; do p=$(command -v "$c") || exit 1; echo "$p"; '
+    'test -x "$p" || exit 1; done'
+)
 
 
 def find_auto_config_header(nginx_src_dir: Path, flavor: str) -> Path:
@@ -808,16 +815,23 @@ class NginxInstaller(BuiltinInstaller):
         shim_dir: Path | None = None
         try:
             if not ctx.dry_run:
-                missing = await self._missing_target_features(ctx, opts)
+                # Resolve the compiler as the build user sees it (the same
+                # environment make gets), so the probes and the stand-ins use
+                # the executable the build will run.
+                cc_name = self._bare_with_cc(opts) or "cc"
+                user_path, cc_path = await self._resolve_build_compiler(
+                    ctx, cc_name
+                )
+                missing = await self._missing_target_features(ctx, opts, cc_path)
                 if missing:
-                    shim_dir = self._make_cpu_shim(opts, missing)
+                    shim_dir, shimmed = self._make_cpu_shim(opts, missing, user_path)
+                    await self._verify_cpu_shim(ctx, shim_dir, shimmed, user_path)
                     # An argv prefix, not env=: commands may run through
                     # `sudo -u`, which resets the environment. make keeps the
-                    # normal PATH.
-                    path = os.environ.get("PATH", os.defpath)
+                    # build user's normal PATH.
                     configure_argv = [
                         "env",
-                        f"PATH={shim_dir}:{path}",
+                        f"PATH={shim_dir}:{user_path}",
                         *configure_argv,
                     ]
                     ctx.configure_cpu_shim = True
@@ -873,8 +887,28 @@ class NginxInstaller(BuiltinInstaller):
             return name
         return None
 
+    async def _resolve_build_compiler(
+        self, ctx: Context, name: str
+    ) -> tuple[str, str]:
+        """The build user's PATH and the absolute path ``name`` resolves to there."""
+        rs = await ctx.run_cmd(
+            ["sh", "-c", _RESOLVE_CC_SCRIPT, "sh", name],
+            cwd=ctx.nginx_src_dir,
+            user=ctx.build_user,
+            mirror_output=False,
+        )
+        lines = rs.get_output_str().splitlines()
+        user_path = lines[0] if lines else ""
+        found = lines[1].strip() if rs.ok and len(lines) > 1 else ""
+        if not found.startswith("/"):
+            raise RuntimeError(
+                f"C compiler {name!r} not found on the PATH of build user "
+                f"{ctx.build_user} ({user_path or 'empty'})"
+            )
+        return user_path, found
+
     async def _missing_target_features(
-        self, ctx: Context, opts: list[str]
+        self, ctx: Context, opts: list[str], cc: str
     ) -> list[str]:
         """Instruction-set extensions the compile flags enable but this CPU lacks."""
         cc_opt = ""
@@ -882,13 +916,17 @@ class NginxInstaller(BuiltinInstaller):
             if opt.startswith("--with-cc-opt="):
                 cc_opt = opt.removeprefix("--with-cc-opt=")
         flags = shlex.split(cc_opt)
-        cc = self._bare_with_cc(opts) or "cc"
         target = await ctx.run_in_thread(cpu.compiler_isa_features, cc, flags)
         host = await ctx.run_in_thread(cpu.host_isa_features, cc)
         return sorted(target - host)
 
-    def _make_cpu_shim(self, opts: list[str], missing: list[str]) -> Path:
-        """Write the configure stand-in to a new private directory; caller removes it."""
+    def _make_cpu_shim(
+        self, opts: list[str], missing: list[str], search_path: str
+    ) -> tuple[Path, list[str]]:
+        """Write the configure stand-ins to a new private directory.
+
+        Returns the directory, which the caller removes, and the names written.
+        """
         for opt in opts:
             if opt.startswith("--with-cc=") and "/" in opt.removeprefix("--with-cc="):
                 raise RuntimeError(
@@ -908,11 +946,42 @@ class NginxInstaller(BuiltinInstaller):
         shim_dir = Path(tempfile.mkdtemp(prefix="nginx-install-cpu-"))
         try:
             shim_dir.chmod(0o755)
-            cpu.write_configure_shim(shim_dir, missing, compilers=compilers)
+            cpu.write_configure_shim(
+                shim_dir, missing, compilers=compilers, search_path=search_path
+            )
         except BaseException:
             shutil.rmtree(shim_dir, ignore_errors=True)
             raise
-        return shim_dir
+        return shim_dir, [c for c in compilers if (shim_dir / c).is_file()]
+
+    async def _verify_cpu_shim(
+        self, ctx: Context, shim_dir: Path, names: list[str], user_path: str
+    ) -> None:
+        """Check, as the build user, that each name resolves to its stand-in."""
+        rs = await ctx.run_cmd(
+            [
+                "env",
+                f"PATH={shim_dir}:{user_path}",
+                "sh",
+                "-c",
+                _VERIFY_SHIM_SCRIPT,
+                "sh",
+                *names,
+            ],
+            cwd=ctx.nginx_src_dir,
+            user=ctx.build_user,
+            mirror_output=False,
+        )
+        expected = [str(shim_dir / n) for n in names]
+        found = rs.get_output_str().splitlines()
+        if rs.ok and found == expected:
+            return
+        raise RuntimeError(
+            f"build user {ctx.build_user} cannot run the configure stand-ins in "
+            f"{shim_dir}: PATH lookup gave {found or 'nothing'}, expected "
+            f"{expected}. Set TMPDIR to a directory the build user can "
+            "traverse, or run nginx-install as root"
+        )
 
     def _check_configure_results(self, ctx: Context) -> None:
         header = find_auto_config_header(ctx.nginx_src_dir, self.flavor)
