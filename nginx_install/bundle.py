@@ -122,6 +122,9 @@ class _SecretScanner:
         # A value split across two reads starts in the last len - 1 bytes of the first.
         self.overlap = max((len(needle) for needle in self._needles), default=1) - 1
 
+    def __bool__(self) -> bool:
+        return bool(self._needles)
+
     def found(self, data: bytes) -> bool:
         return any(needle in data for needle in self._needles)
 
@@ -264,21 +267,38 @@ def _collect_generation(gen: Generation) -> list[_Found]:
     ]
 
 
-def _scan_collected(
-    scanner: _SecretScanner, found: list[_Found], meta_name: str, meta_bytes: bytes
-) -> None:
-    """Refuse a forbidden value in a member path, a symlink target or meta.json.
+def _scan_file(scanner: _SecretScanner, name: str, path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            return  # no longer a regular file: the write refuses it
+        reader = _ScanningReader(fh, scanner, name)
+        while reader.read(_CHUNK):
+            pass
 
-    This runs before any check whose error could quote a target or contents.
+
+def _scan_all(
+    scanner: _SecretScanner, found: list[_Found], in_memory: list[tuple[str, bytes]]
+) -> None:
+    """One complete pass over everything that will be packed: every member path,
+    symlink target and in-memory member (bundle.json, the marker, meta.json),
+    then every regular file's bytes. It refuses a forbidden value before any
+    other check, so no error can quote one.
     """
-    for name in (*(entry[0] for entry in found), meta_name):
+    if not scanner:
+        return
+    for name in (*(entry[0] for entry in found), *(name for name, _ in in_memory)):
         if scanner.found_in_text(name):
             raise scanner.refusal(name, "its path contains")
     for name, _, _, target in found:
         if target is not None and scanner.found_in_text(target):
             raise scanner.refusal(name, "its symlink target contains")
-    if scanner.found(meta_bytes):
-        raise scanner.refusal(meta_name, "it contains")
+    for name, data in in_memory:
+        if scanner.found(data):
+            raise scanner.refusal(name, "it contains")
+    for name, path, st, _ in found:
+        if stat.S_ISREG(st.st_mode):
+            _scan_file(scanner, name, path)
 
 
 def _pending_tree(
@@ -384,10 +404,12 @@ def write_bundle(
     bytes, path or symlink target contain one as UTF-8, BundleError names the
     member, never the value, and nothing is published.
 
-    The paths and symlink targets under the generation and meta.json are
-    scanned before any other check, so no error quotes a value. As a second
-    layer, every value is replaced with *** in each BundleError this raises,
-    and its chain is cut at any other exception that still shows one.
+    Everything that will be packed (paths, symlink targets, file contents,
+    meta.json, the marker and bundle.json) is scanned in one pass before any
+    other check, so no error quotes a value; files are scanned again as they
+    are written. As a second layer, every value is replaced with *** in each
+    BundleError this raises, and its chain is cut at any other exception that
+    still shows one.
 
     The file is written to "<out_path>.part", created exclusively (an
     existing one is a BundleError) and private until it is complete, then
@@ -419,12 +441,6 @@ def _write_bundle(
 
     meta_bytes = _read_regular(gen.meta_path)
     found = _collect_generation(gen)
-    _scan_collected(scanner, found, _meta_name(gen_id), meta_bytes)
-    try:
-        meta = json.loads(meta_bytes.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise BundleError(f"Invalid generation metadata at {gen.meta_path}: {exc}") from exc
-    pending = _pending_tree(gen, found, _staged_files(meta))
 
     now_utc = datetime.now(timezone.utc)
     now, created_at = now_utc.timestamp(), now_utc.isoformat()
@@ -447,12 +463,22 @@ def _write_bundle(
             "marker_sha256": _sha256(marker_bytes),
         }
     )
+    in_memory = [
+        (MANIFEST_NAME, manifest_bytes),
+        (_marker_name(), marker_bytes),
+        (_meta_name(gen_id), meta_bytes),
+    ]
+    _scan_all(scanner, found, in_memory)
+
+    try:
+        meta = json.loads(meta_bytes.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
+        raise BundleError(f"Invalid generation metadata at {gen.meta_path}: {exc}") from exc
+    pending = _pending_tree(gen, found, _staged_files(meta))
     for parts in (_gen_parts(gen_id)[:n] for n in (1, 2, 3)):
         pending.append((_tarinfo("/".join(parts), tarfile.DIRTYPE, 0o755, now), None))
-    pending.append((_tarinfo(MANIFEST_NAME, tarfile.REGTYPE, 0o644, now), manifest_bytes))
-    pending.append((_tarinfo(_marker_name(), tarfile.REGTYPE, 0o644, now), marker_bytes))
-    meta_info = _tarinfo(_meta_name(gen_id), tarfile.REGTYPE, 0o644, now)
-    pending.append((meta_info, meta_bytes))
+    for name, data in in_memory:
+        pending.append((_tarinfo(name, tarfile.REGTYPE, 0o644, now), data))
     pending.sort(key=lambda item: item[0].name)
     _check_before_writing(pending, scanner)
 
@@ -465,17 +491,19 @@ def _write_bundle(
             "writing it; remove it if none is"
         ) from exc
     # The exclusive create makes part this call's own. Until its identity is
-    # recorded, any failure closes the descriptor and removes the path.
+    # recorded, any failure closes the descriptor and removes the path; after
+    # that, only a path that is still this file is removed.
     try:
         created = os.fstat(fd)
-        raw = os.fdopen(fd, "wb")
     except BaseException:
         with suppress(OSError):
             os.close(fd)
         with suppress(OSError):
             os.unlink(part)
         raise
+    raw: IO[bytes] | None = None
     try:
+        raw = os.fdopen(fd, "wb")
         with raw:
             with tarfile.open(fileobj=raw, mode="w:gz") as tf:
                 for info, source in pending:
@@ -485,6 +513,9 @@ def _write_bundle(
             os.fchmod(raw.fileno(), 0o644)
         os.replace(part, out_path)
     except BaseException:
+        if raw is None:  # fdopen failed, so the descriptor is still open
+            with suppress(OSError):
+                os.close(fd)
         _unlink_if_same(part, created)
         raise
     return out_path

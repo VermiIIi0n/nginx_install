@@ -927,23 +927,35 @@ def test_existing_part_file_is_refused(built: Built, tmp_path: Path) -> None:
     assert not out.exists()
 
 
+@pytest.mark.parametrize("failing", ["fsync", "fdopen"])
 def test_failure_cleanup_spares_a_part_file_it_did_not_create(
-    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
+    # The .part file is replaced after its identity was recorded (fdopen runs
+    # right after the fstat that records it), then the step fails.
     out = tmp_path / "bundle.tar.gz"
     part = tmp_path / "bundle.tar.gz.part"
+    real = getattr(os, failing)
+    swapped: list[int] = []
 
-    def swap_then_fail(fd: int) -> None:
+    def swap_then_fail(fd: int, *args: object, **kwargs: object) -> object:
+        if not part.exists() or swapped:
+            return real(fd, *args, **kwargs)  # fdopen of the files being read
+        swapped.append(fd)
         part.rename(tmp_path / "moved")
         part.write_bytes(b"someone else's file")
         raise OSError("disk full")
 
-    monkeypatch.setattr(os, "fsync", swap_then_fail)
+    monkeypatch.setattr(os, failing, swap_then_fail)
     with pytest.raises(OSError, match="disk full"):
         write_bundle(built.ws, built.gen, out)
+    monkeypatch.undo()
 
+    assert swapped
     assert part.read_bytes() == b"someone else's file"
     assert not out.exists()
+    with pytest.raises(OSError):
+        os.fstat(swapped[0])  # the descriptor was closed
 
 
 # --- fix round 2: every write_bundle error is scrubbed; the .part file is owned ---
@@ -1008,3 +1020,51 @@ def test_transient_fstat_failure_leaves_no_part_file(
         os.fstat(failures[0])  # the descriptor was closed
     assert write_bundle(built.ws, built.gen, out) == out
     assert read_bundle_manifest(out)["generation"] == built.gen.gen_id
+
+
+# --- fix round 3: one complete secret scan before any other validation --------
+
+
+@pytest.mark.parametrize("trap", ["fifo", "unlisted_symlink", "symlink_in_logs"])
+def test_secret_refusal_precedes_other_diagnostics(
+    built: Built, tmp_path: Path, trap: str
+) -> None:
+    # A staged regular file holds the secret, and another entry would make the
+    # validation in _pending_tree refuse the bundle for a different reason.
+    gen = built.gen
+    (gen.stage_dir / "etc" / "nginx" / "geoip.conf").write_text(f"LicenseKey {SECRET}\n")
+    if trap == "fifo":
+        os.mkfifo(gen.logs_dir / "pipe")
+    elif trap == "unlisted_symlink":
+        os.symlink("/etc/shadow", gen.stage_dir / "usr" / "sbin" / "shadow")
+    else:
+        os.symlink("/etc/passwd", gen.logs_dir / "passwd")
+    out = tmp_path / "bundle.tar.gz"
+    member = f"{built.prefix}/stage/etc/nginx/geoip.conf"
+
+    with pytest.raises(BundleError) as excinfo:
+        write_bundle(built.ws, gen, out, forbidden_values=[SECRET])
+
+    assert str(excinfo.value) == (
+        f"Refusing to pack {member}: it contains a value that must not leave "
+        "this machine (a secret from the config)"
+    )
+    assert not any(SECRET in text for text in _exception_texts(excinfo.value))
+    assert not out.exists()
+    assert list(tmp_path.glob("*.part")) == []
+
+
+def test_secret_scan_reads_every_file_before_writing(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (built.gen.logs_dir / "configure.log").write_text(f"key={SECRET}\n")
+    out = tmp_path / "bundle.tar.gz"
+    real_open = os.open
+
+    def no_part_before_the_scan(path: object, flags: int, *args: object) -> int:
+        assert not str(path).endswith(".part"), "the .part file was opened before the scan"
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "open", no_part_before_the_scan)
+    with pytest.raises(BundleError, match="configure.log: it contains"):
+        write_bundle(built.ws, built.gen, out, forbidden_values=[SECRET])
