@@ -88,7 +88,10 @@ def test_dockerfile_has_no_config_and_installs_exact_version() -> None:
     assert "--create-home builder" in text
     for req in reqs:
         assert req in text
-    assert "Version: 1.2.3" in text
+    assert "nginx_install-1.2.3.dist-info" in text
+    assert "USER " not in text
+    with pytest.raises(ValueError):
+        render_dockerfile("debian:13\n", "1.2.3", reqs)
     assert not re.search(r"COPY.*config\.yaml", text)
     for pkg in BUILDER_PACKAGES:
         assert pkg in text
@@ -101,7 +104,9 @@ def test_build_context_copies_package_without_pycache(tmp_path: Path) -> None:
     assert (ctx / "src/nginx_install/keys/nginx.asc").is_file()
     assert not list(ctx.rglob("__pycache__"))
     assert not list(ctx.rglob("*.pyc"))
-    assert f"Version: {__version__}" in (ctx / "Dockerfile").read_text()
+    meta = ctx / "src" / f"nginx_install-{__version__}.dist-info" / "METADATA"
+    assert f"Version: {__version__}\n" in meta.read_text()
+    assert "Name: nginx_install\n" in meta.read_text()
 
 
 def test_image_tag() -> None:
@@ -112,3 +117,37 @@ def test_image_tag() -> None:
     assert image_tag("Reg.io/Foo:1", "linux/arm64") == (
         "nginx-install-builder:reg.io-foo-1-arm64"
     )
+
+
+def test_sanitize_scrubs_secret_keys_at_every_depth() -> None:
+    cfg = Config.model_validate(
+        {
+            "token": "top-secret-token",
+            "network": {
+                "proxy": "http://proxy.example:3128",
+                "extra": {"nested": [{"api_key": "deep-key"}], "api_key": "k2"},
+            },
+        }
+    )
+    clean = sanitize_config(cfg)
+    dumped = model_dump_yaml(clean)
+    assert "top-secret-token" not in dumped
+    assert "deep-key" not in dumped
+    assert "k2" not in dumped
+    assert "http://proxy.example:3128" in dumped
+    assert cli._config_fingerprint(clean) == cli._config_fingerprint(cfg)
+    Config.model_validate(clean.model_dump(mode="json"))
+    assert cfg.model_extra and cfg.model_extra["token"] == "top-secret-token"
+
+
+def test_pinned_requirements_marker_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    versions = {"a": "1.0"}
+    monkeypatch.setattr(metadata, "version", lambda n: versions[n] if n in versions else (_ for _ in ()).throw(metadata.PackageNotFoundError(n)))
+    monkeypatch.setattr(metadata, "requires", lambda _n: ['a (>=1)', 'b>=2; extra == "dev"'])
+    assert pinned_requirements() == ["a==1.0"]
+    monkeypatch.setattr(metadata, "requires", lambda _n: ["missing>=1"])
+    with pytest.raises(ContainerConfigError, match="missing"):
+        pinned_requirements()
+    monkeypatch.setattr(metadata, "requires", lambda _n: ['a>=1; python_version < "3.13"'])
+    with pytest.raises(ContainerConfigError, match="python_version"):
+        pinned_requirements()

@@ -9,6 +9,8 @@ import re
 import shutil
 from typing import Any
 
+from pydantic import BaseModel
+
 import nginx_install
 
 from .config import (
@@ -35,6 +37,7 @@ BUILD_USER = "builder"
 
 _STAGING = "/opt/nginx-install-src"
 _REQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+_EXTRA_MARKER_RE = re.compile(r"""extra\s*==\s*(?:"[^"]+"|'[^']+')""")
 _SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+!-]*$")
 _SAFE_REQ_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9._+!-]+$")
 _SAFE_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]*$")
@@ -63,52 +66,71 @@ def check_container_config(config: Config) -> None:
             )
 
 
-def sanitize_config(config: Config) -> Config:
-    """Return a deep copy with every credential field reset to its default."""
-    clean = config.model_copy(deep=True)
-    for inst in clean.installers:
-        is_geo = isinstance(inst, GeoIP2Installer)
-        for name, field in type(inst).model_fields.items():
+def _scrub(obj: Any) -> None:
+    """Remove or reset secret-named keys at every depth, in place."""
+    if isinstance(obj, BaseModel):
+        is_geo = isinstance(obj, GeoIP2Installer)
+        for name, field in type(obj).model_fields.items():
             if name.lower() in SENSITIVE_FIELD_NAMES or (
                 is_geo and name in GEOIP2_RUNTIME_ONLY_FIELDS
             ):
                 if field.is_required():
                     raise ContainerConfigError(
                         f"Cannot sanitise required secret field {name!r} "
-                        f"of {inst.classname}"
+                        f"of {type(obj).__name__}"
                     )
-                setattr(inst, name, field.get_default(call_default_factory=True))
-        extra = inst.model_extra
+                setattr(obj, name, field.get_default(call_default_factory=True))
+            else:
+                _scrub(getattr(obj, name, None))
+        extra = obj.model_extra
         if extra:
-            for key in [k for k in extra if k.lower() in SENSITIVE_FIELD_NAMES]:
-                del extra[key]
-        dumped: Any = getattr(inst, "validated_dumped", None)
-        if isinstance(dumped, dict):
-            for key in [k for k in dumped if str(k).lower() in SENSITIVE_FIELD_NAMES]:
-                del dumped[key]
+            _scrub(extra)
+    elif isinstance(obj, dict):
+        for key in [k for k in obj if str(k).lower() in SENSITIVE_FIELD_NAMES]:
+            del obj[key]
+        for val in obj.values():
+            _scrub(val)
+    elif isinstance(obj, list):
+        for val in obj:
+            _scrub(val)
+
+
+def sanitize_config(config: Config) -> Config:
+    """Return a deep copy with every credential key removed or reset to its default.
+
+    Proxy and source URLs are kept: the build needs them.
+    """
+    clean = config.model_copy(deep=True)
+    _scrub(clean)
     return clean
 
 
 def pinned_requirements() -> list[str]:
     """Pin each runtime dependency to the version installed here.
 
-    Extras and requirements with an environment marker that this environment
-    does not satisfy (not installed) are skipped; markers are not evaluated.
+    A requirement without a marker must be installed. A marker of exactly
+    ``extra == "<name>"`` skips it; any other marker is refused rather than guessed.
     """
     pins: list[str] = []
     for raw in metadata.requires("nginx_install") or []:
         spec, _, marker = raw.partition(";")
-        if "extra" in marker:
-            continue
         name = _REQ_NAME_RE.match(spec.strip())
         if name is None:
-            continue
+            raise ContainerConfigError(f"Cannot parse requirement {raw!r}")
+        marker = marker.strip()
+        if marker:
+            if _EXTRA_MARKER_RE.fullmatch(marker):
+                continue
+            raise ContainerConfigError(
+                f"Requirement {raw!r} has an environment marker that cannot be "
+                "evaluated without the packaging library"
+            )
         try:
             version = metadata.version(name.group(0))
-        except metadata.PackageNotFoundError:
-            if marker.strip():
-                continue
-            raise
+        except metadata.PackageNotFoundError as exc:
+            raise ContainerConfigError(
+                f"Dependency {name.group(0)!r} is not installed"
+            ) from exc
         pin = f"{name.group(0)}=={version}"
         if pin not in pins:
             pins.append(pin)
@@ -116,18 +138,18 @@ def pinned_requirements() -> list[str]:
 
 
 def render_dockerfile(base_image: str, version: str, requirements: Sequence[str]) -> str:
-    if not _SAFE_IMAGE_RE.match(base_image):
+    if not _SAFE_IMAGE_RE.fullmatch(base_image):
         raise ValueError(f"Unsafe base image reference: {base_image!r}")
-    if not _SAFE_VERSION_RE.match(version):
+    if not _SAFE_VERSION_RE.fullmatch(version):
         raise ValueError(f"Unsafe version string: {version!r}")
     for req in requirements:
-        if not _SAFE_REQ_RE.match(req):
+        if not _SAFE_REQ_RE.fullmatch(req):
             raise ValueError(f"Unsafe requirement pin: {req!r}")
     pkgs = " ".join(BUILDER_PACKAGES)
     pins = " ".join(f"'{r}'" for r in requirements)
     py = f"{VENV}/bin/python"
     purelib = "import sysconfig; print(sysconfig.get_paths()[\"purelib\"])"
-    meta = f"Metadata-Version: 2.1\\nName: nginx_install\\nVersion: {version}\\n"
+    dist = f"nginx_install-{version}.dist-info"
     return f"""FROM {base_image}
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \\
@@ -139,12 +161,10 @@ RUN useradd --create-home {BUILD_USER} \\
 RUN python3 -m venv {VENV} \\
     && {VENV}/bin/pip install --no-cache-dir {pins}
 COPY src/nginx_install {_STAGING}/nginx_install
+COPY src/{dist} {_STAGING}/{dist}
 RUN purelib="$({py} -c '{purelib}')" \\
-    && cp -R {_STAGING}/nginx_install "$purelib/nginx_install" \\
-    && mkdir -p "$purelib/nginx_install-{version}.dist-info" \\
-    && printf '{meta}' > "$purelib/nginx_install-{version}.dist-info/METADATA" \\
+    && cp -R {_STAGING}/nginx_install {_STAGING}/{dist} "$purelib/" \\
     && rm -rf {_STAGING}
-USER {BUILD_USER}
 WORKDIR {WORK}
 """
 
@@ -158,6 +178,13 @@ def prepare_build_context(ctx_dir: Path, base_image: str) -> Path:
     dest = ctx_dir / "src" / "nginx_install"
     shutil.copytree(
         pkg_dir, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
+    )
+    version = nginx_install.__version__
+    dist = ctx_dir / "src" / f"nginx_install-{version}.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: nginx_install\nVersion: {version}\n",
+        encoding="utf-8",
     )
     (ctx_dir / "Dockerfile").write_text(dockerfile, encoding="utf-8")
     return ctx_dir
