@@ -633,6 +633,27 @@ def validate_legacy_build_dir(build_dir: Path, flavor: str) -> Path:
     return nginx_src
 
 
+def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation | None:
+    val = marker_data.get("current")
+    if val is None:
+        return None
+    cid = _validate_gen_id(str(val))
+    if cid not in [str(g) for g in marker_data.get("generations", [])]:
+        raise WorkspaceError(
+            f"Workspace current generation {cid!r} is not in recorded generations"
+        )
+    gen_dir = _safe_generation_path(root, cid)
+    if not gen_dir.is_dir():
+        return None
+    return Generation(root, cid)
+
+
+def read_current_generation(root: Path) -> Generation | None:
+    """Return the published generation without locking, creating or writing anything."""
+    resolved = root.resolve()
+    return _current_generation(resolved, _read_marker_json(resolved))
+
+
 class Workspace:
     """Manages an installer-owned workspace with atomic generations and safe cleanup."""
 
@@ -756,18 +777,7 @@ class Workspace:
     def get_current_generation(self) -> Generation | None:
         with _workspace_marker_lock(self.root):
             self._reload_marker_locked()
-            cid = self.current_id
-            if cid is None:
-                return None
-            _validate_gen_id(cid)
-            if cid not in self.generation_ids:
-                raise WorkspaceError(
-                    f"Workspace current generation {cid!r} is not in recorded generations"
-                )
-            gen_dir = _safe_generation_path(self.root, cid)
-            if not gen_dir.is_dir():
-                return None
-            return Generation(self.root, cid)
+            return _current_generation(self.root, self._data)
 
     def publish_generation(self, gen_id: str, *, prune_previous: bool = True) -> None:
         _validate_gen_id(gen_id)

@@ -47,6 +47,7 @@ from .workspace import (
     collect_staged_inventory,
     detect_legacy_nginx_version,
     is_managed_workspace,
+    read_current_generation,
     validate_legacy_build_dir,
     validate_runtime_package_name,
     verify_staged_inventory,
@@ -675,8 +676,11 @@ def _offer_config(config_path: Path, quiet: bool) -> int:
     return 0
 
 
-def _validate_prebuilt(active_gen: Generation, config: Config) -> dict[str, Any]:
-    meta = active_gen.load_meta()
+def _validate_prebuilt(
+    active_gen: Generation, config: Config, meta: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    if meta is None:
+        meta = active_gen.load_meta()
     if meta.get("state") != "built":
         raise WorkspaceError(
             f"Workspace {active_gen.root} current generation state is "
@@ -833,20 +837,45 @@ class _WorkspaceSession:
         self.prebuilt = self.check_prebuilt(root, self.generation)
         return path
 
-    def check_prebuilt(self, root: Path, generation: Generation | None) -> dict[str, Any]:
+    def check_prebuilt(
+        self,
+        root: Path,
+        generation: Generation | None,
+        meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Validate the published build and refuse it if this server differs."""
         if generation is None:
             raise WorkspaceError(f"Workspace {root} has no published build generation")
-        meta = _validate_prebuilt(generation, self.config)
+        meta = _validate_prebuilt(generation, self.config, meta)
         warnings = buildenv.check_host_matches_build(
             meta,
             _staged_path(generation.stage_dir, self.config.core.sbin_path),
             buildenv.current_host_facts(),
         )
-        if not self.args.quiet:
-            for warning in warnings:
-                sys.stderr.write(f"Warning: {warning}\n")
+        for warning in warnings:
+            self.warn(warning)
         return meta
+
+    def dry_check_prebuilt(self, root: Path) -> None:
+        """Run the prebuilt checks for --dry without any lock or write.
+
+        A workspace this user cannot read, or one without a valid marker, is
+        skipped with a warning. Anything else fails as a real run would.
+        """
+        try:
+            generation = read_current_generation(root)
+            meta = generation.load_meta() if generation is not None else None
+        except (OSError, WorkspaceError) as exc:
+            self.warn(f"prebuilt checks were skipped in the dry run: {exc}")
+            return
+        try:
+            self.check_prebuilt(root, generation, meta)
+        except PermissionError as exc:
+            self.warn(f"prebuilt checks were skipped in the dry run: {exc}")
+
+    def warn(self, message: str) -> None:
+        if not self.args.quiet:
+            sys.stderr.write(f"Warning: {message}\n")
 
     def for_build(self, user: str) -> Path:
         root = self.root
@@ -884,15 +913,8 @@ class _WorkspaceSession:
         owner = user if plugins else None
         root = self.root
         if self.args.dry:
-            if (
-                self.args.action == "install"
-                and self.args.no_build
-                and root is not None
-                and is_managed_workspace(root)
-            ):
-                # Read-only: no operation lock and no writes.
-                workspace = Workspace.open_or_create(root, allow_create=False)
-                self.check_prebuilt(root, workspace.get_current_generation())
+            if self.args.action == "install" and self.args.no_build and root is not None:
+                self.dry_check_prebuilt(root)
             return self.scratch("dry", owner)
         if self.args.action == "uninstall":
             scratch = self.scratch("uninstall", owner)

@@ -377,7 +377,21 @@ def test_current_host_facts_tolerates_missing_files(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(cpu, "cpuinfo_flags", no_cpuinfo)
     facts = buildenv.current_host_facts()
     assert (facts.os_id, facts.os_version_id, facts.dpkg_arch) == ("", "", None)
-    assert facts.cpu_flags == frozenset()
+    assert facts.cpu_flags is None
+
+
+def test_unreadable_cpu_flags_refused_only_when_features_required(tmp_path: Path) -> None:
+    host = dataclasses.replace(_DEBIAN_HOST, cpu_flags=None)
+    with pytest.raises(
+        WorkspaceError,
+        match=(
+            "could not read this server's CPU flags from /proc/cpuinfo; "
+            "the build requires avx2, sse2"
+        ),
+    ):
+        buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host)
+    for meta in (_meta(required_cpu_features=[]), _meta(required_cpu_features=None)):
+        assert buildenv.check_host_matches_build(meta, _elf(tmp_path, 62), host) == []
 
 
 def _prebuilt_workspace(tmp_path: Path, build_env: dict[str, Any] | None) -> tuple[Path, Path]:
@@ -484,3 +498,65 @@ async def test_install_without_build_env_warns_once(
 
     assert await cli.main([*base, "-q"]) == 0
     assert "build environment" not in capsys.readouterr().err
+
+
+_LOCK_FILES = (workspace.WORKSPACE_LOCK, workspace.WORKSPACE_OP_LOCK)
+
+
+async def test_dry_run_creates_no_lock_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    for name in _LOCK_FILES:
+        (ws_dir / name).unlink(missing_ok=True)
+    before = _tree_state(ws_dir)
+    _record_host_actions(monkeypatch)
+
+    def _forbidden(*a: Any, **k: Any) -> Any:
+        raise AssertionError("--dry must not lock the workspace")
+
+    monkeypatch.setattr(workspace.fcntl, "flock", _forbidden)
+    monkeypatch.setattr(workspace.WorkspaceLock, "acquire", _forbidden)
+    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path), "-q"]
+
+    ubuntu_host = dataclasses.replace(_DEBIAN_HOST, os_id="ubuntu", os_version_id="24.04")
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda: ubuntu_host)
+    assert await cli.main(argv) == 1
+    assert "built on debian 13, this server is ubuntu 24.04" in capsys.readouterr().err
+
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    assert await cli.main(argv) == 0
+
+    assert not any((ws_dir / name).exists() for name in _LOCK_FILES)
+    assert _tree_state(ws_dir) == before
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("target", ["workspace", "meta", "staged_binary"])
+async def test_dry_run_on_unreadable_workspace_warns_and_continues(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    target: str,
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    locked = {
+        "workspace": ws_dir,
+        "meta": gen.meta_path,
+        "staged_binary": gen.stage_dir / "usr" / "sbin" / "nginx",
+    }[target]
+    _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda: _DEBIAN_HOST)
+    argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path)]
+
+    mode = locked.stat().st_mode
+    locked.chmod(0)
+    try:
+        assert await cli.main(argv) == 0
+        assert capsys.readouterr().err.count("prebuilt checks were skipped in the dry run") == 1
+        assert await cli.main([*argv, "-q"]) == 0
+        assert "skipped" not in capsys.readouterr().err
+    finally:
+        locked.chmod(mode)

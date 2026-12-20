@@ -158,15 +158,16 @@ class HostFacts:
     os_version_id: str
     dpkg_arch: str | None
     machine: str
-    cpu_flags: frozenset[str]
+    cpu_flags: frozenset[str] | None  # None: /proc/cpuinfo could not be read
 
 
 def current_host_facts() -> HostFacts:
     osr = read_os_release()
+    flags: frozenset[str] | None
     try:
         flags = cpu.cpuinfo_flags()
     except OSError:
-        flags = frozenset()
+        flags = None
     return HostFacts(
         os_id=osr.get("ID", ""),
         os_version_id=osr.get("VERSION_ID", ""),
@@ -242,7 +243,13 @@ def check_host_matches_build(
             raise WorkspaceError(
                 "Workspace build_env required_cpu_features must be a list of strings"
             )
-        missing = sorted(set(required) - host.cpu_flags)
+        if required and host.cpu_flags is None:
+            raise WorkspaceError(
+                "Refusing prebuilt nginx: could not read this server's CPU flags "
+                "from /proc/cpuinfo; the build requires "
+                f"{', '.join(sorted(set(required)))}"
+            )
+        missing = sorted(set(required) - (host.cpu_flags or frozenset()))
         if missing:
             raise WorkspaceError(
                 f"Refusing prebuilt nginx: this server's CPU lacks {', '.join(missing)} "
