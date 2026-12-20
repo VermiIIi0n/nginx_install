@@ -260,6 +260,7 @@ async def test_native_build_runs_plain_configure_and_jobs(
     assert runner.call("configure")[0] == ["./configure", *cfg.core.build_options]
     assert runner.call("make")[0] == ["make", "-j", "3"]
     assert ctx.configure_cpu_shim is False
+    assert ctx.build_compiler == "/usr/bin/cc"
     assert runner.shims == [] and list(systmp.iterdir()) == []
     # Both probes use the compiler the build user resolves; the target probe
     # sees the full --with-cc-opt, including the target -march.

@@ -159,3 +159,61 @@ def test_read_os_release_missing(tmp_path: Path) -> None:
 
 def test_zlib_makefile_cflags_missing(tmp_path: Path) -> None:
     assert buildenv.zlib_makefile_cflags(tmp_path) == []
+
+
+async def test_quoted_machine_flags_are_probed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(
+        tmp_path,
+        [
+            "--with-openssl=../modules/openssl",
+            '--with-openssl-opt="-maes"',
+            '--with-cc-opt="-mavx2" -O2',
+        ],
+        "x86-64",
+    )
+    try:
+        seen: list[list[str]] = []
+
+        def fake(cc: str, flags: Sequence[str]) -> frozenset[str]:
+            seen.append(list(flags))
+            return _fake_features(cc, flags)
+
+        monkeypatch.setattr(cpu, "compiler_isa_features", fake)
+        got = buildenv.required_cpu_features(ctx)
+        assert {"avx2", "aes"} <= set(got)
+    finally:
+        await ctx.aclose()
+
+
+async def test_zlib_probed_for_compiler_default_without_machine_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, ["--with-zlib=../modules/zlib"], "x86-64")
+    try:
+        zdir = ctx.nginx_src_dir / "../modules/zlib"
+        zdir.mkdir(parents=True)
+        (zdir / "Makefile").write_text("CFLAGS=-O3 -g\n")
+        calls: list[list[str]] = []
+
+        def fake(cc: str, flags: Sequence[str]) -> frozenset[str]:
+            calls.append(list(flags))
+            return frozenset({"sse4_2"}) if not flags else frozenset()
+
+        monkeypatch.setattr(cpu, "compiler_isa_features", fake)
+        assert "sse4_2" in buildenv.required_cpu_features(ctx)
+        assert [] in calls
+    finally:
+        await ctx.aclose()
+
+
+def test_zlib_makefile_unreadable_propagates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(self: Path, *a: Any, **k: Any) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "read_text", boom)
+    with pytest.raises(PermissionError):
+        buildenv.zlib_makefile_cflags(tmp_path)

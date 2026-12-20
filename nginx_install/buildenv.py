@@ -46,7 +46,7 @@ def read_os_release(path: Path = Path("/etc/os-release")) -> dict[str, str]:
 def zlib_makefile_cflags(zlib_dir: Path) -> list[str]:
     try:
         text = (zlib_dir / "Makefile").read_text()
-    except OSError:
+    except FileNotFoundError:
         return []
     found = _CFLAGS_LINE.findall(text)
     if not found:
@@ -101,18 +101,19 @@ def required_cpu_features(ctx: Context) -> list[str]:
 
     cc_opt = _option_value(opts, "--with-cc-opt=")
     if cc_opt:
-        features |= cpu.compiler_isa_features(cc, cc_opt.split())
+        features |= cpu.compiler_isa_features(cc, shlex.split(cc_opt))
 
     openssl_opt = _option_value(opts, "--with-openssl-opt=")
     if openssl_opt:
-        features |= cpu.compiler_isa_features(cc, openssl_opt.split())
+        features |= cpu.compiler_isa_features(cc, shlex.split(openssl_opt))
 
     zlib_rel = _option_value(opts, "--with-zlib=")
     if zlib_rel:
-        flags = cpu.machine_flags(
-            zlib_makefile_cflags(ctx.nginx_src_dir / zlib_rel)
-        )
-        if flags:
+        zlib_cflags = zlib_makefile_cflags(ctx.nginx_src_dir / zlib_rel)
+        if zlib_cflags:
+            # Probe even without machine flags: the compiler's own default
+            # may imply extensions.
+            flags = cpu.machine_flags(zlib_cflags)
             # Cloudflare zlib checks CPUID before using PCLMUL, so its forced
             # -mpclmul does not make the binary require the instruction. The
             # other forced flags (SSE4.2, SSSE3) are used unchecked.
