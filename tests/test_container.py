@@ -31,7 +31,8 @@ import pytest
 import yaml
 
 from nginx_install import __version__, cli, container
-from nginx_install.bundle import BundleError, write_bundle
+from nginx_install import bundle as bundle_module
+from nginx_install.bundle import BundleError, read_bundle_meta, write_bundle
 from nginx_install.config import Config
 from nginx_install.container import (
     BUILD_USER,
@@ -134,7 +135,7 @@ def test_dockerfile_has_no_config_and_installs_exact_version() -> None:
 
 
 def test_build_context_copies_package_without_pycache(tmp_path: Path) -> None:
-    ctx = prepare_build_context(tmp_path / "ctx", "debian:13")
+    ctx = prepare_build_context(tmp_path / "ctx", "debian:13", pinned_requirements())
     assert (ctx / "Dockerfile").is_file()
     assert (ctx / "src/nginx_install/keys/nginx.asc").is_file()
     assert not list(ctx.rglob("__pycache__"))
@@ -145,13 +146,81 @@ def test_build_context_copies_package_without_pycache(tmp_path: Path) -> None:
 
 
 def test_image_tag() -> None:
-    assert (
-        image_tag("debian:13", "linux/amd64")
-        == "nginx-install-builder:debian-13-amd64"
+    pins = ["a==1", "b==2"]
+    tag = image_tag("debian:13", "linux/amd64", "1.2.3", pins)
+    assert re.fullmatch(r"nginx-install-builder:debian-13-amd64-[0-9a-f]{12}", tag)
+    assert image_tag("Reg.io/Foo:1", "linux/arm64", "1.2.3", pins).startswith(
+        "nginx-install-builder:reg.io-foo-1-arm64-"
     )
-    assert image_tag("Reg.io/Foo:1", "linux/arm64") == (
-        "nginx-install-builder:reg.io-foo-1-arm64"
+    # A new version or another pin makes another image.
+    assert image_tag("debian:13", "linux/amd64", "1.2.4", pins) != tag
+    assert image_tag("debian:13", "linux/amd64", "1.2.3", ["a==1", "b==3"]) != tag
+    assert image_tag("debian:13", "linux/amd64", "1.2.3", list(pins)) == tag
+
+
+def _fake_package(root: Path) -> Path:
+    pkg = root / "nginx_install"
+    (pkg / "installers").mkdir(parents=True)
+    (pkg / "keys").mkdir()
+    (pkg / "__pycache__").mkdir()
+    for rel in ("__init__.py", "cli.py", "installers/__init__.py", "installers/x.py"):
+        (pkg / rel).write_text("# module\n")
+    (pkg / "keys/nginx.asc").write_text("key\n")
+    (pkg / "__pycache__/cli.cpython-312.pyc").write_bytes(b"pyc")
+    (pkg / "config.yaml").write_text("license_key: left-behind\n")
+    (pkg / ".env").write_text("MAXMIND_KEY=left-behind\n")
+    (pkg / "installers/config.yaml").write_text("token: left-behind\n")
+    (pkg / "keys/notes.txt").write_text("not package data\n")
+    (pkg / "py.typed").write_text("")
+    return pkg
+
+
+def test_build_context_copies_only_the_packages_own_files(tmp_path: Path) -> None:
+    pkg = _fake_package(tmp_path / "pkg")
+
+    ctx = prepare_build_context(tmp_path / "ctx", "debian:13", ["a==1"], pkg_dir=pkg)
+
+    copied = sorted(
+        p.relative_to(ctx / "src/nginx_install").as_posix()
+        for p in (ctx / "src/nginx_install").rglob("*")
+        if p.is_file()
     )
+    assert copied == [
+        "__init__.py", "cli.py", "installers/__init__.py", "installers/x.py",
+        "keys/nginx.asc",
+    ]
+    for path in ctx.rglob("*"):
+        assert not path.is_symlink()
+        if path.is_file():
+            assert b"left-behind" not in path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "where", ["link.py", "installers/link.py", "keys/link.asc", "linked_dir", "config.yaml"]
+)
+def test_build_context_refuses_a_symlink_in_the_package(tmp_path: Path, where: str) -> None:
+    pkg = _fake_package(tmp_path / "pkg")
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    (target / "secret.py").write_text("SECRET = 1\n")
+    link = pkg / where
+    link.unlink(missing_ok=True)
+    link.symlink_to(target if where == "linked_dir" else target / "secret.py")
+
+    with pytest.raises(ContainerConfigError, match="symbolic link"):
+        prepare_build_context(tmp_path / "ctx", "debian:13", ["a==1"], pkg_dir=pkg)
+
+
+def test_package_data_matches_pyproject() -> None:
+    import tomllib
+
+    pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
+    poetry = tomllib.loads(pyproject.read_text())["tool"]["poetry"]
+    assert poetry["packages"] == [{"include": "nginx_install"}]
+    declared = sorted(
+        entry["path"].removeprefix("nginx_install/") for entry in poetry["include"]
+    )
+    assert declared == sorted(container.PACKAGE_DATA)
 
 
 def test_sanitize_scrubs_secret_keys_at_every_depth() -> None:
@@ -215,7 +284,8 @@ LICENSE_KEY = "mm-license-Qr8vT3nX5w"
 ACCOUNT_ID = "735193"
 ENV_KEY = "mm-env-key-Hb4sL9cP2z"
 PROXY_PASSWORD = "proxy-pw-Kd7mR2"
-TAG = "nginx-install-builder:debian-13-amd64"
+TAG = image_tag("debian:13", "linux/amd64", __version__, pinned_requirements())
+IMAGE_ID = "sha256:" + "ab" * 32
 
 # Appends each call to calls.jsonl in FAKE_ENGINE_STATE, then acts like the
 # engine for the commands a container build runs.
@@ -306,6 +376,9 @@ if command == "build":
     if os.environ.get("FAKE_BUILD_FAIL") == "1":
         sys.stderr.write("E: Unable to locate package build-essential\\n")
         sys.exit(100)
+    if "--iidfile" in argv:
+        iid = os.environ.get("FAKE_IID", "sha256:" + "ab" * 32)
+        Path(argv[argv.index("--iidfile") + 1]).write_text(iid + "\\n")
     sys.exit(0)
 if command == "run" and argv[-1] == "/etc/os-release":
     sys.stdout.write(os.environ.get("FAKE_OS", 'ID=debian\\nVERSION_ID="13"\\n'))
@@ -368,7 +441,7 @@ class FakeEngine:
         return next(argv for argv in self.calls() if argv[1] == command)
 
 
-def _bundle(root: Path, *, staged_text: str | None = None) -> Path:
+def _bundle(root: Path, *, staged_text: str | None = None, **meta_overrides: Any) -> Path:
     """A small valid bundle from the Task 8 fixture, with a build_env to summarise."""
     root.mkdir(parents=True)
     built = _published_workspace(root)
@@ -382,6 +455,9 @@ def _bundle(root: Path, *, staged_text: str | None = None) -> Path:
         "target_cpu": "x86-64-v2",
         "required_cpu_features": ["sse4_2", "ssse3"],
     }
+    # Built from the sanitised copy of the config the tests request.
+    meta["config_fingerprint"] = cli._config_fingerprint(sanitize_config(_config()))
+    meta.update(meta_overrides)
     built.gen.save_meta(meta)
     return write_bundle(built.ws, built.gen, root / "bundle.tar.gz")
 
@@ -409,7 +485,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
         "FAKE_SIGNAL_ON", "FAKE_SIGNAL_ARG", "FAKE_SIGNAL", "FAKE_SIGNAL_WAIT",
         "FAKE_SIGNAL_IGNORED", "FAKE_SIGNAL_CHATTY", "FAKE_SIGNAL_AFTER",
         "FAKE_HOLD_ARG", "FAKE_START_LINES", "FAKE_START_FLOOD", "FAKE_START_SLEEP",
-        "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "MAXMIND_KEY", "MAXMIND_ID",
+        "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "FAKE_IID", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
     scratch = tmp_path / "tmp"
@@ -506,15 +582,18 @@ def test_happy_path_sequence_and_output(
     name = _container_name(engine)
     calls = engine.calls()
     assert calls[0] == ["docker", "version"]
-    assert calls[1][:6] == ["docker", "build", "--platform", "linux/amd64", "-t", TAG]
+    assert calls[1][:4] == ["docker", "build", "--platform", "linux/amd64"]
+    assert calls[1][4] == "--iidfile" and calls[1][6:8] == ["-t", TAG]
+    # The image the build made is used by its ID, never by the tag, which
+    # another build may have moved in the meantime.
     assert calls[2] == [
         "docker", "run", "--rm", "--platform", "linux/amd64",
-        "--entrypoint", "cat", TAG, "/etc/os-release",
+        "--entrypoint", "cat", IMAGE_ID, "/etc/os-release",
     ]
     create = calls[3]
     assert create[:6] == ["docker", "create", "--name", name, "--platform", "linux/amd64"]
     assert "-t" not in create  # stdout is not a terminal here
-    assert create[-4:-1] == [TAG, "sh", "-c"]
+    assert create[-4:-1] == [IMAGE_ID, "sh", "-c"]
     script = create[-1]
     assert (
         "nginx_install build /work/build --user builder "
@@ -1129,6 +1208,9 @@ def test_percent_encoded_url_token_is_hidden_in_output_and_messages(
     cfg = _config()
     geo = next(i for i in cfg.installers if isinstance(i, GeoIP2Installer))
     geo.url = _ENCODED_TOKEN_URL
+    fingerprint = cli._config_fingerprint(sanitize_config(cfg))
+    built = _bundle(engine.out.parent / "encoded", config_fingerprint=fingerprint)
+    monkeypatch.setenv("FAKE_BUNDLE", str(built))
     monkeypatch.setenv("FAKE_START_STDOUT", f"fetching with {_DECODED_TOKEN}\n")
 
     assert _build(engine, config=cfg) == 0
@@ -1405,7 +1487,9 @@ def test_no_host_environment_or_mounts_reach_the_container(
         _assert_no_env_or_mounts(record["argv"])
         assert record["maxmind_env"] == []
     # Podman passes the host's proxy variables in unless told not to.
-    for command, before in (("build", str(engine.scratch)), ("run", TAG), ("create", TAG)):
+    for command, before in (
+        ("build", "--iidfile"), ("run", IMAGE_ID), ("create", IMAGE_ID)
+    ):
         argv = engine.call(command)
         positional = next(i for i, arg in enumerate(argv) if arg.startswith(before))
         if engine_name == "podman":
@@ -2177,5 +2261,80 @@ async def test_cli_container_build_passes_its_options(
     assert {argv[0] for argv in engine.calls()} == {"podman"}
     create = engine.call("create")
     assert create[4:6] == ["--platform", "linux/arm64"]
-    assert "nginx-install-builder:debian-13-arm64" in create
+    build = engine.call("build")
+    assert build[build.index("-t") + 1].startswith("nginx-install-builder:debian-13-arm64-")
     assert "--jobs 3" in create[-1]
+
+
+# --- final review I10: the image and the bundle belong to this build ----------
+
+
+@pytest.mark.parametrize("iid", ["", "latest", "sha256:" + "AB" * 32, "ab" * 31, "../x"])
+def test_an_invalid_image_id_refuses_the_build(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    iid: str,
+) -> None:
+    monkeypatch.setenv("FAKE_IID", iid)
+
+    assert _build(engine) == 1
+
+    assert "image ID" in capsys.readouterr().err
+    assert engine.commands() == ["version", "build"]
+    assert _beside(engine) == []
+
+
+def test_a_bare_image_id_is_used_as_written(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FAKE_IID", "cd" * 32)  # podman writes no sha256: prefix
+
+    assert _build(engine) == 0
+
+    assert engine.call("create")[-4] == "cd" * 32
+
+
+@pytest.mark.parametrize(
+    "overrides, problem",
+    [
+        ({"config_fingerprint": {"flavor": "openresty"}}, "fingerprint"),
+        ({"build_env": {"os_id": "debian", "os_version_id": "13", "target_cpu": "haswell",
+                        "required_cpu_features": []}}, "target_cpu"),
+        ({"build_env": {"os_id": "debian", "os_version_id": "13",
+                        "required_cpu_features": []}}, "target_cpu"),
+    ],
+)
+def test_a_bundle_for_another_request_is_refused(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    overrides: dict[str, Any], problem: str,
+) -> None:
+    other = _bundle(engine.out.parent / "other", **overrides)
+    monkeypatch.setenv("FAKE_BUNDLE", str(other))
+
+    assert _build(engine) == 1
+
+    err = capsys.readouterr().err
+    assert problem in err
+    assert _beside(engine) == [] and engine.commands()[-1] == "rm"
+
+
+def test_a_bundle_from_another_package_version_is_refused(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with monkeypatch.context() as patched:
+        patched.setattr(bundle_module, "__version__", "0.0.1")
+        other = _bundle(engine.out.parent / "old")
+    monkeypatch.setenv("FAKE_BUNDLE", str(other))
+
+    assert _build(engine) == 1
+
+    err = capsys.readouterr().err
+    assert "0.0.1" in err and __version__ in err
+    assert _beside(engine) == []
+
+
+def test_the_success_fixture_matches_its_config(engine: FakeEngine) -> None:
+    clean = sanitize_config(_config())
+    assert any(isinstance(i, GeoIP2Installer) and i.enabled for i in clean.installers)
+    meta = read_bundle_meta(Path(os.environ["FAKE_BUNDLE"]))
+    assert meta["config_fingerprint"] == cli._config_fingerprint(clean)
+    assert meta["config_fingerprint"] == cli._config_fingerprint(_config())

@@ -24,10 +24,12 @@ from . import __version__, buildenv, container
 from ._plugin_worker import run_plugin_validate_in_worker
 from .buildenv import collect_build_env
 from .bundle import BundleError, extract_bundle, write_bundle
-from .config import (
-    GEOIP2_RUNTIME_ONLY_FIELDS as _GEOIP2_RUNTIME_ONLY_FIELDS,
-    Config,
-    config_error_summary,
+from .config import Config, config_error_summary
+from .fingerprint import (
+    OPENRESTY_FORBIDDEN_INSTALLERS as _OPENRESTY_FORBIDDEN_INSTALLERS,
+    config_fingerprint as _config_fingerprint,
+    effective_installers as _effective_installers,
+    installer_build_fingerprint as _installer_build_fingerprint,
 )
 from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
@@ -45,8 +47,7 @@ from .installers.base import (
     is_builtin_module,
 )
 from .installers.core import normalize_cc_opt
-from .sensitive import is_sensitive_key, without_sensitive
-from .sources import normalize_git_url, redact_argv, redact_text, redact_url
+from .sources import redact_argv, redact_text
 from .utils import write_private_yaml
 from .workspace import (
     WORKSPACE_LOCK,
@@ -73,12 +74,6 @@ ActionType = Literal[
     "prepare", "build", "install", "uninstall", "clean", "install-helper", "pack"
 ]
 
-_OPENRESTY_FORBIDDEN_INSTALLERS = frozenset(
-    {
-        "NginxDevKitInstaller",
-        "HeadersMoreInstaller",
-    }
-)
 _OPENRESTY_DOT_VER_RE = re.compile(r"^(\d+\.\d+\.\d+)\.(\d+)$")
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -346,51 +341,6 @@ def _chown_managed_workspace_to_user(
         _chown_tree_to_user(gen_dir, username)
 
 
-def _installer_build_fingerprint(installer: BaseInstaller) -> dict[str, Any]:
-    if (
-        isinstance(installer, ExternalPluginInstaller)
-        and installer.validated_dumped is not None
-    ):
-        dumped = dict(installer.validated_dumped)
-    else:
-        dumped = installer.model_dump(mode="json")
-    # Sensitive settings (sensitive.py) are left out at every depth, as
-    # sanitising removes them, so a sanitised copy has the same fingerprint.
-    excluded = {"enabled"}
-    if installer.classname == "GeoIP2Installer":
-        excluded |= _GEOIP2_RUNTIME_ONLY_FIELDS
-
-    fp: dict[str, Any] = {
-        "classname": installer.classname,
-        "modulename": installer.modulename,
-    }
-    dest_attr = getattr(installer, "module_dest", None)
-    if dest_attr is not None:
-        fp["module_dest"] = Path(dest_attr).as_posix()
-
-    for key in sorted(dumped):
-        if key in excluded or is_sensitive_key(key):
-            continue
-        val = without_sensitive(dumped[key])
-        if key == "url" and isinstance(val, str) and val:
-            fp[key] = redact_url(normalize_git_url(val))
-        else:
-            fp[key] = val
-    return fp
-
-
-def _effective_installers(config: Config) -> list[BaseInstaller]:
-    return [
-        i
-        for i in config.installers
-        if i.enabled
-        and not (
-            config.core.flavor == "openresty"
-            and i.classname in _OPENRESTY_FORBIDDEN_INSTALLERS
-        )
-    ]
-
-
 def _prepare_revisions(config: Config) -> dict[str, int]:
     """Return non-zero preparation compatibility revisions for enabled installers."""
     revs: dict[str, int] = {}
@@ -399,34 +349,6 @@ def _prepare_revisions(config: Config) -> dict[str, int]:
         if isinstance(rev, int) and rev > 0:
             revs[inst.classname] = rev
     return revs
-
-
-def _config_fingerprint(config: Config) -> dict[str, Any]:
-    effective_installers = _effective_installers(config)
-    # Preserve module order because it affects NGINX filter order.
-    installer_fps = [_installer_build_fingerprint(i) for i in effective_installers]
-    return {
-        "flavor": config.core.flavor,
-        "nginx_version": config.core.nginx_version.strip(),
-        "sha256": config.core.sha256,
-        "sbin_path": os.path.normpath(str(config.core.sbin_path)),
-        "config_prefix": os.path.normpath(str(config.core.config_prefix)),
-        "config_name": config.core.config_name,
-        "modules_path": os.path.normpath(str(config.core.modules_path)),
-        "error_log_path": os.path.normpath(str(config.core.error_log_path)),
-        "http_log_path": os.path.normpath(str(config.core.http_log_path)),
-        "pid_path": os.path.normpath(str(config.core.pid_path)),
-        "lock_path": os.path.normpath(str(config.core.lock_path)),
-        "cache_path": os.path.normpath(str(config.core.cache_path)),
-        "user": config.core.user,
-        "group": config.core.group,
-        "configure_opts": list(config.core.configure_opts),
-        "cc_opts": list(config.core.cc_opts),
-        "ld_opts": list(config.core.ld_opts),
-        "target_cpu": config.core.target_cpu,
-        "enabled_installers": [i.classname for i in effective_installers],
-        "installers": installer_fps,
-    }
 
 
 def _normalize_version_str(ver_str: str) -> str:

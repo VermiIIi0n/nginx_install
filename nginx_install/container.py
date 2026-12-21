@@ -9,6 +9,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
+import fnmatch
+import hashlib
 from importlib import metadata
 import os
 from pathlib import Path
@@ -38,6 +40,7 @@ from .bundle import (
     AccountMatcher,
     BundleError,
     merge_spans,
+    read_bundle_manifest,
     read_bundle_meta,
     scan_bundle_for_secrets,
     scan_tree_for_secrets,
@@ -45,6 +48,7 @@ from .bundle import (
 )
 from .config import GEOIP2_RUNTIME_ONLY_FIELDS, Config
 from .context import account_ids, refusal_secrets, withheld_secrets
+from .fingerprint import config_fingerprint
 from .installers import ExternalPluginInstaller, GeoIP2Installer
 from .installers.base import is_builtin_module
 from .installers.core import BUILD_APT_PACKAGES
@@ -219,16 +223,72 @@ WORKDIR {WORK}
 """
 
 
-def prepare_build_context(ctx_dir: Path, base_image: str) -> Path:
-    pkg_dir = Path(nginx_install.__file__).resolve().parent
+# What the package ships besides its modules: pyproject.toml's include
+# setting (its packages setting is the nginx_install directory, whose *.py
+# files are the modules). Patterns are "<directory>/<file glob>".
+PACKAGE_DATA = ("keys/*.asc",)
+
+
+def _is_package_data(rel: Path) -> bool:
+    return any(
+        rel.parent.as_posix() == folder and fnmatch.fnmatchcase(rel.name, glob)
+        for folder, _, glob in (pattern.rpartition("/") for pattern in PACKAGE_DATA)
+    )
+
+
+def package_files(pkg_dir: Path) -> list[Path]:
+    """The package's own files, relative to pkg_dir: every *.py module and
+    the declared package data (PACKAGE_DATA), nothing else, so that no
+    config, .env or other file kept beside the code enters an image.
+
+    Raises ContainerConfigError for a symbolic link anywhere in the package
+    (none is followed or copied), or for a file to copy that is not a
+    regular file. __pycache__ directories are skipped.
+    """
+    found: list[Path] = []
+    for root, dirs, files in os.walk(pkg_dir):
+        here = Path(root)
+        dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+        for name in (*dirs, *files):
+            if (here / name).is_symlink():
+                raise ContainerConfigError(
+                    f"Refusing to copy the nginx_install package into the image: "
+                    f"{here / name} is a symbolic link; replace it with the file "
+                    "it points to, or reinstall the package"
+                )
+        for name in sorted(files):
+            rel = (here / name).relative_to(pkg_dir)
+            if not (name.endswith(".py") or _is_package_data(rel)):
+                continue
+            if not stat.S_ISREG(os.lstat(here / name).st_mode):
+                raise ContainerConfigError(
+                    f"Refusing to copy the nginx_install package into the image: "
+                    f"{here / name} is not a regular file"
+                )
+            found.append(rel)
+    return found
+
+
+def prepare_build_context(
+    ctx_dir: Path,
+    base_image: str,
+    requirements: Sequence[str],
+    *,
+    pkg_dir: Path | None = None,
+) -> Path:
+    """Write the image's build context: the Dockerfile, the package's own
+    files (see package_files) and a minimal dist-info, nothing else."""
+    if pkg_dir is None:
+        pkg_dir = Path(nginx_install.__file__).resolve().parent
+    files = package_files(pkg_dir)
     ctx_dir.mkdir(parents=True, exist_ok=True)
-    dockerfile = render_dockerfile(
-        base_image, nginx_install.__version__, pinned_requirements()
-    )
+    dockerfile = render_dockerfile(base_image, nginx_install.__version__, requirements)
     dest = ctx_dir / "src" / "nginx_install"
-    shutil.copytree(
-        pkg_dir, dest, ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
-    )
+    for rel in files:
+        target = dest / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(pkg_dir / rel, target, follow_symlinks=False)
+        os.chmod(target, 0o644)
     version = nginx_install.__version__
     dist = ctx_dir / "src" / f"nginx_install-{version}.dist-info"
     dist.mkdir(parents=True)
@@ -240,10 +300,31 @@ def prepare_build_context(ctx_dir: Path, base_image: str) -> Path:
     return ctx_dir
 
 
-def image_tag(base_image: str, platform: str) -> str:
+def image_tag(
+    base_image: str, platform: str, version: str, requirements: Sequence[str]
+) -> str:
+    """The builder image's tag: the base image and architecture, then a short
+    hash of the package version and the pinned requirements, so a new
+    version or pin never reuses an image made for another. Builds use the
+    image ID their own build wrote (--iidfile), never this tag."""
     base = re.sub(r"[^a-z0-9_.-]", "-", base_image.lower())
     arch = re.sub(r"[^a-z0-9_.-]", "-", platform.lower().rsplit("/", 1)[-1])
-    return f"nginx-install-builder:{base}-{arch}"
+    digest = hashlib.sha256("\n".join([version, *requirements]).encode()).hexdigest()
+    return f"nginx-install-builder:{base}-{arch}-{digest[:12]}"
+
+
+_IMAGE_ID_RE = re.compile(r"(?:sha256:)?[0-9a-f]{64}")
+
+
+def _read_image_id(iidfile: Path) -> str:
+    """The image ID the engine's build wrote to iidfile."""
+    try:
+        text = iidfile.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        text = ""
+    if not _IMAGE_ID_RE.fullmatch(text):
+        raise _StepFailed("The builder image build wrote no valid image ID")
+    return text
 
 
 # --- running a container build -------------------------------------------------
@@ -800,21 +881,57 @@ def _keep_failed_logs(
 
 
 def _accept_bundle(
-    staged: Path, withheld: Sequence[str], accounts: Sequence[str]
+    staged: Path, withheld: Sequence[str], accounts: Sequence[str], *, request: Config
 ) -> tuple[dict[str, Any], int]:
     """Check what the container wrote before it is published; return its meta.json and size.
 
     The container saw only the sanitised config, so its own pack could not
     refuse this machine's secrets. They are searched for first, so no later
-    error can quote one; then the bundle is validated.
+    error can quote one; then the bundle is validated, and must be the build
+    this request asked for (see _check_returned_build).
     """
     st = os.lstat(staged)
     if not stat.S_ISREG(st.st_mode):
         raise BundleError(f"The container did not write a regular file: {staged}")
     scan_bundle_for_secrets(staged, forbidden_values=withheld, account_ids=accounts)
     meta = read_bundle_meta(staged)
+    _check_returned_build(read_bundle_manifest(staged), meta, request)
     os.chmod(staged, 0o644)
     return meta, st.st_size
+
+
+def _shown(value: Any, unknown: str) -> str:
+    """value, if it is a plain word that may be shown; else unknown."""
+    return value if isinstance(value, str) and _SAFE_VERSION_RE.fullmatch(value) else unknown
+
+
+def _check_returned_build(
+    manifest: dict[str, Any], meta: dict[str, Any], request: Config
+) -> None:
+    """Refuse a bundle that is not the build requested: made by another
+    nginx-install version, from another config (its fingerprint is not the
+    sanitised request's) or for another target CPU. No setting's value is
+    shown: only which check failed."""
+    version = nginx_install.__version__
+    made_by = manifest.get("package_version")
+    if made_by != version:
+        raise BundleError(
+            "The container's bundle was made by nginx-install "
+            f"{_shown(made_by, 'of an unknown version')}; this is nginx-install {version}"
+        )
+    if meta.get("config_fingerprint") != config_fingerprint(sanitize_config(request)):
+        raise BundleError(
+            "The container's bundle was not built from this config: its build "
+            "fingerprint differs from the sanitised config's"
+        )
+    env = meta.get("build_env")
+    built_for = env.get("target_cpu") if isinstance(env, dict) else None
+    wanted = request.core.effective_target_cpu
+    if built_for != wanted:
+        raise BundleError(
+            "The container's bundle was built for target_cpu "
+            f"{_shown(built_for, 'unknown')}, not the requested {wanted}"
+        )
 
 
 def _publish(staged: Path, out: Path) -> None:
@@ -1078,20 +1195,25 @@ def run_container_build(
         tell(f"Building in a {platform} container from {image} with {engine}")
         try:
             tmp = tempfile.TemporaryDirectory(prefix="nginx-install-")
-            tag = image_tag(image, platform)
-            context = prepare_build_context(Path(tmp.name) / "context", image)
+            pins = pinned_requirements()
+            tag = image_tag(image, platform, nginx_install.__version__, pins)
+            context = prepare_build_context(Path(tmp.name) / "context", image, pins)
+            iidfile = Path(tmp.name) / "image-id"
             _step(
-                [engine, "build", *options, "-t", tag, str(context)],
+                [engine, "build", *options, "--iidfile", str(iidfile), "-t", tag, str(context)],
                 f"Building the builder image from {image}",
                 signals=signals,
                 redactor=None if quiet else redactor,
             )
-            _check_image_os(engine, options, tag, image, signals)
+            # The image this build made, by ID: the tag may be moved by
+            # another build at any time.
+            image_id = _read_image_id(iidfile)
+            _check_image_os(engine, options, image_id, image, signals)
             config_copy = Path(tmp.name) / "config.yaml"
             write_private_yaml(config_copy, sanitize_config(config))
             # No TTY: the output is piped through the redactor, and a TTY
             # would merge the container's stderr into its stdout.
-            create = [engine, "create", "--name", name, *options, tag]
+            create = [engine, "create", "--name", name, *options, image_id]
             created = name  # a create cut short may still leave a container
             try:
                 _step(
@@ -1123,7 +1245,7 @@ def run_container_build(
                 "Copying the bundle out of the container",
                 signals=signals,
             )
-            meta, size = _accept_bundle(staged, refused, accounts)
+            meta, size = _accept_bundle(staged, refused, accounts, request=config)
             # No publication begins once a signal has come; one that comes
             # as it runs lets it finish, and the bundle stays.
             signals.check()
