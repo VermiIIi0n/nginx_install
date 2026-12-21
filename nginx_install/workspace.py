@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -973,10 +973,13 @@ class Workspace:
     def chown_failed_logs(self, uid: int, gid: int) -> None:
         """Give failed-logs/ and the recorded directories in it to uid:gid,
         through its directory handle (_FailedLogsDir); nothing unrecorded in
-        it is touched."""
+        it is touched. With no failed logs recorded, failed-logs/ is not
+        opened or changed at all."""
         with self._marker_lock():
             self._reload_marker_locked()
             gen_ids = _failed_log_ids(self._data)
+            if not gen_ids:
+                return
             with _FailedLogsDir.open(self.root) as failed_logs:
                 if failed_logs is not None:
                     failed_logs.chown(gen_ids, uid, gid)
@@ -1152,7 +1155,9 @@ class Workspace:
         failed-logs/, only the recorded entries that are real directories are
         removed, and the directory itself only once that leaves it empty, all
         through the directory handle opened before anything is deleted
-        (_FailedLogsDir).
+        (_FailedLogsDir); one that cannot be opened or looked into refuses the
+        clean. With no failed logs recorded, failed-logs/ is not opened at all:
+        only an empty one is removed, by a plain rmdir.
         """
         resolved = root.resolve()
         if not resolved.exists():
@@ -1174,7 +1179,12 @@ class Workspace:
                     validated_dirs.append(_safe_generation_path(resolved, str(raw_id)))
                 failed_log_ids = _failed_log_ids(data)
 
-                with _FailedLogsDir.open(resolved) as failed_logs:
+                # With nothing recorded, failed-logs/ is never opened, so an
+                # unreadable one cannot hold up the removal of generations.
+                opened: AbstractContextManager[_FailedLogsDir | None] = (
+                    _FailedLogsDir.open(resolved) if failed_log_ids else nullcontext(None)
+                )
+                with opened as failed_logs:
                     kept = []
                     if failed_logs is not None:  # looked up before anything is deleted
                         kept = failed_logs.real_dirs(failed_log_ids)
@@ -1185,6 +1195,10 @@ class Workspace:
                         for gen_id in kept:
                             failed_logs.remove(gen_id)
                         failed_logs.remove_if_empty()
+                if not failed_log_ids:
+                    with suppress(OSError):
+                        # Removes only an empty directory, never through a symlink.
+                        (resolved / FAILED_LOGS_DIR).rmdir()
 
                 if gens_dir.exists() and gens_dir.is_dir() and not gens_dir.is_symlink():
                     try:

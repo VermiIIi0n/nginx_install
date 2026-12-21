@@ -327,8 +327,8 @@ def _chown_managed_workspace_to_user(
 
     generations/ itself is changed, but not walked. failed-logs/ and the
     recorded directories in it are changed through its directory handle
-    (Workspace.chown_failed_logs). Never touches unrelated operator files
-    residing inside workspace.root.
+    (Workspace.chown_failed_logs), and only when any are recorded. Never
+    touches unrelated operator files residing inside workspace.root.
     """
     if os.geteuid() != 0 or not workspace.root.exists():
         return

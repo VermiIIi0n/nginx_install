@@ -45,6 +45,7 @@ from nginx_install.sources import (
 from nginx_install.utils import model_dump_yaml
 from tests.conftest import FAKE_ELF
 from nginx_install.workspace import (
+    Generation,
     Workspace,
     WorkspaceError,
     collect_staged_inventory,
@@ -5118,18 +5119,24 @@ def test_chown_reaches_failed_logs_through_the_handle_it_checked(
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize(
+    "mode",
+    [0o400, 0o000],
+    # 0o400: it opens, but nothing in it can be looked up; 0o000: it does not open.
+    ids=["unsearchable", "unopenable"],
+)
 def test_clean_refuses_an_unsearchable_failed_logs_before_deleting_anything(
-    tmp_path: Path,
+    tmp_path: Path, mode: int
 ) -> None:
     ws = Workspace.open_or_create(tmp_path / "ws")
     gen = ws.create_generation({"state": "built"})
     ws.publish_generation(gen.gen_id)
     kept = _keep_failed_logs(ws)
     failed_logs = ws.root / "failed-logs"
-    failed_logs.chmod(0o400)  # it opens, but nothing in it can be looked up
+    failed_logs.chmod(mode)
     fds = _open_fd_count()
     try:
-        with pytest.raises(WorkspaceError, match="Cannot read failed-logs/"):
+        with pytest.raises(WorkspaceError, match=r"Cannot read \S*failed-logs"):
             Workspace.clean(ws.root)
         assert _open_fd_count() == fds  # closed on the refusal too
     finally:
@@ -5138,6 +5145,91 @@ def test_clean_refuses_an_unsearchable_failed_logs_before_deleting_anything(
     assert gen.root.is_dir()
     assert (failed_logs / kept / "build.log").is_file()
     assert ws.marker_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# Final review N1, round 3: with no failed logs recorded, failed-logs/ is never
+# opened, so an unreadable one cannot block the cleanup of generations
+# ---------------------------------------------------------------------------
+
+
+def _workspace_without_recorded_failed_logs(
+    tmp_path: Path, marker: str
+) -> tuple[Workspace, Generation]:
+    """A published generation, an operator-made failed-logs/ with a file in
+    it, and a marker as an older version wrote it (no "failed_logs") or with
+    nothing recorded."""
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    (ws.root / "failed-logs").mkdir()
+    (ws.root / "failed-logs" / "notes.txt").write_text("operator's\n", encoding="utf-8")
+    data = _marker_data(ws)
+    data.pop("failed_logs", None)
+    if marker == "empty_list":
+        data["failed_logs"] = []
+    ws.marker_path.write_text(json.dumps(data), encoding="utf-8")
+    return ws, gen
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("marker", ["legacy", "empty_list"])
+def test_clean_without_recorded_failed_logs_ignores_an_unopenable_failed_logs(
+    tmp_path: Path, marker: str
+) -> None:
+    ws, gen = _workspace_without_recorded_failed_logs(tmp_path, marker)
+    failed_logs = ws.root / "failed-logs"
+    failed_logs.chmod(0o000)
+    try:
+        assert Workspace.clean(ws.root) is True
+    finally:
+        failed_logs.chmod(0o700)
+
+    assert not gen.root.exists()
+    assert not ws.marker_path.exists()
+    assert [p.name for p in failed_logs.iterdir()] == ["notes.txt"]
+    assert (failed_logs / "notes.txt").read_text(encoding="utf-8") == "operator's\n"
+
+
+@pytest.mark.parametrize("marker", ["legacy", "empty_list"])
+def test_clean_without_recorded_failed_logs_removes_an_empty_failed_logs(
+    tmp_path: Path, marker: str
+) -> None:
+    ws, gen = _workspace_without_recorded_failed_logs(tmp_path, marker)
+    (ws.root / "failed-logs" / "notes.txt").unlink()
+
+    assert Workspace.clean(ws.root) is True
+    assert not ws.root.exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+@pytest.mark.parametrize("mode", [0o000, 0o755], ids=["unopenable", "readable"])
+@pytest.mark.parametrize("marker", ["legacy", "empty_list"])
+def test_ownership_pass_without_recorded_failed_logs_never_opens_failed_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str, mode: int
+) -> None:
+    ws, gen = _workspace_without_recorded_failed_logs(tmp_path, marker)
+    failed_logs = ws.root / "failed-logs"
+    opened: list[str] = []
+    real_open = os.open
+
+    def recording_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        opened.append(os.fspath(path))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    recorder = _OwnershipRecorder(monkeypatch)
+    monkeypatch.setattr(os, "open", recording_open)
+    failed_logs.chmod(mode)
+    try:
+        cli._chown_managed_workspace_to_user(ws, "nobody")
+    finally:
+        failed_logs.chmod(0o700)
+
+    assert [path for path in opened if Path(path).name == "failed-logs"] == []
+    assert not recorder.reached(failed_logs)
+    assert not recorder.reached(failed_logs / "notes.txt")
+    assert recorder.reached(gen.meta_path)  # the rest of the pass ran
 
 
 # ---------------------------------------------------------------------------
