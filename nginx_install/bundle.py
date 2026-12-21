@@ -368,8 +368,11 @@ def _pending_tree(
         if stat.S_ISDIR(st.st_mode):
             pending.append((_tarinfo(name, tarfile.DIRTYPE, 0o755, st.st_mtime), None))
         elif stat.S_ISREG(st.st_mode):
-            # The size is taken from the open file when it is added.
-            info = _tarinfo(name, tarfile.REGTYPE, st.st_mode & 0o777, st.st_mtime)
+            # lstat's size serves the first size check; the open file's
+            # replaces it when the file is added.
+            info = _tarinfo(
+                name, tarfile.REGTYPE, st.st_mode & 0o777, st.st_mtime, size=st.st_size
+            )
             pending.append((info, path))
         elif stat.S_ISLNK(st.st_mode) and target is not None:
             if not name.startswith(stage_prefix):
@@ -412,16 +415,40 @@ def _check_before_writing(pending: list[_Pending], scanner: _SecretScanner) -> N
             raise scanner.refusal(info.name, "it contains")
 
 
+class _SizeLimit:
+    """A running total of the regular members' sizes, refused once it is over
+    MAX_EXTRACTED_BYTES (as read when this is made), as _open_bundle refuses
+    it: they may add up to the limit, but not more."""
+
+    def __init__(self, gen_id: str) -> None:
+        self._gen_id = gen_id
+        self._limit = MAX_EXTRACTED_BYTES
+        self._total = 0
+
+    def add(self, info: tarfile.TarInfo) -> None:
+        if not info.isreg():
+            return
+        self._total += info.size
+        if self._total > self._limit:
+            raise BundleError(
+                f"Cannot pack generation {self._gen_id}: its files would unpack to "
+                f"more than {_size_text(self._limit)}, the most a bundle may hold"
+            )
+
+
 def _add_member(
     tf: tarfile.TarFile,
     info: tarfile.TarInfo,
     source: bytes | Path | None,
     scanner: _SecretScanner,
+    sizes: _SizeLimit,
 ) -> None:
+    """Add one member, counting its size in sizes before any of its data is written."""
     if source is None:
         tf.addfile(info)
     elif isinstance(source, bytes):
         info.size = len(source)
+        sizes.add(info)
         tf.addfile(info, io.BytesIO(source))
     else:
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -430,6 +457,7 @@ def _add_member(
             if not stat.S_ISREG(st.st_mode):
                 raise BundleError(f"Cannot pack {source}: not a regular file")
             info.size = st.st_size
+            sizes.add(info)  # a file that grew since the first check counts in full
             tf.addfile(info, _ScanningReader(fh, scanner, info.name))
 
 
@@ -469,6 +497,11 @@ def write_bundle(
     are written. As a second layer, every value is replaced with *** in each
     BundleError this raises, and its chain is cut at any other exception that
     still shows one.
+
+    A bundle that would unpack to more than MAX_EXTRACTED_BYTES (its regular
+    members' sizes together), which install refuses, is a BundleError too:
+    checked before the .part file is created, and again as each member is
+    added, so a file that grew meanwhile is caught.
 
     The file is written to "<out_path>.part", created exclusively (an
     existing one is a BundleError) and private until it is complete, then
@@ -537,9 +570,12 @@ def _write_bundle(
     for parts in (_gen_parts(gen_id)[:n] for n in (1, 2, 3)):
         pending.append((_tarinfo("/".join(parts), tarfile.DIRTYPE, 0o755, now), None))
     for name, data in in_memory:
-        pending.append((_tarinfo(name, tarfile.REGTYPE, 0o644, now), data))
+        pending.append((_tarinfo(name, tarfile.REGTYPE, 0o644, now, size=len(data)), data))
     pending.sort(key=lambda item: item[0].name)
     _check_before_writing(pending, scanner)
+    first_check = _SizeLimit(gen_id)  # lstat's sizes and the in-memory ones
+    for info, _ in pending:
+        first_check.add(info)
 
     part = out_path.with_name(out_path.name + ".part")
     try:
@@ -564,9 +600,10 @@ def _write_bundle(
     try:
         raw = os.fdopen(fd, "wb")
         with raw:
+            sizes = _SizeLimit(gen_id)
             with tarfile.open(fileobj=raw, mode="w:gz") as tf:
                 for info, source in pending:
-                    _add_member(tf, info, source, scanner)
+                    _add_member(tf, info, source, scanner, sizes)
             raw.flush()
             os.fsync(raw.fileno())
             os.fchmod(raw.fileno(), 0o644)

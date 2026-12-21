@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import dataclasses
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import errno
 import gzip
 import hashlib
@@ -2716,3 +2717,107 @@ def test_a_bundle_with_too_much_data_after_its_end_is_refused(
         f.write(raw + b"\0" * 60_000)  # zeros compress well: a gzip bomb's way
 
     _assert_rejected(bad, sandbox, "more than 50000 bytes of data after its end")
+
+
+# --- final review N2: pack applies the extracted size limit too ----------------
+
+
+@pytest.fixture
+def fixed_pack_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """bundle.json and the marker hold the pack time: fix it, so that every
+    pack of a generation has members of the same sizes."""
+    fixed = datetime(2026, 12, 20, 12, 0, 0, 123456, tzinfo=timezone.utc)
+
+    class _Fixed(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> Any:
+            return fixed
+
+    monkeypatch.setattr(bundle, "datetime", _Fixed)
+
+
+def _unpacked_size(bundle_file: Path) -> int:
+    """The regular members' sizes together, as _open_bundle counts them."""
+    with tarfile.open(bundle_file, "r:gz") as tf:
+        return sum(member.size for member in tf.getmembers() if member.isreg())
+
+
+def _pad_logs_to(built: Built, tmp_path: Path, total: int) -> Path:
+    """Add a log file that makes the generation's bundle unpack to total bytes."""
+    probe = write_bundle(built.ws, built.gen, tmp_path / "probe.tar.gz")
+    padding = built.gen.logs_dir / "padding.log"
+    padding.write_bytes(b"x" * (total - _unpacked_size(probe)))
+    probe.unlink()
+    return padding
+
+
+@pytest.mark.usefixtures("fixed_pack_time")
+async def test_pack_refuses_a_generation_over_the_extracted_size_limit(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pad_logs_to(built, tmp_path, 50_001)
+    monkeypatch.setattr(bundle, "MAX_EXTRACTED_BYTES", 50_000)
+    out = tmp_path / "server.tar.gz"
+    opened: list[str] = []
+    real_open = os.open
+
+    def recording_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        opened.append(str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    assert await _pack(built, out) == 1
+
+    assert (
+        f"Cannot pack generation {built.gen.gen_id}: its files would unpack to more "
+        "than 50000 bytes, the most a bundle may hold"
+    ) in capsys.readouterr().err
+    assert not out.exists()
+    assert list(tmp_path.glob("*.part")) == []
+    assert [path for path in opened if path.endswith(".part")] == []  # nothing written
+
+
+@pytest.mark.usefixtures("fixed_pack_time")
+def test_a_generation_at_the_extracted_size_limit_packs_and_extracts(
+    built: Built, tmp_path: Path, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pad_logs_to(built, tmp_path, 50_000)
+    monkeypatch.setattr(bundle, "MAX_EXTRACTED_BYTES", 50_000)
+
+    out = write_bundle(built.ws, built.gen, tmp_path / "server.tar.gz")
+
+    assert _unpacked_size(out) == 50_000
+    root = extract_bundle(out, sandbox.dest)  # install's check, under the same limit
+    padding = root / "generations" / built.gen.gen_id / "logs" / "padding.log"
+    assert padding.stat().st_size == (built.gen.logs_dir / "padding.log").stat().st_size
+
+
+@pytest.mark.usefixtures("fixed_pack_time")
+def test_a_file_that_grows_past_the_limit_while_packing_is_refused(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    padding = _pad_logs_to(built, tmp_path, 50_000)
+    monkeypatch.setattr(bundle, "MAX_EXTRACTED_BYTES", 50_000)
+    out = tmp_path / "server.tar.gz"
+    part = tmp_path / "server.tar.gz.part"
+    real_add_member = bundle._add_member
+    grown: list[str] = []
+
+    def grow_then_add(tf: Any, info: tarfile.TarInfo, source: Any, *args: Any) -> None:
+        if isinstance(source, Path) and source.name == padding.name:
+            assert part.exists()  # past the first check, while writing
+            with padding.open("ab") as fh:
+                fh.write(b"x")
+            grown.append(info.name)
+        real_add_member(tf, info, source, *args)
+
+    monkeypatch.setattr(bundle, "_add_member", grow_then_add)
+    with pytest.raises(BundleError, match="its files would unpack to more than 50000 bytes"):
+        write_bundle(built.ws, built.gen, out)
+
+    assert grown == [f"{built.prefix}/logs/padding.log"]
+    assert not out.exists()
+    assert not part.exists()
