@@ -35,6 +35,7 @@ def synthetic_build_env(ctx):
         "target_cpu": ctx.cfg.core.effective_target_cpu,
         "required_cpu_features": ["sse", "sse2"],
         "configure_cpu_shim": False,
+        "configure_cpu_missing": [],
     }
 
 

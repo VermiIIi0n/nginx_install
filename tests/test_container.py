@@ -2499,3 +2499,27 @@ def test_clean_up_runs_before_any_warning_is_written(
 def test_fileno_of_a_stream_without_one_is_none() -> None:
     assert container._fileno(object()) is None  # type: ignore[arg-type]
     assert container._fileno(io.StringIO()) is None
+
+
+# --- final review M1: the summary says when the configure stand-in was used ---
+
+
+@pytest.mark.parametrize("shim", [True, False])
+def test_container_summary_names_the_features_the_stand_in_dropped(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shim: bool,
+) -> None:
+    root = engine.state / "shim-fixture"
+    env = {
+        **synthetic_build_env(SimpleNamespace(cfg=_config())),
+        "configure_cpu_shim": shim,
+        "configure_cpu_missing": ["avx512f", "avx512bw"] if shim else [],
+    }
+    monkeypatch.setenv("FAKE_BUNDLE", str(_bundle(root, build_env=env)))
+
+    assert _build(engine) == 0
+
+    out = capsys.readouterr().out
+    line = "  configure stand-in: used; the build machine lacks avx512f avx512bw"
+    assert (line in out) is shim
+    assert ("stand-in" in out) is shim

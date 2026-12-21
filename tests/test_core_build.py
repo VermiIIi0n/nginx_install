@@ -267,6 +267,7 @@ async def test_native_build_runs_plain_configure_and_jobs(
     assert runner.call("configure")[0] == ["./configure", *cfg.core.build_options]
     assert runner.call("make")[0] == ["make", "-j", "3"]
     assert ctx.configure_cpu_shim is False
+    assert ctx.configure_cpu_missing == []
     assert ctx.build_compiler == ("/usr/bin/cc",)
     assert runner.shims == [] and list(systmp.iterdir()) == []
     # Both probes use the compiler the build user resolves; the target probe
@@ -303,6 +304,7 @@ async def test_foreign_build_wraps_only_configure(
     assert cwds == {ctx.nginx_src_dir}
     assert runner.call("install")[0][0] == "make"
     assert ctx.configure_cpu_shim is True
+    assert ctx.configure_cpu_missing == ["avx2"]  # for the summaries (M1)
     # The stand-ins were checked as the build user with the same PATH.
     verify, verify_kw = runner.call("verify")
     assert verify[:3] == ["env", f"PATH={shim}:{bin_dir}", "sh"]

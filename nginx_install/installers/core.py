@@ -918,6 +918,7 @@ class NginxInstaller(BuiltinInstaller):
         opts = self.build_options
         configure_argv = ["./configure", *opts]
         ctx.configure_cpu_shim = False
+        ctx.configure_cpu_missing = []
         shim_dir: Path | None = None
         try:
             if not ctx.dry_run:
@@ -945,6 +946,7 @@ class NginxInstaller(BuiltinInstaller):
                         *configure_argv,
                     ]
                     ctx.configure_cpu_shim = True
+                    ctx.configure_cpu_missing = list(missing)
                     ctx.logger.warning(
                         "%s: target CPU %s needs instructions this machine lacks "
                         "(%s); ./configure test programs are built without them",

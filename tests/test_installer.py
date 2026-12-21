@@ -4736,3 +4736,43 @@ def test_preserve_failed_logs_refuses_a_symlinked_failed_logs_dir(tmp_path: Path
     gen2 = ws.create_generation({"state": "building"})
     gen2.logs_dir.rmdir()
     assert ws.preserve_failed_logs(gen2.gen_id) is None  # no logs directory: nothing to keep
+
+
+
+# ---------------------------------------------------------------------------
+# Final review M1: the local build summary says when the stand-in was used
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shim", [True, False])
+@pytest.mark.asyncio
+async def test_build_summary_names_the_features_the_stand_in_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    shim: bool,
+) -> None:
+    cfg = Config(installers=[])
+    cfg.core.target_cpu = "skylake-avx512"
+    cfg_path = _write_config(tmp_path / "config.yaml", cfg)
+
+    async def _prepare(self: NginxInstaller, ctx: Context) -> None:
+        ctx.resolved_version = "1.30.9"
+        ctx.nginx_src_dir.mkdir(parents=True, exist_ok=True)
+
+    async def _build(self: NginxInstaller, ctx: Context) -> None:
+        ctx.configure_cpu_shim = shim
+        ctx.configure_cpu_missing = ["avx512f", "avx512bw"] if shim else []
+        b = ctx.stage_dir / "usr" / "sbin" / "nginx"
+        b.parent.mkdir(parents=True, exist_ok=True)
+        b.write_bytes(FAKE_ELF + b"built-nginx")
+        os.chmod(b, 0o755)
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _prepare)
+    monkeypatch.setattr(NginxInstaller, "build", _build)
+
+    assert await cli.main(["build", str(tmp_path / "ws"), "-c", str(cfg_path)]) == 0
+
+    out = capsys.readouterr().out
+    message = (
+        "./configure used the CPU stand-in: this build machine lacks avx512f, avx512bw"
+    )
+    assert (message in out) is shim

@@ -1512,6 +1512,13 @@ async def _dispatch(ctx: Context, session: _WorkspaceSession) -> int:
         await _clean_after_install(ctx, session)
     if session.retained is not None and session.retained.exists():
         ctx.print(f"Retained build workspace: {session.retained}")
+    if ctx.configure_cpu_shim:
+        ctx.print(
+            "./configure used the CPU stand-in: this build machine lacks "
+            f"{', '.join(ctx.configure_cpu_missing)}, which target_cpu "
+            f"{ctx.core.effective_target_cpu} needs, so its test programs were "
+            "built without them"
+        )
     ctx.print(f"Completed {action} action")
     return 0
 

@@ -1034,6 +1034,15 @@ def _summary(out: Path, meta: dict[str, Any], size: int, config_path: Path) -> s
         features_text = "unknown"
     os_parts = (env.get("os_id"), env.get("os_version_id"))
     os_text = " ".join(p for p in os_parts if isinstance(p, str) and p) or "unknown"
+    stand_in: list[str] = []
+    if env.get("configure_cpu_shim") is True:
+        lacked = env.get("configure_cpu_missing")
+        names = (
+            " ".join(str(f) for f in lacked)
+            if isinstance(lacked, list) and lacked
+            else "features it did not record"
+        )
+        stand_in.append(f"  configure stand-in: used; the build machine lacks {names}")
     command = (
         f"nginx-install install {shlex.quote(out.name)} --no-build "
         f"-c {shlex.quote(config_path.name)}"
@@ -1043,6 +1052,7 @@ def _summary(out: Path, meta: dict[str, Any], size: int, config_path: Path) -> s
             f"Wrote bundle {out} ({size / 1_000_000:.1f} MB)",
             f"  target_cpu: {target if isinstance(target, str) and target else 'unknown'}",
             f"  required CPU features: {features_text}",
+            *stand_in,
             f"  OS: {os_text}",
             "Install it on the server with:",
             f"  {command}",

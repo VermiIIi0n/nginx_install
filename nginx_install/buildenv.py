@@ -236,6 +236,7 @@ def _build_env(ctx: Context) -> dict[str, Any]:
         "target_cpu": ctx.cfg.core.effective_target_cpu,
         "required_cpu_features": required_cpu_features(ctx),
         "configure_cpu_shim": ctx.configure_cpu_shim,
+        "configure_cpu_missing": list(ctx.configure_cpu_missing),
     }
 
 

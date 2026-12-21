@@ -683,6 +683,9 @@ class Context:
         """Parallel jobs for `make` (the `--jobs` CLI option)."""
         self.configure_cpu_shim: bool = False
         """Whether ./configure ran with the foreign-CPU compiler stand-in."""
+        self.configure_cpu_missing: list[str] = []
+        """The target's CPU features this build machine lacks, which the
+        stand-in kept out of ./configure's test programs."""
         self.build_compiler: tuple[str, ...] | None = None
         """The compiler command the build ran: the absolute path the build
         user resolved, then any wrapper arguments (``ccache gcc``)."""

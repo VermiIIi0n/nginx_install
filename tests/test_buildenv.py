@@ -150,6 +150,7 @@ async def test_collect_build_env_shape(
             "target_cpu",
             "required_cpu_features",
             "configure_cpu_shim",
+            "configure_cpu_missing",
         }
         assert env["target_cpu"] == "native"
         assert env["package_version"] == nginx_install.__version__
@@ -1260,5 +1261,28 @@ async def test_a_failed_zlib_probe_fails_the_build(
         monkeypatch.setattr(cpu, "compiler_isa_features", fake)
         with pytest.raises(RuntimeError, match="probe failed"):
             buildenv.required_cpu_features(ctx)
+    finally:
+        await ctx.aclose()
+
+
+# --- final review M1: the stand-in's missing features are recorded ------------
+
+
+async def test_build_env_records_the_features_the_stand_in_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, [], "skylake-avx512")
+    try:
+        monkeypatch.setattr(buildenv, "read_os_release", lambda *a, **k: {"ID": "debian", "VERSION_ID": "13"})
+        monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
+        monkeypatch.setattr(buildenv, "_glibc_version", lambda: "glibc 2.41")
+        monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
+        monkeypatch.setattr(buildenv, "_compiler_version", lambda ctx, cc: "cc 14")
+        monkeypatch.setattr(buildenv, "required_cpu_features", lambda ctx: ["avx512f"])
+        ctx.configure_cpu_shim = True
+        ctx.configure_cpu_missing = ["avx512f", "avx512bw"]
+        env = buildenv.collect_build_env(ctx)
+        assert env["configure_cpu_shim"] is True
+        assert env["configure_cpu_missing"] == ["avx512f", "avx512bw"]
     finally:
         await ctx.aclose()
