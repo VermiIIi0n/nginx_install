@@ -79,8 +79,10 @@ class _Runner:
         # What the build user's environment reports.
         self.user_path = "/home/builder/bin:/usr/bin"
         self.compilers: dict[str, str] = {
-            n: f"/usr/bin/{n}" for n in ("cc", "gcc-14", "clang-19")
+            n: f"/usr/bin/{n}" for n in ("cc", "gcc-14", "clang-19", "ccache")
         }
+        self.compilers["/usr/bin/gcc-14"] = "/usr/bin/gcc-14"
+        self.cc_env = ""  # CC in the build user's environment
         self.verify_lines: list[str] | None = None  # None: names hit the stand-ins
         self.verify_rc = 0
         self.fail_configure = False
@@ -96,7 +98,7 @@ class _Runner:
         kind = _kind(argv)
         if kind == "resolve":
             found = self.compilers.get(argv[-1])
-            out = f"{self.user_path}\n" + (f"{found}\n" if found else "")
+            out = f"{self.user_path}\n{self.cc_env}\n" + (f"{found}\n" if found else "")
             return _Res(0 if found else 1, out, argv)
         if kind == "verify":
             shim = argv[1].removeprefix("PATH=").split(":")[0]
@@ -200,12 +202,17 @@ def _isa(
     """Fake both probes; records (cc, flags), flags ["<host>"] for the host probe."""
     probes: list[tuple[str, list[str]]] = []
 
-    def fake_compiler(cc: str, flags: Sequence[str]) -> frozenset[str]:
-        probes.append((cc, list(flags)))
+    def name(cc: str | Sequence[str]) -> str:
+        return cc if isinstance(cc, str) else " ".join(cc)
+
+    def fake_compiler(
+        cc: str | Sequence[str], flags: Sequence[str], run: Any = None
+    ) -> frozenset[str]:
+        probes.append((name(cc), list(flags)))
         return frozenset(target)
 
-    def fake_host(cc: str = "cc") -> frozenset[str]:
-        probes.append((cc, ["<host>"]))
+    def fake_host(cc: str | Sequence[str] = "cc", run: Any = None) -> frozenset[str]:
+        probes.append((name(cc), ["<host>"]))
         return frozenset(host)
 
     monkeypatch.setattr(cpu, "compiler_isa_features", fake_compiler)
@@ -260,7 +267,7 @@ async def test_native_build_runs_plain_configure_and_jobs(
     assert runner.call("configure")[0] == ["./configure", *cfg.core.build_options]
     assert runner.call("make")[0] == ["make", "-j", "3"]
     assert ctx.configure_cpu_shim is False
-    assert ctx.build_compiler == "/usr/bin/cc"
+    assert ctx.build_compiler == ("/usr/bin/cc",)
     assert runner.shims == [] and list(systmp.iterdir()) == []
     # Both probes use the compiler the build user resolves; the target probe
     # sees the full --with-cc-opt, including the target -march.
@@ -486,17 +493,18 @@ async def test_foreign_build_shims_bare_with_cc(
 
 
 @pytest.mark.parametrize(
-    "with_cc, expected",
+    "with_cc, looked_up, probed",
     [
-        ("--with-cc=gcc-14", "gcc-14"),
-        ("--with-cc=/usr/bin/gcc-14", "cc"),
-        ("--with-cc=ccache gcc", "cc"),
-        ("--with-cc=", "cc"),
+        ("--with-cc=gcc-14", "gcc-14", "/usr/bin/gcc-14"),
+        ("--with-cc=/usr/bin/gcc-14", "/usr/bin/gcc-14", "/usr/bin/gcc-14"),
+        ("--with-cc=ccache gcc-14", "ccache", "/usr/bin/ccache gcc-14"),
+        ("--with-cc='ccache'  gcc-14 -m64", "ccache", "/usr/bin/ccache gcc-14 -m64"),
     ],
 )
-async def test_probe_uses_bare_with_cc_compiler(
+async def test_probes_use_the_selected_compiler(
     with_cc: str,
-    expected: str,
+    looked_up: str,
+    probed: str,
     make_ctx: MakeCtx,
     runner: _Runner,
     monkeypatch: pytest.MonkeyPatch,
@@ -506,14 +514,80 @@ async def test_probe_uses_bare_with_cc_compiler(
     cfg.core.configure_opts.append(with_cc)
     _write_tree(ctx)
     await cfg.core.build(ctx)
-    assert runner.call("resolve")[0][-1] == expected
-    resolved = f"/usr/bin/{expected}"
-    assert probes[0][0] == resolved  # target probe
-    assert probes[1] == (resolved, ["<host>"])  # host probe
+    assert runner.call("resolve")[0][-1] == looked_up
+    assert probes[0][0] == probed  # target probe
+    assert probes[1] == (probed, ["<host>"])  # host probe
+    assert " ".join(ctx.build_compiler or ()) == probed
     assert runner.call("configure")[0][0] == "./configure"
 
 
-@pytest.mark.parametrize("path", ["/usr/bin/gcc-14", "toolchain/gcc"])
+async def test_probes_use_cc_from_the_build_users_environment(
+    make_ctx: MakeCtx, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # nginx's ./configure runs ${CC:-cc}: the environment the build user's
+    # commands get is the one the lookup sees.
+    probes = _isa(monkeypatch, {"sse2"}, {"sse2"})
+    runner.cc_env = "clang-19"
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    await cfg.core.build(ctx)
+    assert [c[-1] for c in runner.calls if _kind(c) == "resolve"] == ["cc", "clang-19"]
+    assert [cc for cc, _ in probes] == ["/usr/bin/clang-19"] * 2
+
+
+@pytest.mark.parametrize(
+    "with_cc, match",
+    [
+        ("--with-cc=", "names no compiler"),
+        ("--with-cc=toolchain/gcc", "relative path"),
+        ("--with-cc=$HOME/bin/gcc", "cannot be probed reliably"),
+        ("--with-cc=gcc `id`", "cannot be probed reliably"),
+        ("--with-cc='gcc", "cannot be parsed"),
+    ],
+)
+async def test_compiler_forms_that_cannot_be_probed_are_refused(
+    with_cc: str,
+    match: str,
+    make_ctx: MakeCtx,
+    runner: _Runner,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probes = _isa(monkeypatch, {"sse2"}, {"sse2"})
+    cfg, ctx = make_ctx()
+    cfg.core.configure_opts.append(with_cc)
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match=match) as exc:
+        await cfg.core.build(ctx)
+    assert "--with-cc" in str(exc.value)
+    assert runner.kinds() == [] and probes == []
+
+
+@pytest.mark.parametrize("cc_env", ["toolchain/cc", "cc $(id)"])
+async def test_cc_from_the_environment_that_cannot_be_probed_is_refused(
+    cc_env: str, make_ctx: MakeCtx, runner: _Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    probes = _isa(monkeypatch, {"sse2"}, {"sse2"})
+    runner.cc_env = cc_env
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    with pytest.raises(RuntimeError, match="CC"):
+        await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve"] and probes == []
+
+
+async def test_foreign_build_with_a_wrapper_compiler_is_refused(
+    make_ctx: MakeCtx, runner: _Runner, systmp: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isa(monkeypatch, {"avx2", "sse2"}, {"sse2"})
+    cfg, ctx = make_ctx()
+    _write_tree(ctx)
+    cfg.core.configure_opts.append("--with-cc=ccache gcc-14")
+    with pytest.raises(RuntimeError, match="wrapper"):
+        await cfg.core.build(ctx)
+    assert runner.kinds() == ["resolve"] and list(systmp.iterdir()) == []
+
+
+@pytest.mark.parametrize("path", ["/usr/bin/gcc-14"])
 async def test_foreign_build_with_path_with_cc_is_refused(
     path: str,
     make_ctx: MakeCtx,

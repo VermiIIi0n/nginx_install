@@ -676,8 +676,9 @@ class Context:
         """Parallel jobs for `make` (the `--jobs` CLI option)."""
         self.configure_cpu_shim: bool = False
         """Whether ./configure ran with the foreign-CPU compiler stand-in."""
-        self.build_compiler: str | None = None
-        """Absolute path of the compiler the build user resolved for the build."""
+        self.build_compiler: tuple[str, ...] | None = None
+        """The compiler command the build ran: the absolute path the build
+        user resolved, then any wrapper arguments (``ccache gcc``)."""
 
         self._secrets_lock = threading.Lock()
         self._secrets: set[str] = set()
@@ -1040,6 +1041,26 @@ class Context:
             redact_secrets=all_secrets,
             redact_accounts=accounts,
         )
+
+    def probe_compiler(self, argv: Sequence[str]) -> str:
+        """Run a read-only compiler probe the way the build runs the compiler:
+        as the build user (sudo -u, or a dropped identity when root), in the
+        nginx source tree, with the environment run_cmd gives the build.
+
+        Returns its standard output; raises RuntimeError if it fails. Blocks:
+        call it from a worker thread (run_in_thread) in async code.
+        """
+        rs = self.sync_run_cmd(
+            list(argv), cwd=self.nginx_src_dir, user=self.build_user, mirror_output=False
+        )
+        if not rs.ok:
+            error = redact_text(
+                rs.get_error_str().strip(), self.get_registered_secrets(), self.account_ids
+            )
+            raise RuntimeError(
+                f"Compiler probe {shlex.join(rs.cmds)} failed ({rs.returncode}): {error}"
+            )
+        return rs.get_output_str()
 
     async def extract_tar(self, archive_path: Path, dest_dir: Path) -> Path:
         """Safely extract a tar archive under the selected build user account."""

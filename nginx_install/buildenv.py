@@ -7,6 +7,7 @@ import platform
 import re
 import shlex
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -88,8 +89,14 @@ def _dpkg_arch() -> str | None:
     return _run_first_line(["dpkg", "--print-architecture"])
 
 
-def _compiler_version(cc: str) -> str | None:
-    return _run_first_line([cc, "--version"])
+def _compiler_version(ctx: Context, cc: Sequence[str]) -> str | None:
+    """The first line of the compiler's --version, run as the build user."""
+    try:
+        out = ctx.probe_compiler([*cc, "--version"])
+    except (OSError, RuntimeError):
+        return None
+    lines = out.strip().splitlines()
+    return lines[0].strip() if lines else None
 
 
 def _glibc_version() -> str | None:
@@ -108,20 +115,29 @@ def _option_value(opts: list[str], flag: str) -> str | None:
     return value
 
 
+def _build_compiler(ctx: Context) -> tuple[str, ...]:
+    return ctx.build_compiler or ("cc",)
+
+
 def required_cpu_features(ctx: Context) -> list[str]:
-    """ISA extensions the compiled code may use without a runtime check."""
+    """ISA extensions the compiled code may use without a runtime check.
+
+    Every probe runs as the build user (Context.probe_compiler), with the
+    compiler the build ran.
+    """
     core = ctx.cfg.core
     opts = core.build_options
-    cc = ctx.build_compiler or "cc"
+    cc = _build_compiler(ctx)
+    run = ctx.probe_compiler
     features: set[str] = set()
 
     cc_opt = _option_value(opts, "--with-cc-opt=")
     if cc_opt:
-        features |= cpu.compiler_isa_features(cc, shlex.split(cc_opt))
+        features |= cpu.compiler_isa_features(cc, cpu.split_options(cc_opt), run)
 
     openssl_opt = _option_value(opts, "--with-openssl-opt=")
     if openssl_opt:
-        features |= cpu.compiler_isa_features(cc, shlex.split(openssl_opt))
+        features |= cpu.compiler_isa_features(cc, cpu.split_options(openssl_opt), run)
 
     zlib_rel = _option_value(opts, "--with-zlib=")
     if zlib_rel:
@@ -133,7 +149,7 @@ def required_cpu_features(ctx: Context) -> list[str]:
             # Cloudflare zlib checks CPUID before using PCLMUL, so its forced
             # -mpclmul does not make the binary require the instruction. The
             # other forced flags (SSE4.2, SSSE3) are used unchecked.
-            features |= cpu.compiler_isa_features(cc, flags) - {"pclmulqdq"}
+            features |= cpu.compiler_isa_features(cc, flags, run) - {"pclmulqdq"}
 
     return sorted(features)
 
@@ -148,7 +164,7 @@ def collect_build_env(ctx: Context) -> dict[str, Any]:
         "dpkg_arch": _dpkg_arch(),
         "machine": platform.machine(),
         "glibc_version": _glibc_version(),
-        "compiler": _compiler_version(ctx.build_compiler or "cc"),
+        "compiler": _compiler_version(ctx, _build_compiler(ctx)),
         "target_cpu": ctx.cfg.core.effective_target_cpu,
         "required_cpu_features": required_cpu_features(ctx),
         "configure_cpu_shim": ctx.configure_cpu_shim,

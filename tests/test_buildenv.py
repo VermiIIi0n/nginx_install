@@ -28,7 +28,7 @@ _MARCH = {
 }
 
 
-def _fake_features(cc: str, flags: Sequence[str]) -> frozenset[str]:
+def _fake_features(cc: Any, flags: Sequence[str], run: Any = None) -> frozenset[str]:
     out: set[str] = set()
     for f in flags:
         out |= _MARCH.get(f, set())
@@ -87,11 +87,12 @@ async def test_build_compiler_is_used_for_features_and_version(
 ) -> None:
     ctx = _ctx(tmp_path, [], "x86-64")
     try:
-        ctx.build_compiler = "/opt/x/bin/gcc"
+        ctx.build_compiler = ("/opt/x/bin/gcc",)
         seen: list[str] = []
 
-        def fake_features(cc: str, flags: Sequence[str]) -> frozenset[str]:
-            seen.append(cc)
+        def fake_features(cc: Any, flags: Sequence[str], run: Any = None) -> frozenset[str]:
+            seen.append(" ".join(cc))
+            assert run == ctx.probe_compiler
             return frozenset()
 
         monkeypatch.setattr(cpu, "compiler_isa_features", fake_features)
@@ -100,7 +101,7 @@ async def test_build_compiler_is_used_for_features_and_version(
 
         versions: list[str] = []
         monkeypatch.setattr(
-            buildenv, "_compiler_version", lambda cc: versions.append(cc) or "v"
+            buildenv, "_compiler_version", lambda ctx, cc: versions.append(" ".join(cc)) or "v"
         )
         monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
         monkeypatch.setattr(buildenv, "read_os_release", lambda *a, **k: {})
@@ -127,7 +128,7 @@ async def test_collect_build_env_shape(
         )
         monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
         monkeypatch.setattr(
-            buildenv, "_compiler_version", lambda cc: "cc (Debian 14.2.0-19) 14.2.0"
+            buildenv, "_compiler_version", lambda ctx, cc: "cc (Debian 14.2.0-19) 14.2.0"
         )
         env: dict[str, Any] = buildenv.collect_build_env(ctx)
         assert set(env) == {
@@ -183,7 +184,7 @@ async def test_quoted_machine_flags_are_probed(
     try:
         seen: list[list[str]] = []
 
-        def fake(cc: str, flags: Sequence[str]) -> frozenset[str]:
+        def fake(cc: Any, flags: Sequence[str], run: Any = None) -> frozenset[str]:
             seen.append(list(flags))
             return _fake_features(cc, flags)
 
@@ -205,7 +206,7 @@ async def test_zlib_probed_for_compiler_default_without_machine_flags(
         (zdir / "Makefile").write_text(f"CFLAGS={cflags}\n")
         calls: list[list[str]] = []
 
-        def fake(cc: str, flags: Sequence[str]) -> frozenset[str]:
+        def fake(cc: Any, flags: Sequence[str], run: Any = None) -> frozenset[str]:
             calls.append(list(flags))
             return frozenset({"sse4_2"}) if not flags else frozenset()
 

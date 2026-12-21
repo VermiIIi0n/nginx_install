@@ -60,9 +60,9 @@ def test_target_cpu_conflicts_with_march_elsewhere(where: dict) -> None:
 @pytest.mark.parametrize("opt", ["--with-cc-opt=-march=", "--with-zlib-opt=-march=",
                                  "--with-openssl-opt=-march="])
 def test_empty_march_token_conflicts(opt: str) -> None:
-    with pytest.raises(ValidationError, match="target_cpu"):
+    with pytest.raises(ValidationError, match="empty -march="):
         NginxInstaller(target_cpu="ivybridge", configure_opts=[opt])
-    with pytest.raises(ValidationError, match="target_cpu"):
+    with pytest.raises(ValidationError, match="empty -march="):
         NginxInstaller(target_cpu="ivybridge", cc_opts=["-march="])
 
 
@@ -151,3 +151,64 @@ def test_two_explicit_targets_are_a_fingerprint_mismatch() -> None:
     cfg.core.target_cpu = "x86-64-v2"
     with pytest.raises(WorkspaceError, match="target_cpu"):
         cli._check_build_compatibility({"config_fingerprint": old}, cfg)
+
+
+# --- final review I4: one tokenizer, one effective target --------------------
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        {"cc_opts": ["-O2 -march="]},
+        {"configure_opts": ["--with-cc-opt=-march= -O2"]},
+        {"configure_opts": ["--with-zlib-opt=-march="]},
+        {"configure_opts": ["--with-openssl-opt=-march="]},
+        {"cc_opts": ["-march=''"]},
+        {"cc_opts": ['"-march="']},
+    ],
+)
+def test_empty_march_is_refused_without_target_cpu(where: dict) -> None:
+    with pytest.raises(ValidationError, match="empty -march="):
+        NginxInstaller(**where)
+
+
+@pytest.mark.parametrize(
+    "opt", ['-march="native"', "'-march=native'", "-march='nat'ive"]
+)
+def test_quoted_native_is_native(opt: str) -> None:
+    core = NginxInstaller(cc_opts=["-O2", opt])
+    assert core.effective_target_cpu == "native"
+    cfg = Config()
+    cfg.installers = []
+    cfg.core = core
+    from nginx_install.container import ContainerConfigError, check_container_config
+
+    with pytest.raises(ContainerConfigError, match="target_cpu"):
+        check_container_config(cfg)
+
+
+def test_quoted_march_is_one_target_everywhere() -> None:
+    core = NginxInstaller(cc_opts=["-O2 '-march=x86-64-v3' -flto"])
+    assert core.effective_target_cpu == "x86-64-v3"
+    # No second -march is added, and the LTO link gets the same target.
+    cc = core.build_options
+    [cc_opt] = [o for o in cc if o.startswith("--with-cc-opt=")]
+    assert "-march=native" not in cc_opt
+    assert _ld(core).count("-march=x86-64-v3") == 1
+
+
+def test_native_anywhere_is_refused_for_a_container_build() -> None:
+    from nginx_install.container import ContainerConfigError, check_container_config
+
+    cfg = Config()
+    cfg.installers = []
+    cfg.core = NginxInstaller(
+        cc_opts=["-march=x86-64-v2"], configure_opts=["--with-zlib-opt='-march=native'"]
+    )
+    with pytest.raises(ContainerConfigError, match="native"):
+        check_container_config(cfg)
+
+
+def test_unbalanced_quotes_in_compiler_options_are_refused() -> None:
+    with pytest.raises(ValidationError, match="cannot be parsed"):
+        NginxInstaller(cc_opts=["-DX='a"])

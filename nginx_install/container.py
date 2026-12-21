@@ -84,6 +84,13 @@ def check_container_config(config: Config) -> None:
             "x86-64-v2): 'native' would tune the binary for the build machine, "
             "not the deployment host."
         )
+    for where, word in config.core.march_words():
+        if word.partition("=")[2] == "native":
+            raise ContainerConfigError(
+                f"A container build cannot use {word.partition('=')[0]}=native "
+                f"(in {where}): it would tune that code for the build machine, "
+                "not the deployment host; remove it and set target_cpu."
+            )
     for inst in config.installers:
         if not inst.enabled:
             continue

@@ -7,9 +7,14 @@ import re
 import shlex
 import shutil
 import subprocess
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+
+# Runs a read-only compiler probe and returns its standard output; raises
+# RuntimeError if it fails. The build passes Context.probe_compiler, which
+# runs it as the build user, the way the build runs the compiler.
+ProbeRunner = Callable[[Sequence[str]], str]
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,16 @@ _BY_MACRO = {e.macro: e.flag for e in ISA_EXTENSIONS}
 _DEFINE = re.compile(r"^\s*#\s*define\s+(\w+)", re.MULTILINE)
 
 
+def split_options(opt: str) -> list[str]:
+    """The words of one compiler option string, as the shell that runs the
+    compiler splits them (nginx's configure and make both run it through sh).
+
+    The one tokenizer for validation, option generation and the probes.
+    Raises ValueError for text the shell cannot split (an unbalanced quote).
+    """
+    return shlex.split(opt)
+
+
 def machine_flags(tokens: Iterable[str]) -> list[str]:
     return [t for t in tokens if t.startswith("-m")]
 
@@ -71,20 +86,35 @@ def isa_features_from_macros(text: str) -> frozenset[str]:
     )
 
 
-def compiler_isa_features(cc: str, flags: Sequence[str]) -> frozenset[str]:
-    cmd = [cc, *machine_flags(flags), "-dM", "-E", "-x", "c", os.devnull]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_probe(argv: Sequence[str]) -> str:
+    """Run a probe as this process; for direct use. The build runs its
+    probes through Context.probe_compiler instead."""
+    proc = subprocess.run(list(argv), capture_output=True, text=True)
     if proc.returncode != 0:
         raise RuntimeError(
-            f"{' '.join(cmd)} failed ({proc.returncode}): {proc.stderr.strip()}"
+            f"{shlex.join(argv)} failed ({proc.returncode}): {proc.stderr.strip()}"
         )
-    return isa_features_from_macros(proc.stdout)
+    return proc.stdout
 
 
-def host_isa_features(cc: str = "cc") -> frozenset[str]:
+def compiler_argv(cc: str | Sequence[str]) -> list[str]:
+    """The compiler command: one executable, or a wrapper and its arguments."""
+    return [cc] if isinstance(cc, str) else list(cc)
+
+
+def compiler_isa_features(
+    cc: str | Sequence[str], flags: Sequence[str], run: ProbeRunner | None = None
+) -> frozenset[str]:
+    cmd = [*compiler_argv(cc), *machine_flags(flags), "-dM", "-E", "-x", "c", os.devnull]
+    return isa_features_from_macros((run or run_probe)(cmd))
+
+
+def host_isa_features(
+    cc: str | Sequence[str] = "cc", run: ProbeRunner | None = None
+) -> frozenset[str]:
     # -march=native uses CPUID, so it is right under Rosetta where
     # /proc/cpuinfo shows the ARM host.
-    return compiler_isa_features(cc, ["-march=native"])
+    return compiler_isa_features(cc, ["-march=native"], run)
 
 
 def cpuinfo_flags(path: Path = Path("/proc/cpuinfo")) -> frozenset[str]:

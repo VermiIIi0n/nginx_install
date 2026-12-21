@@ -4,10 +4,11 @@ from html.parser import HTMLParser
 import os
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Iterable, Literal
 
 import httpx
@@ -36,13 +37,24 @@ _POSIX_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_.-]*[$]?$")
 _LEGACY_IGNORE_QUALIFIERS_RE = re.compile(r"(?<!\S)-Wno-ignore-qualifiers(?!\S)")
 _TARGET_CPU_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 _MARCH_CHECKED_OPTS = ("--with-cc-opt=", "--with-zlib-opt=", "--with-openssl-opt=")
+_OPT_PREFIXES = (*_MARCH_CHECKED_OPTS, "--with-ld-opt=")
+
+
+def _tokens(opt: str) -> list[str]:
+    """opt's words (cpu.split_options); text the shell cannot split, which
+    validation refuses, is split on whitespace so that nothing here raises."""
+    try:
+        return cpu.split_options(opt)
+    except ValueError:
+        return opt.split()
 
 
 def march_from_opts(opts: Iterable[str]) -> str | None:
-    """Return the value of the last ``-march=`` token found in ``opts``."""
+    """Return the value of the last ``-march=`` word in ``opts``, split as the
+    shell splits them (so ``-march="native"`` is ``native``)."""
     found: str | None = None
     for opt in opts:
-        for token in opt.split():
+        for token in _tokens(opt):
             if token.startswith("-march="):
                 found = token.removeprefix("-march=")
     return found
@@ -68,13 +80,53 @@ _HEADER_DEFINE_RE = re.compile(
 )
 _AUTOCONF_ERR_TAIL = 40
 _BARE_COMPILER_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
-# Prints the PATH, then the absolute path of compiler "$1", as the build user.
-_RESOLVE_CC_SCRIPT = 'printf "%s\\n" "$PATH"; command -v "$1"'
+# A compiler word the shells that run the compiler (configure's eval, make's
+# sh) pass through unchanged: no expansion, quoting or globbing.
+_PLAIN_COMPILER_WORD_RE = re.compile(r"^[A-Za-z0-9_.+/=:,@%-]+$")
+# Prints the PATH, then CC, then the absolute path of compiler "$1", as the
+# build user: the environment ./configure gets, which runs ${CC:-cc}.
+_RESOLVE_CC_SCRIPT = 'printf "%s\\n" "$PATH" "${CC-}"; command -v "$1"'
 # Prints where each name resolves; fails if one is missing or not executable.
 _VERIFY_SHIM_SCRIPT = (
     'for c; do p=$(command -v "$c") || exit 1; echo "$p"; '
     'test -x "$p" || exit 1; done'
 )
+
+
+@dataclass(frozen=True)
+class _CompilerChoice:
+    """The compiler command ./configure runs, as the build user resolved it."""
+
+    words: tuple[str, ...]  # as configure runs them; the first unresolved
+    source: str  # what selected it, for messages: "--with-cc=...", "CC=..."
+    path: str  # the absolute path the first word resolves to
+    user_path: str  # the build user's PATH
+
+    @property
+    def command(self) -> tuple[str, ...]:
+        """What the probes run: the resolved path, then any wrapper arguments."""
+        return (self.path, *self.words[1:])
+
+
+def _check_compiler_words(words: list[str], source: str) -> list[str]:
+    """words, if they name a compiler the probes can run as configure does."""
+    if not words:
+        raise RuntimeError(f"{source} names no compiler")
+    for word in words:
+        if not _PLAIN_COMPILER_WORD_RE.match(word):
+            raise RuntimeError(
+                f"{source} cannot be probed reliably: the shells that run the "
+                "compiler would expand or re-split it; name the compiler (and "
+                "any wrapper) with plain words"
+            )
+    first = words[0]
+    if "/" in first and not first.startswith("/"):
+        raise RuntimeError(
+            f"{source} names the compiler by a relative path, which depends on "
+            "the working directory; use a name on the build user's PATH or an "
+            "absolute path"
+        )
+    return words
 
 
 def find_auto_config_header(nginx_src_dir: Path, flavor: str) -> Path:
@@ -423,6 +475,45 @@ class NginxInstaller(BuiltinInstaller):
             raise ValueError(f"Invalid target_cpu {v!r}")
         return v
 
+    def _compiler_option_texts(self) -> list[tuple[str, str]]:
+        """(where, text) of each compiler or linker option string the build
+        passes on: cc_opts, ld_opts and the --with-*-opt configure options."""
+        found = [("cc_opts", o) for o in self.cc_opts]
+        found += [("ld_opts", o) for o in self.ld_opts]
+        for opt in self.configure_opts:
+            for prefix in _OPT_PREFIXES:
+                if opt.startswith(prefix):
+                    found.append((prefix.removesuffix("="), opt.removeprefix(prefix)))
+        return found
+
+    def march_words(self) -> list[tuple[str, str]]:
+        """(where, word) of each -march= or -mcpu= word in the compiler and
+        linker options, split as the shell splits them."""
+        return [
+            (where, word)
+            for where, text in self._compiler_option_texts()
+            for word in _tokens(text)
+            if word.startswith(("-march=", "-mcpu="))
+        ]
+
+    @model_validator(mode="after")
+    def check_compiler_options(self) -> NginxInstaller:
+        """Compiler options must split as the shell splits them, and name a
+        target in each -march= (an empty one is no target)."""
+        for where, text in self._compiler_option_texts():
+            try:
+                cpu.split_options(text)
+            except ValueError:
+                raise ValueError(
+                    f"an option in {where} cannot be parsed (an unbalanced quote?); "
+                    "fix its quoting"
+                ) from None
+        for where, word in self.march_words():
+            flag, _, value = word.partition("=")
+            if not value:
+                raise ValueError(f"empty {flag}= in {where}; give a target or remove it")
+        return self
+
     @model_validator(mode="after")
     def check_target_cpu_conflicts(self) -> NginxInstaller:
         if self.target_cpu is None:
@@ -554,8 +645,8 @@ class NginxInstaller(BuiltinInstaller):
         if march_from_opts(cc_parts) is None:
             cc_parts.append(f"-march={self.effective_target_cpu}")
 
-        cc_tokens = [t for p in cc_parts for t in p.split()]
-        ld_tokens = [t for p in ld_parts for t in p.split()]
+        cc_tokens = [t for p in cc_parts for t in _tokens(p)]
+        ld_tokens = [t for p in ld_parts for t in _tokens(p)]
         if any(t.startswith("-flto") for t in cc_tokens + ld_tokens):
             if not any(t.startswith("-march=") for t in ld_tokens):
                 ld_parts.append(f"-march={self.effective_target_cpu}")
@@ -816,19 +907,19 @@ class NginxInstaller(BuiltinInstaller):
         try:
             if not ctx.dry_run:
                 # Resolve the compiler as the build user sees it (the same
-                # environment make gets), so the probes and the stand-ins use
-                # the executable the build will run.
-                cc_name = self._bare_with_cc(opts) or "cc"
-                user_path, cc_path = await self._resolve_build_compiler(
-                    ctx, cc_name
+                # environment configure and make get), so the probes and the
+                # stand-ins use the command the build will run.
+                selected = await self._select_build_compiler(ctx, opts)
+                ctx.build_compiler = selected.command
+                missing = await self._missing_target_features(
+                    ctx, opts, selected.command
                 )
-                ctx.build_compiler = cc_path
-                missing = await self._missing_target_features(ctx, opts, cc_path)
                 if missing:
-                    self._check_shim_compiler(
-                        opts, missing, user_path, cc_name, cc_path
+                    self._check_shim_compiler(selected, missing)
+                    shim_dir, shimmed = self._make_cpu_shim(
+                        selected, missing, selected.user_path
                     )
-                    shim_dir, shimmed = self._make_cpu_shim(opts, missing, user_path)
+                    user_path = selected.user_path
                     await self._verify_cpu_shim(ctx, shim_dir, shimmed, user_path)
                     # An argv prefix, not env=: commands may run through
                     # `sudo -u`, which resets the environment. make keeps the
@@ -881,20 +972,29 @@ class NginxInstaller(BuiltinInstaller):
         ctx.progress.update(task, advance=1)
 
     @staticmethod
-    def _bare_with_cc(opts: Iterable[str]) -> str | None:
-        """The compiler a bare ``--with-cc=NAME`` selects; None for none or a path."""
-        name: str | None = None
+    def _with_cc_words(opts: Iterable[str]) -> tuple[list[str], str] | None:
+        """The words of the last ``--with-cc=`` (the one configure uses), and
+        that option; None without one. Refuses a form that cannot be probed
+        reliably."""
+        found: str | None = None
         for opt in opts:
             if opt.startswith("--with-cc="):
-                name = opt.removeprefix("--with-cc=")
-        if name and _BARE_COMPILER_RE.match(name) and name not in (".", ".."):
-            return name
-        return None
+                found = opt
+        if found is None:
+            return None
+        try:
+            words = cpu.split_options(found.removeprefix("--with-cc="))
+        except ValueError:
+            raise RuntimeError(
+                f"{found} cannot be parsed (an unbalanced quote?)"
+            ) from None
+        return _check_compiler_words(words, found), found
 
-    async def _resolve_build_compiler(
+    async def _lookup_compiler(
         self, ctx: Context, name: str
-    ) -> tuple[str, str]:
-        """The build user's PATH and the absolute path ``name`` resolves to there."""
+    ) -> tuple[str, str, str | None]:
+        """The build user's PATH and CC, and the absolute path ``name``
+        resolves to there (None if it does not)."""
         rs = await ctx.run_cmd(
             ["sh", "-c", _RESOLVE_CC_SCRIPT, "sh", name],
             cwd=ctx.nginx_src_dir,
@@ -903,35 +1003,58 @@ class NginxInstaller(BuiltinInstaller):
         )
         lines = rs.get_output_str().splitlines()
         user_path = lines[0] if lines else ""
-        found = lines[1].strip() if rs.ok and len(lines) > 1 else ""
-        if not found.startswith("/"):
+        cc_env = lines[1] if len(lines) > 1 else ""
+        found = lines[2].strip() if rs.ok and len(lines) > 2 else ""
+        return user_path, cc_env, found if found.startswith("/") else None
+
+    async def _select_build_compiler(
+        self, ctx: Context, opts: list[str]
+    ) -> _CompilerChoice:
+        """The compiler command ./configure will run, as the build user sees it.
+
+        configure runs the last ``--with-cc=``, else ``${CC:-cc}`` from the
+        build user's environment (the one run_cmd gives the build). The
+        command's first word is resolved to an absolute path there; the
+        probes run that path with the rest of the words (a wrapper such as
+        ``ccache gcc``). A form that cannot be probed reliably is refused.
+        """
+        with_cc = self._with_cc_words(opts)
+        words, source = with_cc if with_cc is not None else (["cc"], "the default cc")
+        user_path, cc_env, found = await self._lookup_compiler(ctx, words[0])
+        if with_cc is None:
+            if cc_env:
+                # configure splits $CC as the shell splits an unquoted word.
+                words = _check_compiler_words(cc_env.split(), f"CC={cc_env}")
+                source = f"CC={cc_env}"
+                if words[0] != "cc":
+                    user_path, _, found = await self._lookup_compiler(ctx, words[0])
+        if found is None:
             raise RuntimeError(
-                f"C compiler {name!r} not found on the PATH of build user "
-                f"{ctx.build_user} ({user_path or 'empty'})"
+                f"C compiler {words[0]!r} not found on the PATH of build user "
+                f"{ctx.build_user} ({user_path or 'empty'}); selected by {source}"
             )
-        return user_path, found
+        return _CompilerChoice(
+            words=tuple(words), source=source, path=found, user_path=user_path
+        )
 
     async def _missing_target_features(
-        self, ctx: Context, opts: list[str], cc: str
+        self, ctx: Context, opts: list[str], cc: Sequence[str]
     ) -> list[str]:
-        """Instruction-set extensions the compile flags enable but this CPU lacks."""
+        """Instruction-set extensions the compile flags enable but this CPU lacks.
+
+        Both probes run as the build user (Context.probe_compiler)."""
         cc_opt = ""
         for opt in opts:
             if opt.startswith("--with-cc-opt="):
                 cc_opt = opt.removeprefix("--with-cc-opt=")
-        flags = shlex.split(cc_opt)
-        target = await ctx.run_in_thread(cpu.compiler_isa_features, cc, flags)
-        host = await ctx.run_in_thread(cpu.host_isa_features, cc)
+        flags = cpu.split_options(cc_opt)
+        target = await ctx.run_in_thread(
+            cpu.compiler_isa_features, cc, flags, ctx.probe_compiler
+        )
+        host = await ctx.run_in_thread(cpu.host_isa_features, cc, ctx.probe_compiler)
         return sorted(target - host)
 
-    def _check_shim_compiler(
-        self,
-        opts: list[str],
-        missing: list[str],
-        user_path: str,
-        cc_name: str,
-        cc_path: str,
-    ) -> None:
+    def _check_shim_compiler(self, selected: _CompilerChoice, missing: list[str]) -> None:
         """Refuse a foreign build whose stand-in cannot apply or might exec
         another compiler.
 
@@ -944,13 +1067,19 @@ class NginxInstaller(BuiltinInstaller):
             f"machine lacks ({', '.join(missing)}), so ./configure must use a "
             "compiler stand-in"
         )
-        for opt in opts:
-            if opt.startswith("--with-cc=") and "/" in opt.removeprefix("--with-cc="):
-                raise RuntimeError(
-                    f"{why}, but {opt} names the compiler by path, which a "
-                    "stand-in on PATH cannot replace; use a compiler name found "
-                    "on PATH, or build on a machine with those instructions"
-                )
+        cc_name, cc_path, user_path = selected.words[0], selected.path, selected.user_path
+        if len(selected.words) > 1:
+            raise RuntimeError(
+                f"{why}, but {selected.source} is a wrapper command, which a "
+                "stand-in on PATH cannot replace; name the compiler alone, or "
+                "build on a machine with those instructions"
+            )
+        if "/" in cc_name:
+            raise RuntimeError(
+                f"{why}, but {selected.source} names the compiler by path, which a "
+                "stand-in on PATH cannot replace; use a compiler name found "
+                "on PATH, or build on a machine with those instructions"
+            )
         relative = [e for e in user_path.split(os.pathsep) if not e.startswith("/")]
         if relative:
             raise RuntimeError(
@@ -971,16 +1100,16 @@ class NginxInstaller(BuiltinInstaller):
             )
 
     def _make_cpu_shim(
-        self, opts: list[str], missing: list[str], search_path: str
+        self, selected: _CompilerChoice, missing: list[str], search_path: str
     ) -> tuple[Path, list[str]]:
         """Write the configure stand-ins to a new private directory.
 
         Returns the directory, which the caller removes, and the names written.
         """
         compilers = ["cc", "gcc"]
-        with_cc = self._bare_with_cc(opts)
-        if with_cc and with_cc not in compilers:
-            compilers.append(with_cc)
+        name = selected.words[0]
+        if _BARE_COMPILER_RE.match(name) and name not in (".", "..", *compilers):
+            compilers.append(name)
         # Owned by this process (root when the CLI runs as root) outside the
         # build tree; 0755 so the build user can run, but not change, the
         # stand-ins.
