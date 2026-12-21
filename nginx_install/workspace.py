@@ -231,6 +231,8 @@ def _read_marker_json(root: Path) -> dict[str, Any]:
         or data.get("owner") != "nginx_install"
         or data.get("format_version") != FORMAT_VERSION
         or not isinstance(data.get("generations"), list)
+        # Absent in a marker written before failed logs were recorded: none.
+        or not isinstance(data.get("failed_logs", []), list)
     ):
         raise WorkspaceError(f"Invalid workspace marker format at {marker}")
     return data
@@ -743,6 +745,28 @@ def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation |
     return Generation(root, cid)
 
 
+def _recorded_failed_log_dirs(root: Path, marker_data: dict[str, Any]) -> list[Path]:
+    """The recorded failed-logs/<id> entries that are real directories.
+
+    Every recorded id is validated first: an invalid one is a WorkspaceError.
+    Nothing is returned unless failed-logs itself is a real directory, and a
+    symlink or any other file under a recorded name is left out, so nothing
+    returned leads outside the workspace. Unrecorded entries are never looked at.
+    """
+    raw_ids = marker_data.get("failed_logs", [])
+    gen_ids = list(dict.fromkeys(_validate_gen_id(str(raw)) for raw in raw_ids))
+    base = root / FAILED_LOGS_DIR
+    st = _lstat_checked(base)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        return []
+    found: list[Path] = []
+    for gen_id in gen_ids:
+        st = _lstat_checked(base / gen_id)
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            found.append(base / gen_id)
+    return found
+
+
 def _lookup_managed_dir(path: Path, what: str) -> bool:
     """lstat a managed directory once and classify that one result.
 
@@ -824,6 +848,11 @@ class Workspace:
     def generation_ids(self) -> list[str]:
         return [str(g) for g in self._data.get("generations", [])]
 
+    @property
+    def failed_log_ids(self) -> list[str]:
+        """The generations whose logs preserve_failed_logs kept in failed-logs/."""
+        return [str(g) for g in self._data.get("failed_logs", [])]
+
     def _reload_marker_locked(self) -> None:
         self._data = _read_marker_json(self.root)
 
@@ -847,6 +876,12 @@ class Workspace:
                 if gen_dir.is_dir() and not gen_dir.is_symlink():
                     dirs.append(gen_dir)
             return dirs
+
+    def iter_recorded_failed_log_dirs(self) -> list[Path]:
+        """Return the recorded failed-logs/<id> directories (see _recorded_failed_log_dirs)."""
+        with self._marker_lock():
+            self._reload_marker_locked()
+            return _recorded_failed_log_dirs(self.root, self._data)
 
     @classmethod
     def open_without_creating(cls, root: Path) -> Workspace:
@@ -970,7 +1005,10 @@ class Workspace:
         """Move a failed generation's logs/ to <root>/failed-logs/<gen_id>/,
         before the generation is removed; return where they went, or None if
         it has no logs directory. Only the logs move: never sources or
-        build products. A symlinked failed-logs directory is refused."""
+        build products. A symlinked failed-logs directory is refused, and so
+        is an existing failed-logs/<gen_id> of any kind, which is left as it
+        is. The id is then recorded in the marker's "failed_logs": clean
+        removes, and a root build gives its build user, only recorded entries."""
         src = _safe_generation_path(self.root, gen_id) / "logs"
         try:
             st = os.lstat(src)
@@ -983,7 +1021,16 @@ class Workspace:
             raise WorkspaceError(f"Refusing to use symlinked directory: {base}")
         base.mkdir(mode=0o700, exist_ok=True)
         dest = base / _validate_gen_id(gen_id)
+        if os.path.lexists(dest):
+            raise WorkspaceError(f"Refusing to replace {dest}: it already exists")
         os.rename(src, dest)
+        with self._marker_lock():
+            self._reload_marker_locked()
+            kept = self.failed_log_ids
+            if gen_id not in kept:
+                kept.append(gen_id)
+            self._data["failed_logs"] = kept
+            self._save_marker_locked()
         return dest
 
     def remove_generation(self, gen_id: str) -> None:
@@ -1000,7 +1047,13 @@ class Workspace:
 
     @classmethod
     def clean(cls, root: Path, *, lock_token: WorkspaceLock | None = None) -> bool:
-        """Remove recorded generations and workspace marker without touching unowned files."""
+        """Remove recorded generations, recorded failed logs and the workspace
+        marker without touching unowned files.
+
+        Every recorded id is validated before anything is deleted. Of
+        failed-logs/, only the recorded entries that are real directories are
+        removed, and the directory itself only once that leaves it empty.
+        """
         resolved = root.resolve()
         if not resolved.exists():
             return False
@@ -1019,20 +1072,20 @@ class Workspace:
                 validated_dirs: list[Path] = []
                 for raw_id in data.get("generations", []):
                     validated_dirs.append(_safe_generation_path(resolved, str(raw_id)))
+                failed_log_dirs = _recorded_failed_log_dirs(resolved, data)
 
                 for gen_dir in validated_dirs:
                     if gen_dir.exists():
                         shutil.rmtree(gen_dir)
+                for kept in failed_log_dirs:
+                    shutil.rmtree(kept)
 
-                failed_logs = resolved / FAILED_LOGS_DIR
-                if failed_logs.is_dir() and not failed_logs.is_symlink():
-                    shutil.rmtree(failed_logs)
-
-                if gens_dir.exists() and gens_dir.is_dir() and not gens_dir.is_symlink():
-                    try:
-                        gens_dir.rmdir()
-                    except OSError:
-                        pass
+                for managed_dir in (gens_dir, resolved / FAILED_LOGS_DIR):
+                    if managed_dir.is_dir() and not managed_dir.is_symlink():
+                        try:
+                            managed_dir.rmdir()  # only if nothing else is left in it
+                        except OSError:
+                            pass
 
                 marker = resolved / WORKSPACE_MARKER
                 marker.unlink(missing_ok=True)

@@ -4738,6 +4738,228 @@ def test_preserve_failed_logs_refuses_a_symlinked_failed_logs_dir(tmp_path: Path
     assert ws.preserve_failed_logs(gen2.gen_id) is None  # no logs directory: nothing to keep
 
 
+# ---------------------------------------------------------------------------
+# Final review N1: clean and chown reach only the recorded failed-log directories
+# ---------------------------------------------------------------------------
+
+
+def _keep_failed_logs(ws: Workspace) -> str:
+    """Fail a generation as close() does: keep its logs, then remove it."""
+    gen = ws.create_generation({"state": "building"})
+    (gen.logs_dir / "build.log").write_text("failed\n", encoding="utf-8")
+    assert ws.preserve_failed_logs(gen.gen_id) == ws.root / "failed-logs" / gen.gen_id
+    ws.remove_generation(gen.gen_id)
+    return gen.gen_id
+
+
+def _marker_data(ws: Workspace) -> dict:
+    return json.loads(ws.marker_path.read_text(encoding="utf-8"))
+
+
+def _edit_marker(ws: Workspace, **changes: object) -> None:
+    data = _marker_data(ws)
+    data.update(changes)
+    ws.marker_path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_preserve_failed_logs_records_the_generation_in_the_marker(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    first = _keep_failed_logs(ws)
+    second = _keep_failed_logs(ws)
+
+    assert _marker_data(ws)["failed_logs"] == [first, second]
+    assert (ws.root / "failed-logs" / second / "build.log").read_text() == "failed\n"
+
+
+@pytest.mark.parametrize("existing", ["empty_directory", "directory", "file", "symlink"])
+def test_preserve_failed_logs_never_replaces_an_existing_entry(
+    tmp_path: Path, existing: str
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "building"})
+    (gen.logs_dir / "build.log").write_text("failed\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    entry = ws.root / "failed-logs" / gen.gen_id
+    entry.parent.mkdir()
+    if existing == "symlink":
+        entry.symlink_to(elsewhere)
+    elif existing == "file":
+        entry.write_text("operator's\n", encoding="utf-8")
+    else:
+        entry.mkdir()
+        if existing == "directory":
+            (entry / "notes.txt").write_text("operator's\n", encoding="utf-8")
+    before = os.lstat(entry)
+
+    with pytest.raises(WorkspaceError, match="already exists"):
+        ws.preserve_failed_logs(gen.gen_id)
+
+    after = os.lstat(entry)
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+    if existing == "directory":
+        assert [p.name for p in entry.iterdir()] == ["notes.txt"]
+    elif existing == "empty_directory":
+        assert list(entry.iterdir()) == []
+    assert list(elsewhere.iterdir()) == []
+    assert (gen.logs_dir / "build.log").read_text() == "failed\n"
+    assert _marker_data(ws).get("failed_logs", []) == []
+
+
+def test_clean_removes_only_the_recorded_failed_logs(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen_id = _keep_failed_logs(ws)
+    failed_logs = ws.root / "failed-logs"
+    (failed_logs / "notes.txt").write_text("operator's\n", encoding="utf-8")
+    (failed_logs / "older").mkdir()
+    (failed_logs / "older" / "build.log").write_text("kept by hand\n", encoding="utf-8")
+
+    assert Workspace.clean(ws.root) is True
+
+    assert not (failed_logs / gen_id).exists()
+    assert (failed_logs / "notes.txt").read_text(encoding="utf-8") == "operator's\n"
+    assert (failed_logs / "older" / "build.log").read_text(encoding="utf-8") == "kept by hand\n"
+    assert [p.name for p in ws.root.iterdir()] == ["failed-logs"]
+
+
+def test_clean_leaves_a_failed_logs_directory_it_never_recorded(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    made = ws.root / "failed-logs"
+    (made / "by-hand").mkdir(parents=True)
+    (made / "by-hand" / "build.log").write_text("mine\n", encoding="utf-8")
+    (made / "notes.txt").write_text("mine too\n", encoding="utf-8")
+
+    assert Workspace.clean(ws.root) is True
+
+    assert not gen.root.exists()
+    assert (made / "by-hand" / "build.log").read_text(encoding="utf-8") == "mine\n"
+    assert (made / "notes.txt").read_text(encoding="utf-8") == "mine too\n"
+
+
+def test_clean_removes_failed_logs_when_it_held_only_recorded_entries(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    first = _keep_failed_logs(ws)
+    second = _keep_failed_logs(ws)
+    _edit_marker(ws, failed_logs=[first, second, first])  # a hand-edited repeat
+
+    assert Workspace.clean(ws.root) is True
+    assert not ws.root.exists()
+
+
+def test_clean_accepts_a_marker_written_before_failed_logs_were_recorded(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    ws.marker_path.write_text(
+        json.dumps(
+            {
+                "owner": "nginx_install",
+                "format_version": 1,
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "current": gen.gen_id,
+                "generations": [gen.gen_id],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert Workspace.clean(ws.root) is True
+    assert not ws.root.exists()
+
+
+def test_a_marker_whose_failed_logs_is_not_a_list_is_invalid(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    _edit_marker(ws, failed_logs="gen-x")
+
+    with pytest.raises(WorkspaceError, match="Invalid workspace marker format"):
+        Workspace.open_without_creating(ws.root)
+    with pytest.raises(WorkspaceError, match="not a managed nginx_install workspace"):
+        Workspace.clean(ws.root)
+    assert ws.marker_path.is_file()
+
+
+def test_clean_refuses_an_invalid_recorded_failed_log_id_before_deleting_anything(
+    tmp_path: Path,
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    kept = _keep_failed_logs(ws)
+    victim = ws.root / "x"  # failed-logs/../x
+    victim.mkdir()
+    (victim / "data.txt").write_text("keep\n", encoding="utf-8")
+    _edit_marker(ws, failed_logs=[kept, "../x"])
+
+    with pytest.raises(WorkspaceError, match="Invalid generation identifier"):
+        Workspace.clean(ws.root)
+
+    assert gen.root.is_dir()
+    assert (ws.root / "failed-logs" / kept / "build.log").is_file()
+    assert (victim / "data.txt").read_text(encoding="utf-8") == "keep\n"
+    assert ws.marker_path.is_file()
+
+
+@pytest.mark.parametrize("link", ["entry", "failed_logs_dir"])
+def test_clean_never_follows_a_symlink_under_a_recorded_failed_log_name(
+    tmp_path: Path, link: str
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen_id = _keep_failed_logs(ws)
+    outside = tmp_path / "outside"
+    (outside / gen_id).mkdir(parents=True)
+    (outside / gen_id / "precious.txt").write_text("must survive\n", encoding="utf-8")
+    failed_logs = ws.root / "failed-logs"
+    if link == "entry":
+        shutil.rmtree(failed_logs / gen_id)
+        symlink = failed_logs / gen_id
+        symlink.symlink_to(outside / gen_id)
+    else:
+        shutil.rmtree(failed_logs)
+        symlink = failed_logs
+        symlink.symlink_to(outside)
+
+    assert Workspace.clean(ws.root) is True
+
+    assert symlink.is_symlink()
+    assert (outside / gen_id / "precious.txt").read_text(encoding="utf-8") == "must survive\n"
+
+
+@pytest.mark.asyncio
+async def test_failed_root_build_chowns_only_its_own_failed_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_dir = tmp_path / "ws"
+    Workspace.open_or_create(ws_dir)
+    failed_logs = ws_dir / "failed-logs"
+    (failed_logs / "older").mkdir(parents=True)
+    (failed_logs / "older" / "build.log").write_text("someone else's\n", encoding="utf-8")
+    (failed_logs / "notes.txt").write_text("someone else's\n", encoding="utf-8")
+    cfg_path = _write_config(tmp_path / "config.yaml")
+    seen: list[str] = []
+    chowned: list[Path] = []
+
+    async def _boom(self, ctx: Context) -> None:
+        seen.append(ctx.build_dir.name)
+        (ctx.build_dir / "logs" / "configure.log").write_text("checking for cc... no\n")
+        raise RuntimeError("simulated build failure")
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "lchown", lambda path, uid, gid: chowned.append(Path(path).resolve()))
+    monkeypatch.setattr(NginxInstaller, "prepare", _boom)
+
+    rc = await cli.main(["build", str(ws_dir), "-u", "nobody", "-c", str(cfg_path), "-q"])
+    assert rc == 1
+
+    [gen_id] = seen
+    base = failed_logs.resolve()
+    assert base in chowned
+    assert base / gen_id in chowned
+    assert base / gen_id / "configure.log" in chowned
+    assert [p for p in chowned if p.is_relative_to(base / "older")] == []
+    assert base / "notes.txt" not in chowned
+
 
 # ---------------------------------------------------------------------------
 # Final review M1: the local build summary says when the stand-in was used

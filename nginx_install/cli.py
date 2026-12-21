@@ -322,8 +322,10 @@ def _chown_managed_workspace_to_user(
     *,
     include_root: bool = False,
 ) -> None:
-    """Chown only installer-owned workspace metadata and recorded generations.
+    """Chown only installer-owned workspace metadata, recorded generations
+    and recorded failed-log directories.
 
+    generations/ and failed-logs/ themselves are changed, but not walked.
     Never touches unrelated operator files residing inside workspace.root.
     """
     if os.geteuid() != 0 or not workspace.root.exists():
@@ -342,8 +344,9 @@ def _chown_managed_workspace_to_user(
     ]
     if include_root and workspace.root.is_dir():
         paths.append(workspace.root)
-    if workspace.generations_dir.is_dir():
-        paths.append(workspace.generations_dir)
+    for managed_dir in (workspace.generations_dir, workspace.failed_logs_dir):
+        if managed_dir.is_dir():
+            paths.append(managed_dir)
     for path in paths:
         if path.exists() and not path.is_symlink():
             try:
@@ -351,12 +354,16 @@ def _chown_managed_workspace_to_user(
             except OSError:
                 pass
 
-    try:
-        gen_dirs = workspace.iter_recorded_generation_dirs()
-    except WorkspaceError:
-        return
-    for gen_dir in gen_dirs:
-        _chown_tree_to_user(gen_dir, username)
+    for recorded in (
+        workspace.iter_recorded_generation_dirs,
+        workspace.iter_recorded_failed_log_dirs,
+    ):
+        try:
+            trees = recorded()
+        except WorkspaceError:
+            continue
+        for tree in trees:
+            _chown_tree_to_user(tree, username)
 
 
 def _prepare_revisions(config: Config) -> dict[str, int]:
@@ -1331,14 +1338,12 @@ class _WorkspaceSession:
             ):
                 # The logs outlive the failed generation: they are what
                 # explains the failure (build --container --keep-failed-logs
-                # copies them out).
+                # copies them out). assign_owner below gives the build user
+                # failed-logs/ and the recorded directories in it, nothing else.
                 try:
-                    kept = self.workspace.preserve_failed_logs(self.generation.gen_id)
+                    self.workspace.preserve_failed_logs(self.generation.gen_id)
                 except (OSError, WorkspaceError) as exc:
                     sys.stderr.write(f"Warning: could not keep the failed build's logs: {exc}\n")
-                else:
-                    if kept is not None and user and user != "root":
-                        _chown_tree_to_user(kept.parent, user)
                 try:
                     self.workspace.remove_generation(self.generation.gen_id)
                 except OSError:
