@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import io
 import json
 import os
@@ -9,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+from typing import Any
 
 import pytest
 import yaml
@@ -4762,6 +4764,46 @@ def _edit_marker(ws: Workspace, **changes: object) -> None:
     ws.marker_path.write_text(json.dumps(data), encoding="utf-8")
 
 
+class _OwnershipRecorder:
+    """Stands in for os.lchown, os.fchown and os.chown, changing nothing, and
+    records the identity (device, inode) of what each call would have changed,
+    however it was named: by path, by descriptor or relative to one."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.changed: set[tuple[int, int]] = set()
+        monkeypatch.setattr(os, "lchown", self._lchown)
+        monkeypatch.setattr(os, "fchown", self._fchown)
+        monkeypatch.setattr(os, "chown", self._chown)
+
+    def _record(self, lookup: Callable[[], os.stat_result]) -> None:
+        try:
+            st = lookup()
+        except OSError:
+            return
+        self.changed.add((st.st_dev, st.st_ino))
+
+    def _lchown(self, path: object, uid: int, gid: int) -> None:
+        self._record(lambda: os.lstat(path))
+
+    def _fchown(self, fd: int, uid: int, gid: int) -> None:
+        self._record(lambda: os.fstat(fd))
+
+    def _chown(
+        self,
+        path: object,
+        uid: int,
+        gid: int,
+        *,
+        dir_fd: int | None = None,
+        follow_symlinks: bool = True,
+    ) -> None:
+        self._record(lambda: os.stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
+
+    def reached(self, path: Path) -> bool:
+        st = os.lstat(path)
+        return (st.st_dev, st.st_ino) in self.changed
+
+
 def test_preserve_failed_logs_records_the_generation_in_the_marker(tmp_path: Path) -> None:
     ws = Workspace.open_or_create(tmp_path / "ws")
     first = _keep_failed_logs(ws)
@@ -4938,7 +4980,6 @@ async def test_failed_root_build_chowns_only_its_own_failed_logs(
     (failed_logs / "notes.txt").write_text("someone else's\n", encoding="utf-8")
     cfg_path = _write_config(tmp_path / "config.yaml")
     seen: list[str] = []
-    chowned: list[Path] = []
 
     async def _boom(self, ctx: Context) -> None:
         seen.append(ctx.build_dir.name)
@@ -4946,19 +4987,157 @@ async def test_failed_root_build_chowns_only_its_own_failed_logs(
         raise RuntimeError("simulated build failure")
 
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    monkeypatch.setattr(os, "lchown", lambda path, uid, gid: chowned.append(Path(path).resolve()))
+    recorder = _OwnershipRecorder(monkeypatch)
     monkeypatch.setattr(NginxInstaller, "prepare", _boom)
 
     rc = await cli.main(["build", str(ws_dir), "-u", "nobody", "-c", str(cfg_path), "-q"])
     assert rc == 1
 
     [gen_id] = seen
-    base = failed_logs.resolve()
-    assert base in chowned
-    assert base / gen_id in chowned
-    assert base / gen_id / "configure.log" in chowned
-    assert [p for p in chowned if p.is_relative_to(base / "older")] == []
-    assert base / "notes.txt" not in chowned
+    assert recorder.reached(failed_logs)
+    assert recorder.reached(failed_logs / gen_id)
+    assert recorder.reached(failed_logs / gen_id / "configure.log")
+    for unrelated in ("older", "older/build.log", "notes.txt"):
+        assert not recorder.reached(failed_logs / unrelated)
+
+
+# ---------------------------------------------------------------------------
+# Final review N1, round 2: failed-log ids are strings, and failed-logs/ is
+# acted on through the directory handle that was checked
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [123, {"a": 1}], ids=["number", "mapping"])
+def test_a_non_string_failed_log_id_refuses_clean_and_chown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad: object
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    kept = _keep_failed_logs(ws)
+    failed_logs = ws.root / "failed-logs"
+    lookalike = failed_logs / str(bad)  # the directory str() would make of it
+    lookalike.mkdir()
+    (lookalike / "data.txt").write_text("not ours\n", encoding="utf-8")
+    _edit_marker(ws, failed_logs=[kept, bad])
+    marker_before = ws.marker_path.read_bytes()
+
+    with pytest.raises(WorkspaceError, match="not a managed nginx_install workspace"):
+        Workspace.clean(ws.root)
+    with pytest.raises(WorkspaceError, match="Invalid workspace marker format"):
+        ws.reload()
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    recorder = _OwnershipRecorder(monkeypatch)
+    cli._chown_managed_workspace_to_user(ws, "nobody")
+
+    assert gen.root.is_dir()
+    assert (failed_logs / kept / "build.log").read_text(encoding="utf-8") == "failed\n"
+    assert (lookalike / "data.txt").read_text(encoding="utf-8") == "not ours\n"
+    assert ws.marker_path.read_bytes() == marker_before
+    for path in (failed_logs, failed_logs / kept, lookalike, lookalike / "data.txt"):
+        assert not recorder.reached(path)
+    assert recorder.reached(ws.marker_path)  # the rest of the ownership pass still ran
+
+
+def _open_fd_count() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def _swap_failed_logs_for_a_link(ws: Workspace, outside: Path) -> Path:
+    """Move the real failed-logs/ aside and put a symlink to outside in its place."""
+    moved = ws.root / "moved-failed-logs"
+    (ws.root / "failed-logs").rename(moved)
+    (ws.root / "failed-logs").symlink_to(outside)
+    return moved
+
+
+def test_clean_deletes_failed_logs_through_the_handle_it_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    gen_id = _keep_failed_logs(ws)
+    outside = tmp_path / "outside"
+    (outside / gen_id).mkdir(parents=True)
+    (outside / gen_id / "precious.txt").write_text("must survive\n", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+    moved: list[Path] = []
+
+    def swap_on_first_removal(*args: Any, **kwargs: Any) -> None:
+        # The generation goes first: failed-logs/ was checked, not yet acted on.
+        if not moved:
+            moved.append(_swap_failed_logs_for_a_link(ws, outside))
+        real_rmtree(*args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", swap_on_first_removal)
+    fds = _open_fd_count()
+    assert Workspace.clean(ws.root) is True
+
+    assert _open_fd_count() == fds  # the handles were closed
+    assert not gen.root.exists()
+    assert (outside / gen_id / "precious.txt").read_text(encoding="utf-8") == "must survive\n"
+    assert moved and not (moved[0] / gen_id).exists()  # removed where it really was
+    assert (ws.root / "failed-logs").is_symlink()
+
+
+def test_chown_reaches_failed_logs_through_the_handle_it_checked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen_id = _keep_failed_logs(ws)
+    outside = tmp_path / "outside"
+    (outside / gen_id).mkdir(parents=True)
+    (outside / gen_id / "precious.txt").write_text("not ours\n", encoding="utf-8")
+    moved: list[Path] = []
+
+    def swap_first(walk: Callable[..., Any]) -> Callable[..., Any]:
+        # The walk of a recorded entry comes after failed-logs/ was checked.
+        def swapping_walk(*args: Any, **kwargs: Any) -> Any:
+            if not moved:
+                moved.append(_swap_failed_logs_for_a_link(ws, outside))
+            return walk(*args, **kwargs)
+
+        return swapping_walk
+
+    monkeypatch.setattr(os, "walk", swap_first(os.walk))
+    monkeypatch.setattr(os, "fwalk", swap_first(os.fwalk))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    recorder = _OwnershipRecorder(monkeypatch)
+
+    fds = _open_fd_count()
+    cli._chown_managed_workspace_to_user(ws, "nobody")
+
+    assert _open_fd_count() == fds  # the handles were closed
+    assert moved
+    for path in (outside, outside / gen_id, outside / gen_id / "precious.txt"):
+        assert not recorder.reached(path)
+    for path in (moved[0], moved[0] / gen_id, moved[0] / gen_id / "build.log"):
+        assert recorder.reached(path)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+def test_clean_refuses_an_unsearchable_failed_logs_before_deleting_anything(
+    tmp_path: Path,
+) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "built"})
+    ws.publish_generation(gen.gen_id)
+    kept = _keep_failed_logs(ws)
+    failed_logs = ws.root / "failed-logs"
+    failed_logs.chmod(0o400)  # it opens, but nothing in it can be looked up
+    fds = _open_fd_count()
+    try:
+        with pytest.raises(WorkspaceError, match="Cannot read failed-logs/"):
+            Workspace.clean(ws.root)
+        assert _open_fd_count() == fds  # closed on the refusal too
+    finally:
+        failed_logs.chmod(0o700)
+
+    assert gen.root.is_dir()
+    assert (failed_logs / kept / "build.log").is_file()
+    assert ws.marker_path.is_file()
 
 
 # ---------------------------------------------------------------------------

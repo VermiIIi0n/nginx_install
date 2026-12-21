@@ -325,8 +325,10 @@ def _chown_managed_workspace_to_user(
     """Chown only installer-owned workspace metadata, recorded generations
     and recorded failed-log directories.
 
-    generations/ and failed-logs/ themselves are changed, but not walked.
-    Never touches unrelated operator files residing inside workspace.root.
+    generations/ itself is changed, but not walked. failed-logs/ and the
+    recorded directories in it are changed through its directory handle
+    (Workspace.chown_failed_logs). Never touches unrelated operator files
+    residing inside workspace.root.
     """
     if os.geteuid() != 0 or not workspace.root.exists():
         return
@@ -344,9 +346,8 @@ def _chown_managed_workspace_to_user(
     ]
     if include_root and workspace.root.is_dir():
         paths.append(workspace.root)
-    for managed_dir in (workspace.generations_dir, workspace.failed_logs_dir):
-        if managed_dir.is_dir():
-            paths.append(managed_dir)
+    if workspace.generations_dir.is_dir():
+        paths.append(workspace.generations_dir)
     for path in paths:
         if path.exists() and not path.is_symlink():
             try:
@@ -354,16 +355,16 @@ def _chown_managed_workspace_to_user(
             except OSError:
                 pass
 
-    for recorded in (
-        workspace.iter_recorded_generation_dirs,
-        workspace.iter_recorded_failed_log_dirs,
-    ):
-        try:
-            trees = recorded()
-        except WorkspaceError:
-            continue
-        for tree in trees:
-            _chown_tree_to_user(tree, username)
+    try:
+        gen_dirs = workspace.iter_recorded_generation_dirs()
+    except WorkspaceError:
+        gen_dirs = []
+    for gen_dir in gen_dirs:
+        _chown_tree_to_user(gen_dir, username)
+    try:
+        workspace.chown_failed_logs(uid, gid)
+    except (OSError, WorkspaceError):
+        pass  # an invalid marker or an unreadable failed-logs/: nothing changes there
 
 
 def _prepare_revisions(config: Config) -> dict[str, int]:

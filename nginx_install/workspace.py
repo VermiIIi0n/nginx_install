@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -232,10 +232,14 @@ def _read_marker_json(root: Path) -> dict[str, Any]:
         or data.get("format_version") != FORMAT_VERSION
         or not isinstance(data.get("generations"), list)
         # Absent in a marker written before failed logs were recorded: none.
-        or not isinstance(data.get("failed_logs", []), list)
+        or not _is_string_list(data.get("failed_logs", []))
     ):
         raise WorkspaceError(f"Invalid workspace marker format at {marker}")
     return data
+
+
+def _is_string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
 def is_managed_workspace(root: Path) -> bool:
@@ -745,26 +749,114 @@ def _current_generation(root: Path, marker_data: dict[str, Any]) -> Generation |
     return Generation(root, cid)
 
 
-def _recorded_failed_log_dirs(root: Path, marker_data: dict[str, Any]) -> list[Path]:
-    """The recorded failed-logs/<id> entries that are real directories.
+def _failed_log_ids(marker_data: dict[str, Any]) -> list[str]:
+    """The recorded failed-log ids, each validated, without repeats.
 
-    Every recorded id is validated first: an invalid one is a WorkspaceError.
-    Nothing is returned unless failed-logs itself is a real directory, and a
-    symlink or any other file under a recorded name is left out, so nothing
-    returned leads outside the workspace. Unrecorded entries are never looked at.
+    Only strings are ids: anything else, like an invalid id, is a
+    WorkspaceError (_read_marker_json already refuses such a marker).
     """
     raw_ids = marker_data.get("failed_logs", [])
-    gen_ids = list(dict.fromkeys(_validate_gen_id(str(raw)) for raw in raw_ids))
-    base = root / FAILED_LOGS_DIR
-    st = _lstat_checked(base)
-    if st is None or not stat.S_ISDIR(st.st_mode):
-        return []
-    found: list[Path] = []
-    for gen_id in gen_ids:
-        st = _lstat_checked(base / gen_id)
-        if st is not None and stat.S_ISDIR(st.st_mode):
-            found.append(base / gen_id)
-    return found
+    if not _is_string_list(raw_ids):
+        raise WorkspaceError("Invalid failed_logs in the workspace marker")
+    return list(dict.fromkeys(_validate_gen_id(gen_id) for gen_id in raw_ids))
+
+
+def _open_dir_nofollow(
+    path: str | Path, what: object, dir_fd: int | None = None
+) -> int | None:
+    """Open a directory, never through a symlink as its last component.
+
+    None if it is missing, a symlink or not a directory; any other error is a
+    WorkspaceError.
+    """
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(path, flags, dir_fd=dir_fd)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise _checked_path_error(what, exc) from exc
+
+
+class _FailedLogsDir:
+    """<root>/failed-logs, opened once, and acted on only through that handle.
+
+    Every step after the open is relative to the descriptors opened then,
+    never by path: entries are looked up with lstat, removed with
+    shutil.rmtree(dir_fd=...) and walked with os.fwalk, none of which follows
+    a symlink. A failed-logs/ swapped for a symlink after the open is never
+    followed, and neither is anything swapped inside it.
+    """
+
+    def __init__(self, root_fd: int, fd: int) -> None:
+        self._root_fd = root_fd
+        self._fd = fd
+
+    @classmethod
+    @contextmanager
+    def open(cls, root: Path) -> Iterator[_FailedLogsDir | None]:
+        """Yield the opened directory, or None if failed-logs is missing, a
+        symlink or not a directory: then there is nothing to act on. Both
+        descriptors are closed on exit."""
+        root_fd = _open_dir_nofollow(root, root)
+        if root_fd is None:
+            yield None
+            return
+        try:
+            fd = _open_dir_nofollow(FAILED_LOGS_DIR, root / FAILED_LOGS_DIR, root_fd)
+            try:
+                yield None if fd is None else cls(root_fd, fd)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+        finally:
+            os.close(root_fd)
+
+    def real_dirs(self, gen_ids: list[str]) -> list[str]:
+        """Those of gen_ids whose entries are real directories (lstat): a
+        symlink or another file under a recorded name is left out."""
+        found: list[str] = []
+        for gen_id in gen_ids:
+            try:
+                st = os.lstat(gen_id, dir_fd=self._fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise _checked_path_error(f"{FAILED_LOGS_DIR}/{gen_id}", exc) from exc
+            if stat.S_ISDIR(st.st_mode):
+                found.append(gen_id)
+        return found
+
+    def remove(self, gen_id: str) -> None:
+        shutil.rmtree(gen_id, dir_fd=self._fd)
+
+    def remove_if_empty(self) -> None:
+        """Remove failed-logs/ if nothing is left in it, while its name still
+        refers to the directory opened (rmdir never follows a symlink)."""
+        try:
+            opened = os.fstat(self._fd)
+            st = os.lstat(FAILED_LOGS_DIR, dir_fd=self._root_fd)
+            if (st.st_dev, st.st_ino) == (opened.st_dev, opened.st_ino):
+                os.rmdir(FAILED_LOGS_DIR, dir_fd=self._root_fd)
+        except OSError:
+            pass
+
+    def chown(self, gen_ids: list[str], uid: int, gid: int) -> None:
+        """Give failed-logs/ itself, and each of gen_ids' directories with
+        everything in it, to uid:gid without following a symlink. A change
+        that fails is skipped, as the other ownership changes skip it."""
+        with suppress(OSError):
+            os.fchown(self._fd, uid, gid)
+        for gen_id in self.real_dirs(gen_ids):
+            walk = os.fwalk(gen_id, dir_fd=self._fd, follow_symlinks=False)
+            for _, dirnames, filenames, dirfd in walk:
+                with suppress(OSError):
+                    os.fchown(dirfd, uid, gid)
+                for name in (*dirnames, *filenames):
+                    with suppress(OSError):
+                        os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
 
 
 def _lookup_managed_dir(path: Path, what: str) -> bool:
@@ -850,8 +942,9 @@ class Workspace:
 
     @property
     def failed_log_ids(self) -> list[str]:
-        """The generations whose logs preserve_failed_logs kept in failed-logs/."""
-        return [str(g) for g in self._data.get("failed_logs", [])]
+        """The generations whose logs preserve_failed_logs kept in failed-logs/
+        (strings: _read_marker_json refuses a marker with anything else)."""
+        return list(self._data.get("failed_logs", []))
 
     def _reload_marker_locked(self) -> None:
         self._data = _read_marker_json(self.root)
@@ -877,11 +970,16 @@ class Workspace:
                     dirs.append(gen_dir)
             return dirs
 
-    def iter_recorded_failed_log_dirs(self) -> list[Path]:
-        """Return the recorded failed-logs/<id> directories (see _recorded_failed_log_dirs)."""
+    def chown_failed_logs(self, uid: int, gid: int) -> None:
+        """Give failed-logs/ and the recorded directories in it to uid:gid,
+        through its directory handle (_FailedLogsDir); nothing unrecorded in
+        it is touched."""
         with self._marker_lock():
             self._reload_marker_locked()
-            return _recorded_failed_log_dirs(self.root, self._data)
+            gen_ids = _failed_log_ids(self._data)
+            with _FailedLogsDir.open(self.root) as failed_logs:
+                if failed_logs is not None:
+                    failed_logs.chown(gen_ids, uid, gid)
 
     @classmethod
     def open_without_creating(cls, root: Path) -> Workspace:
@@ -1052,7 +1150,9 @@ class Workspace:
 
         Every recorded id is validated before anything is deleted. Of
         failed-logs/, only the recorded entries that are real directories are
-        removed, and the directory itself only once that leaves it empty.
+        removed, and the directory itself only once that leaves it empty, all
+        through the directory handle opened before anything is deleted
+        (_FailedLogsDir).
         """
         resolved = root.resolve()
         if not resolved.exists():
@@ -1072,20 +1172,25 @@ class Workspace:
                 validated_dirs: list[Path] = []
                 for raw_id in data.get("generations", []):
                     validated_dirs.append(_safe_generation_path(resolved, str(raw_id)))
-                failed_log_dirs = _recorded_failed_log_dirs(resolved, data)
+                failed_log_ids = _failed_log_ids(data)
 
-                for gen_dir in validated_dirs:
-                    if gen_dir.exists():
-                        shutil.rmtree(gen_dir)
-                for kept in failed_log_dirs:
-                    shutil.rmtree(kept)
+                with _FailedLogsDir.open(resolved) as failed_logs:
+                    kept = []
+                    if failed_logs is not None:  # looked up before anything is deleted
+                        kept = failed_logs.real_dirs(failed_log_ids)
+                    for gen_dir in validated_dirs:
+                        if gen_dir.exists():
+                            shutil.rmtree(gen_dir)
+                    if failed_logs is not None:
+                        for gen_id in kept:
+                            failed_logs.remove(gen_id)
+                        failed_logs.remove_if_empty()
 
-                for managed_dir in (gens_dir, resolved / FAILED_LOGS_DIR):
-                    if managed_dir.is_dir() and not managed_dir.is_symlink():
-                        try:
-                            managed_dir.rmdir()  # only if nothing else is left in it
-                        except OSError:
-                            pass
+                if gens_dir.exists() and gens_dir.is_dir() and not gens_dir.is_symlink():
+                    try:
+                        gens_dir.rmdir()
+                    except OSError:
+                        pass
 
                 marker = resolved / WORKSPACE_MARKER
                 marker.unlink(missing_ok=True)
