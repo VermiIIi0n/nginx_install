@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import stat
 import tempfile
 
 import httpx
@@ -27,6 +28,19 @@ from .base import BuiltinInstaller
 _CRON_FIELD_RE = re.compile(r"^[0-9A-Za-z*,/-]+$")
 _EDITION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _POSIX_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9_.-]*[$]?$")
+
+
+def _copy_regular_file(src: Path, dest: Path) -> None:
+    """Copy src, which the extracting account wrote, to dest; refuse a
+    symbolic link or anything but a regular file in its place."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise RuntimeError(f"{src.name} in the downloaded archive is not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as source, open(dest, "wb") as target:
+            shutil.copyfileobj(source, target)
+    finally:
+        os.close(fd)
 
 
 def validate_cron_schedule(schedule: str) -> str:
@@ -256,6 +270,22 @@ class GeoIP2Installer(BuiltinInstaller):
         ctx.core.ld_opts.append(f"-L{staged_lib}")
         ctx.needs_ldconfig = True
 
+    def _credentials(self) -> tuple[str, str]:
+        """The MaxMind account id and license key: the environment's, else the config's."""
+        return (
+            os.environ.get("MAXMIND_ID", self.account_id),
+            os.environ.get("MAXMIND_KEY", self.license_key),
+        )
+
+    def install_account_reason(self) -> str | None:
+        account_id, license_key = self._credentials()
+        if account_id and license_key:
+            return (
+                f"{self.classname} downloads its databases and extracts them as an "
+                "unprivileged account"
+            )
+        return None
+
     async def _download_databases_to_staging(
         self, ctx: Context, account_id: str, license_key: str
     ) -> list[tuple[str, Path]]:
@@ -275,8 +305,11 @@ class GeoIP2Installer(BuiltinInstaller):
             )
             return []
 
-        ctx.ensure_build_dir_owned(ctx.deps_dir)
-        dl_dir = Path(tempfile.mkdtemp(prefix="geoip-dl-", dir=str(ctx.deps_dir)))
+        # Downloaded and extracted in the install scratch directory, which the
+        # extracting account owns; a bundle's extraction stays root's alone.
+        work = ctx.install_scratch if ctx.install_scratch is not None else ctx.deps_dir
+        ctx.ensure_build_dir_owned(work)
+        dl_dir = Path(tempfile.mkdtemp(prefix="geoip-dl-", dir=str(work)))
         ctx.ensure_build_dir_owned(dl_dir)
         staged_mmdb: list[tuple[str, Path]] = []
         auth = httpx.BasicAuth(account_id, license_key)
@@ -299,7 +332,7 @@ class GeoIP2Installer(BuiltinInstaller):
                 )
             dest_mmdb = ctx.deps_dir / "geoip_mmdb" / f"{eid}.mmdb"
             dest_mmdb.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(matches[0], dest_mmdb)
+            await ctx.run_in_thread(_copy_regular_file, matches[0], dest_mmdb)
             return eid, dest_mmdb
 
         try:
@@ -391,8 +424,7 @@ class GeoIP2Installer(BuiltinInstaller):
 
     async def install(self, ctx: Context) -> None:
         logger = ctx.logger
-        account_id = os.environ.get("MAXMIND_ID", self.account_id)
-        license_key = os.environ.get("MAXMIND_KEY", self.license_key)
+        account_id, license_key = self._credentials()
         task = ctx.progress.add_task("Install GeoIP2", total=2)
 
         if not account_id or not license_key:

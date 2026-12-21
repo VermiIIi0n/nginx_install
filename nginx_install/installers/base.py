@@ -121,6 +121,12 @@ class BaseInstaller(ABC, BaseModel):
             data["modulename"] = self.modulename
         return data
 
+    def install_account_reason(self) -> str | None:
+        """Why install needs an unprivileged account (one that is not root),
+        or None if it does not. Checked before any host change, so that an
+        install that cannot work fails before nginx is deployed."""
+        return None
+
     @abstractmethod
     async def prepare(self, ctx: Context) -> None:
         ...

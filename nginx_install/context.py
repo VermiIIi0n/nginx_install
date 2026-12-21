@@ -636,6 +636,7 @@ class Context:
         user: str,
         *,
         workspace_root: Path | None = None,
+        install_scratch: Path | None = None,
         root_dir: Path | None = None,
         systemctl_bin: str | None = None,
         ldconfig_bin: str | None = None,
@@ -650,6 +651,12 @@ class Context:
         """Same as `cfg.core`, the `NginxInstaller` instance."""
         self.build_dir = build_dir.resolve()
         self.workspace_root = (workspace_root or build_dir).resolve()
+        self.install_scratch = (
+            install_scratch.resolve() if install_scratch is not None else None
+        )
+        """A private directory for install-time downloads and their
+        extraction, owned by the account that extracts (see extract_tar), so
+        a bundle's extraction can stay root's alone. None outside install."""
         self.dry_run = dry_run
         self.verbose = verbose
         self.quiet = quiet
@@ -764,8 +771,17 @@ class Context:
         except OSError:
             pass
 
+    def _build_owned(self, path: Path) -> bool:
+        """Whether path lies where the build user owns what is made: the
+        workspace, or the install scratch directory."""
+        resolved = path.resolve()
+        roots = [self.workspace_root]
+        if self.install_scratch is not None:
+            roots.append(self.install_scratch)
+        return any(resolved.is_relative_to(root) for root in roots)
+
     def ensure_build_dir_owned(self, path: Path) -> Path:
-        """Create a workspace directory owned by the build user."""
+        """Create a workspace (or install scratch) directory owned by the build user."""
         missing: list[Path] = []
         cursor = path
         while not cursor.exists() and cursor != cursor.parent:
@@ -774,9 +790,9 @@ class Context:
         path.mkdir(parents=True, exist_ok=True)
         if os.geteuid() == 0:
             for created in reversed(missing):
-                if created.resolve().is_relative_to(self.workspace_root):
+                if self._build_owned(created):
                     self._chown_to_build_user_if_root(created)
-            if path.resolve().is_relative_to(self.workspace_root):
+            if self._build_owned(path):
                 self._chown_to_build_user_if_root(path)
         return path
 
@@ -1071,7 +1087,7 @@ class Context:
         if os.geteuid() != 0:
             return await self.run_in_thread(safe_extract_tar, archive_path, dest_dir)
 
-        if archive_path.resolve().is_relative_to(self.workspace_root):
+        if self._build_owned(archive_path):
             self._chown_to_build_user_if_root(archive_path)
 
         sys_python = _system_python_executable()
@@ -1145,7 +1161,7 @@ class Context:
                 await self.run_in_thread(verify_sha256, tmp_path, expected_sha256)
 
             os.replace(tmp_path, dest)
-            if dest.resolve().is_relative_to(self.workspace_root):
+            if self._build_owned(dest):
                 self._chown_to_build_user_if_root(dest)
             return dest
         except Exception:

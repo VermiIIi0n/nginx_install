@@ -227,7 +227,12 @@ def _resolve_build_user(
     explicit_user: str | None,
     *,
     require_non_root: bool = True,
+    why: str | None = None,
 ) -> str:
+    """The account build stages (and install-time extraction) run as.
+
+    why, when given, says why a non-root account is required (an install
+    step), in place of the build stages."""
     if explicit_user:
         try:
             pw = pwd.getpwnam(explicit_user)
@@ -236,6 +241,11 @@ def _resolve_build_user(
                 f"Specified build user {explicit_user!r} does not exist"
             ) from exc
         if require_non_root and pw.pw_uid == 0:
+            if why is not None:
+                raise PermissionError(
+                    f"Refusing to install with root account {explicit_user!r} as the "
+                    f"unprivileged account: {why}; specify a non-root account with --user"
+                )
             raise PermissionError(
                 f"Refusing to run build stages as root account {explicit_user!r}; "
                 "specify a non-root account with --user"
@@ -259,6 +269,11 @@ def _resolve_build_user(
             pass
 
     if require_non_root:
+        if why is not None:
+            raise PermissionError(
+                f"Refusing to install directly as root without a non-root account: "
+                f"{why}. Re-run via sudo, or specify --user <non-root-user>."
+            )
         raise PermissionError(
             "Refusing to run build stages directly as root without a "
             "non-root build account. "
@@ -1020,6 +1035,14 @@ class _WorkspaceSession:
             _chown_tree_to_user(path, owner)
         return path
 
+    def install_scratch(self, user: str) -> Path | None:
+        """For an install that is not a dry run, a private directory for its
+        downloads and their extraction, owned by user, the account that
+        extracts. A bundle's own extraction stays root's alone."""
+        if self.args.action != "install" or self.args.dry:
+            return None
+        return self.scratch("install", user)
+
     def discard(self, path: Path) -> None:
         """Remove a temp dir this session made: the one place that removes them.
 
@@ -1497,10 +1520,26 @@ async def _select_workspace(session: _WorkspaceSession) -> tuple[str, Path | Non
     has_enabled_external_plugins = bool(external_plugins) or any(
         not is_builtin_module(i.modulename) for i in enabled_installers
     )
-    require_non_root = session.needs_build_user() or (
-        os.geteuid() == 0 and has_enabled_external_plugins
+    # An install step that extracts downloads as an unprivileged account
+    # needs one: resolved here, before any host change, so that an install
+    # that cannot work fails before nginx is deployed.
+    install_reasons = [
+        reason
+        for reason in (
+            i.install_account_reason() for i in [config.core, *enabled_installers]
+        )
+        if reason is not None
+    ] if session.args.action == "install" else []
+    needs_build_user = session.needs_build_user()
+    require_non_root = (
+        needs_build_user
+        or bool(install_reasons)
+        or (os.geteuid() == 0 and has_enabled_external_plugins)
     )
-    user = _resolve_build_user(session.args.user, require_non_root=require_non_root)
+    why = install_reasons[0] if install_reasons and not needs_build_user else None
+    user = _resolve_build_user(
+        session.args.user, require_non_root=require_non_root, why=why
+    )
     await _validate_plugins(config, external_plugins, user)
     return user, session.select(user, has_enabled_external_plugins)
 
@@ -1541,6 +1580,7 @@ async def _execute(
                 args.quiet,
                 build_user,
                 workspace_root=root or path,
+                install_scratch=session.install_scratch(build_user),
                 log_dir=session.log_dir,
             )
             ctx.register_secrets(withheld)
