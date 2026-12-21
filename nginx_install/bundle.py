@@ -71,6 +71,10 @@ _CHUNK = 1 << 20
 # bundle.json, the marker and meta.json are read whole; a real meta.json is
 # well under a megabyte.
 _MAX_JSON_BYTES = 64 << 20
+# The most a bundle may unpack to (its files' sizes together), and the most
+# data its gzip stream may hold after the tar archive ends: a bound on what a
+# hostile bundle can make extraction write or read.
+MAX_EXTRACTED_BYTES = 1 << 30
 
 Parts = tuple[str, ...]
 
@@ -579,6 +583,10 @@ def _write_bundle(
 # --- reading -----------------------------------------------------------------
 
 
+def _size_text(size: int) -> str:
+    return f"{size >> 30} GiB" if size and not size % (1 << 30) else f"{size} bytes"
+
+
 @contextmanager
 def _open_bundle(
     bundle_path: Path,
@@ -594,15 +602,29 @@ def _open_bundle(
     try:
         with tarfile.open(bundle_path, "r:gz") as tf:
             index: dict[str, tarfile.TarInfo] = {}
-            for member in tf.getmembers():
+            limit = MAX_EXTRACTED_BYTES
+            total = 0
+            for member in tf:  # one at a time, so the limit stops it early
                 # tarfile has already dropped a directory's trailing slash.
                 if member.name in index:
                     raise BundleError(f"Bundle has a duplicate member: {member.name!r}")
                 index[member.name] = member
-            # getmembers() stops at the tar end-of-archive blocks, before the
+                if member.isreg():
+                    total += member.size
+                    if total > limit:
+                        raise BundleError(
+                            f"Bundle would extract to more than {_size_text(limit)}, "
+                            "the most a bundle may hold"
+                        )
+            # The members stop at the tar end-of-archive blocks, before the
             # gzip trailer; reading on to EOF checks the CRC and length too.
-            while tf.fileobj.read(_CHUNK):
-                pass
+            after = 0
+            while chunk := tf.fileobj.read(_CHUNK):
+                after += len(chunk)
+                if after > limit:
+                    raise BundleError(
+                        f"Bundle has more than {_size_text(limit)} of data after its end"
+                    )
             yield tf, index
     except (tarfile.TarError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
         raise BundleError(f"bundle is corrupt or truncated: {bundle_path}: {exc}") from exc

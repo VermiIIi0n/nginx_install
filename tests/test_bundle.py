@@ -4,6 +4,7 @@ from collections.abc import Callable
 import dataclasses
 from dataclasses import dataclass
 import errno
+import gzip
 import hashlib
 import io
 import json
@@ -2679,3 +2680,39 @@ async def test_pack_refuses_to_write_over_the_active_config(
 
     assert "Refusing to write the bundle over the config file" in capsys.readouterr().err
     assert cfg.read_bytes() == before
+
+
+# --- final review hardening: an extracted bundle is at most 1 GiB -------------
+
+
+def test_the_extracted_size_limit_is_one_gib() -> None:
+    assert bundle.MAX_EXTRACTED_BYTES == 1 << 30
+
+
+def test_a_bundle_extracting_to_more_than_the_limit_is_refused(
+    built: Built, bundle_path: Path, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bundle, "MAX_EXTRACTED_BYTES", 50_000)
+    extract_bundle(bundle_path, sandbox.dest)  # within the limit
+    shutil.rmtree(sandbox.dest)
+    sandbox.dest.mkdir()
+
+    big = _member(f"{built.prefix}/logs/huge.log", data=b"x" * 50_001)
+    bad = _tamper(bundle_path, _add(big))
+
+    _assert_rejected(bad, sandbox, "would extract to more than 50000 bytes")
+    with pytest.raises(BundleError, match="would extract to more than"):
+        read_bundle_meta(bad)
+
+
+def test_a_bundle_with_too_much_data_after_its_end_is_refused(
+    built: Built, bundle_path: Path, sandbox: Sandbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(bundle, "MAX_EXTRACTED_BYTES", 50_000)
+    with gzip.open(bundle_path, "rb") as f:
+        raw = f.read()
+    bad = bundle_path.with_name("padded.tar.gz")
+    with gzip.open(bad, "wb") as f:
+        f.write(raw + b"\0" * 60_000)  # zeros compress well: a gzip bomb's way
+
+    _assert_rejected(bad, sandbox, "more than 50000 bytes of data after its end")
