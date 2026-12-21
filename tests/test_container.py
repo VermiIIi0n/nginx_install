@@ -2523,3 +2523,34 @@ def test_container_summary_names_the_features_the_stand_in_dropped(
     line = "  configure stand-in: used; the build machine lacks avx512f avx512bw"
     assert (line in out) is shim
     assert ("stand-in" in out) is shim
+
+
+# --- final review M5: a missing installation is diagnosed ---------------------
+
+
+def test_pinned_requirements_diagnose_a_missing_installation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def requires(name: str) -> list[str]:
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "requires", requires)
+    with pytest.raises(ContainerConfigError, match="poetry install") as excinfo:
+        pinned_requirements()
+    assert "nginx-install is not installed in this Python environment" in str(excinfo.value)
+
+
+def test_container_build_reports_a_missing_installation(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def requires(name: str) -> list[str]:
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(metadata, "requires", requires)
+
+    assert _build(engine) == 1
+
+    err = capsys.readouterr().err
+    assert "nginx-install is not installed in this Python environment" in err
+    assert "Traceback" not in err
+    assert "build" not in engine.commands()

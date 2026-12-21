@@ -167,6 +167,8 @@ If you cloned the repository, run:
 poetry run python -m nginx_install <...>
 ```
 
+Troubleshooting: an `nginx-install` command that does not know `pack` or `build --container` is a stale console script from an older, non-editable install; run `poetry install` again, or use `python -m nginx_install`. A container build that reports nginx-install is not installed in this Python environment needs the same: it pins the builder image's dependencies to the versions installed here.
+
 ## Dry Run
 
 Use `--dry` to run the script in dry-run mode. Dry runs execute strictly as the invoking user (never requesting root), use a private temporary scratch directory, do not modify `build_dir` or any host files, and print the planned actions.

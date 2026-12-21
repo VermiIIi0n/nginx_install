@@ -179,7 +179,16 @@ def pinned_requirements() -> list[str]:
     ``extra == "<name>"`` skips it; any other marker is refused rather than guessed.
     """
     pins: list[str] = []
-    for raw in metadata.requires("nginx_install") or []:
+    try:
+        requires = metadata.requires("nginx_install")
+    except metadata.PackageNotFoundError:
+        raise ContainerConfigError(
+            "nginx-install is not installed in this Python environment, so the "
+            "versions of its dependencies to pin in the builder image are unknown; "
+            "run `poetry install` (or `pip install .`) in the checkout, then run "
+            "`nginx-install` or `python -m nginx_install` from this environment"
+        ) from None
+    for raw in requires or []:
         spec, _, marker = raw.partition(";")
         name = _REQ_NAME_RE.match(spec.strip())
         if name is None:
