@@ -837,18 +837,29 @@ def _unchecked_target_warning(generation: Generation, config: Config) -> str | N
     )
 
 
-def _check_bundle_output(out: Path, root: Path) -> None:
-    """Refuse an output path that is a symlink or whose directory is inside the workspace.
+def _check_bundle_output(out: Path, root: Path, config_path: Path | None = None) -> None:
+    """Refuse an output path that is a symlink, whose directory is inside the
+    workspace, or that is the config file in use (by any name).
 
     write_bundle creates "<out>.part" beside out and renames it over out's own
     directory entry, so both that entry and its real parent directory count.
     """
     try:
-        mode: int | None = os.lstat(out).st_mode
+        st: os.stat_result | None = os.lstat(out)
     except FileNotFoundError:
-        mode = None
+        st = None
+    mode = st.st_mode if st is not None else None
     if mode is not None and stat.S_ISLNK(mode):
         raise WorkspaceError(f"Refusing to write the bundle through a symlink: {out}")
+    if config_path is not None and st is not None:
+        try:
+            cst = os.stat(config_path)
+        except OSError:
+            cst = None
+        if cst is not None and (st.st_dev, st.st_ino) == (cst.st_dev, cst.st_ino):
+            raise WorkspaceError(
+                f"Refusing to write the bundle over the config file in use: {out}"
+            )
     # The entry itself, under its real parent: catches out == the workspace root.
     if (Path(os.path.realpath(out.parent)) / out.name).is_relative_to(root):
         raise WorkspaceError(
@@ -909,7 +920,7 @@ async def _pack(
             raise WorkspaceError(
                 f"Refusing to pack {root}: not a managed nginx_install workspace"
             ) from exc
-        _check_bundle_output(out, root)
+        _check_bundle_output(out, root, Path(args.config))
         await _validate_pack_plugins(args, config)
         if args.dry:
             generation = _packable_generation(root, current, config)

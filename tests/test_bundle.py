@@ -2643,3 +2643,39 @@ async def test_pack_warns_that_a_non_x86_target_cannot_be_checked(
     assert (message in err) is warned
     if warned:
         assert "aarch64" in err and "x86-64 only" in err
+
+
+# --- final review M4: pack never writes over the config in use ----------------
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize("how", ["same", "relative", "dotdot", "symlinked_dir", "hard_link"])
+async def test_pack_refuses_to_write_over_the_active_config(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+    dry: bool,
+) -> None:
+    cfg = built.cfg_path
+    before = cfg.read_bytes()
+    if how == "same":
+        out = cfg
+    elif how == "relative":
+        monkeypatch.chdir(cfg.parent)
+        out = Path(cfg.name)
+    elif how == "dotdot":
+        (tmp_path / "sub").mkdir()
+        out = tmp_path / "sub" / ".." / cfg.name
+    elif how == "symlinked_dir":
+        (tmp_path / "alias").symlink_to(cfg.parent)
+        out = tmp_path / "alias" / cfg.name
+    else:
+        out = tmp_path / "linked.yaml"
+        os.link(cfg, out)
+
+    assert await _pack(built, out, *(["--dry"] if dry else [])) == 1
+
+    assert "Refusing to write the bundle over the config file" in capsys.readouterr().err
+    assert cfg.read_bytes() == before
