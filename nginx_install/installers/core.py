@@ -13,6 +13,7 @@ from typing import Any, Iterable, Literal
 
 import httpx
 from pydantic import Field, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 from semantic_version import SimpleSpec, Version
 
 from .. import cpu
@@ -38,6 +39,12 @@ _LEGACY_IGNORE_QUALIFIERS_RE = re.compile(r"(?<!\S)-Wno-ignore-qualifiers(?!\S)"
 _TARGET_CPU_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
 _MARCH_CHECKED_OPTS = ("--with-cc-opt=", "--with-zlib-opt=", "--with-openssl-opt=")
 _OPT_PREFIXES = (*_MARCH_CHECKED_OPTS, "--with-ld-opt=")
+_LINK_OPTS = ("ld_opts", "--with-ld-opt")
+# Validation error types whose messages hold no config value: the CLI shows
+# their messages (config_error_summary), as it does no other.
+TARGET_CPU_CONFLICT_ERROR = "target_cpu_conflict"
+COMPILER_OPTIONS_ERROR = "compiler_options"
+SAFE_MESSAGE_ERRORS = frozenset({TARGET_CPU_CONFLICT_ERROR, COMPILER_OPTIONS_ERROR})
 
 
 def _tokens(opt: str) -> list[str]:
@@ -504,39 +511,47 @@ class NginxInstaller(BuiltinInstaller):
             try:
                 cpu.split_options(text)
             except ValueError:
-                raise ValueError(
+                raise PydanticCustomError(
+                    COMPILER_OPTIONS_ERROR,
                     f"an option in {where} cannot be parsed (an unbalanced quote?); "
-                    "fix its quoting"
+                    "fix its quoting",
                 ) from None
         for where, word in self.march_words():
             flag, _, value = word.partition("=")
             if not value:
-                raise ValueError(f"empty {flag}= in {where}; give a target or remove it")
+                raise PydanticCustomError(
+                    COMPILER_OPTIONS_ERROR,
+                    f"empty {flag}= in {where}; give a target or remove it",
+                )
         return self
 
     @model_validator(mode="after")
     def check_target_cpu_conflicts(self) -> NginxInstaller:
-        if self.target_cpu is None:
-            return self
-        where: str | None = None
-        if march_from_opts(self.cc_opts) is not None:
-            where = "cc_opts"
-        else:
-            for opt in self.configure_opts:
-                for prefix in _MARCH_CHECKED_OPTS:
-                    if (
-                        opt.startswith(prefix)
-                        and march_from_opts([opt.removeprefix(prefix)]) is not None
-                    ):
-                        where = prefix.removesuffix("=")
-                        break
-                if where:
-                    break
-        if where:
-            raise ValueError(
-                f"core.target_cpu is set to {self.target_cpu!r} but -march also "
-                f"appears in {where}; remove it from there"
-            )
+        """One target CPU for all the code: target_cpu, when set, is the only
+        -march for the compiler options, and a -march= or -mcpu= in the link
+        options must name the target the code is compiled for.
+
+        The messages name the option and say what to do, never a value, so
+        the CLI can show them (see config_error_summary)."""
+        words = self.march_words()
+        if self.target_cpu is not None:
+            for where, word in words:
+                if where not in _LINK_OPTS and word.startswith("-march="):
+                    raise PydanticCustomError(
+                        TARGET_CPU_CONFLICT_ERROR,
+                        f"core.target_cpu is set, but -march also appears in {where}; "
+                        "remove it from there (target_cpu sets the target for all the code)",
+                    )
+        target = self.effective_target_cpu
+        for where, word in words:
+            flag, _, value = word.partition("=")
+            if where in _LINK_OPTS and value != target:
+                raise PydanticCustomError(
+                    TARGET_CPU_CONFLICT_ERROR,
+                    f"{flag}= names another CPU than the code is compiled for in "
+                    f"{where}; remove it from there (a link with -flto gets the "
+                    "target CPU automatically)",
+                )
         return self
 
     def _ordered_cc_parts(self) -> list[str]:

@@ -79,7 +79,7 @@ def test_grouped_tokens_are_inspected_individually() -> None:
     ld = _ld(core)
     assert "-march=native" in ld and "-O3" in ld
     core2 = NginxInstaller(configure_opts=["--with-ld-opt=-flto -march=x86-64-v2 -O2"],
-                           cc_opts=["-O3"])
+                           cc_opts=["-O3 -march=x86-64-v2"])
     ld2 = _ld(core2)
     assert [t for t in ld2 if t.startswith("-march=")] == ["-march=x86-64-v2"]
     assert [t for t in ld2 if t.startswith("-O")] == ["-O2"]
@@ -212,3 +212,85 @@ def test_native_anywhere_is_refused_for_a_container_build() -> None:
 def test_unbalanced_quotes_in_compiler_options_are_refused() -> None:
     with pytest.raises(ValidationError, match="cannot be parsed"):
         NginxInstaller(cc_opts=["-DX='a"])
+
+
+# --- final review I3: the link targets the same CPU ----------------------------
+
+
+@pytest.mark.parametrize(
+    "where, opts",
+    [
+        ("ld_opts", {"ld_opts": ["-flto -march=haswell"]}),
+        ("ld_opts", {"ld_opts": ["-mcpu=haswell"]}),
+        ("--with-ld-opt", {"configure_opts": ["--with-ld-opt=-march=haswell"]}),
+    ],
+)
+@pytest.mark.parametrize("target", ["x86-64-v2", None])
+def test_ld_target_differing_from_the_effective_target_is_refused(
+    where: str, opts: dict, target: str | None
+) -> None:
+    with pytest.raises(ValidationError, match=f"in {where}; remove it from there"):
+        NginxInstaller(target_cpu=target, cc_opts=["-O2"], **opts)
+
+
+def test_ld_target_equal_to_the_effective_target_is_allowed() -> None:
+    core = NginxInstaller(target_cpu="x86-64-v2", ld_opts=["-flto", "-march=x86-64-v2"])
+    assert _ld(core).count("-march=x86-64-v2") == 1
+    legacy = NginxInstaller(cc_opts=["-march=ivybridge"], ld_opts=["'-march=ivybridge'"])
+    assert legacy.effective_target_cpu == "ivybridge"
+
+
+# --- final review I8: the migration guidance reaches the CLI ------------------
+
+
+@pytest.mark.parametrize(
+    "core, location",
+    [
+        ({"cc_opts": ["-O2", "-march=ivybridge"]}, "cc_opts"),
+        ({"ld_opts": ["-march=ivybridge"]}, "ld_opts"),
+        ({"configure_opts": ["--with-zlib-opt=-O3 -march=ivybridge"]}, "--with-zlib-opt"),
+        ({"configure_opts": ["--with-openssl-opt=-march=ivybridge"]}, "--with-openssl-opt"),
+    ],
+)
+async def test_target_conflicts_reach_stderr_without_values(
+    tmp_path, capsys, core: dict, location: str
+) -> None:
+    import yaml
+
+    cfg = Config()
+    data = cfg.model_dump(mode="json")
+    data["core"].update({"target_cpu": "skylake-avx512", **core})
+    data["installers"] = []
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    rc = await cli.main(["build", str(tmp_path / "ws"), "-c", str(path), "--dry", "-q"])
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert f"in {location}; remove it from there" in err
+    assert "target_cpu_conflict" in err
+    assert "ivybridge" not in err and "skylake" not in err
+
+
+@pytest.mark.parametrize(
+    "core, message",
+    [
+        ({"cc_opts": ["-O2 -march="]}, "empty -march= in cc_opts"),
+        ({"cc_opts": ["-DX='secret-ish"]}, "an option in cc_opts cannot be parsed"),
+    ],
+)
+async def test_compiler_option_errors_reach_stderr_without_values(
+    tmp_path, capsys, core: dict, message: str
+) -> None:
+    import yaml
+
+    data = Config().model_dump(mode="json")
+    data["core"].update(core)
+    data["installers"] = []
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    assert await cli.main(["build", str(tmp_path / "ws"), "-c", str(path), "--dry", "-q"]) == 1
+    err = capsys.readouterr().err
+    assert message in err and "secret-ish" not in err

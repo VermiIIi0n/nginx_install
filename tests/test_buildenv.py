@@ -1209,3 +1209,56 @@ async def test_dry_run_file_vanishing_mid_read_counts_as_missing(
     else:
         assert _SKIPPED not in err
         assert "Generation metadata missing" in err
+
+
+# --- final review I3: probes for what is built --------------------------------
+
+
+async def test_openssl_flags_are_probed_only_for_bundled_openssl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, ["--with-openssl-opt=-march=haswell"], "x86-64")
+    try:
+        monkeypatch.setattr(cpu, "compiler_isa_features", _fake_features)
+        # The system OpenSSL is used: its options are never compiled here.
+        assert "avx2" not in buildenv.required_cpu_features(ctx)
+    finally:
+        await ctx.aclose()
+
+
+@pytest.mark.parametrize("makefile", [None, "CC=cc\n", "CFLAGS=-O3 '-march=x86-64\n"])
+async def test_bundled_zlib_flags_must_be_learned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, makefile: str | None
+) -> None:
+    ctx = _ctx(tmp_path, ["--with-zlib=../modules/zlib"], "x86-64")
+    try:
+        zdir = ctx.nginx_src_dir / "../modules/zlib"
+        zdir.mkdir(parents=True)
+        if makefile is not None:
+            (zdir / "Makefile").write_text(makefile)
+        monkeypatch.setattr(cpu, "compiler_isa_features", _fake_features)
+        with pytest.raises(WorkspaceError, match="zlib"):
+            buildenv.required_cpu_features(ctx)
+    finally:
+        await ctx.aclose()
+
+
+async def test_a_failed_zlib_probe_fails_the_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _ctx(tmp_path, ["--with-zlib=../modules/zlib"], "x86-64")
+    try:
+        zdir = ctx.nginx_src_dir / "../modules/zlib"
+        zdir.mkdir(parents=True)
+        (zdir / "Makefile").write_text("CFLAGS=-O3 -msse4.2\n")
+
+        def fake(cc: Any, flags: Sequence[str], run: Any = None) -> frozenset[str]:
+            if "-msse4.2" in flags:
+                raise RuntimeError("probe failed")
+            return frozenset()
+
+        monkeypatch.setattr(cpu, "compiler_isa_features", fake)
+        with pytest.raises(RuntimeError, match="probe failed"):
+            buildenv.required_cpu_features(ctx)
+    finally:
+        await ctx.aclose()

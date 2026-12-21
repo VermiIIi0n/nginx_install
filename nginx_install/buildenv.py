@@ -74,6 +74,27 @@ def zlib_makefile_cflags(zlib_dir: Path) -> list[str]:
     return _zlib_cflags_or_none(zlib_dir) or []
 
 
+def _bundled_zlib_cflags(zlib_dir: Path) -> list[str]:
+    """The CFLAGS the bundled zlib was built with, from its generated
+    Makefile; WorkspaceError if they cannot be learned."""
+    why = "has no CFLAGS line"
+    try:
+        text = (zlib_dir / "Makefile").read_text()
+    except FileNotFoundError:
+        why = "was not generated"
+        text = ""
+    found = _CFLAGS_LINE.findall(text)
+    if found:
+        try:
+            return cpu.split_options(found[-1])
+        except ValueError:
+            why = "has CFLAGS that cannot be parsed"
+    raise WorkspaceError(
+        f"The bundled zlib's Makefile {why}, so the CPU features its code "
+        "requires cannot be learned"
+    )
+
+
 def _run_first_line(argv: list[str]) -> str | None:
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
@@ -135,21 +156,24 @@ def required_cpu_features(ctx: Context) -> list[str]:
     if cc_opt:
         features |= cpu.compiler_isa_features(cc, cpu.split_options(cc_opt), run)
 
+    # OpenSSL's options are compiled here only when the bundled OpenSSL is
+    # built (--with-openssl=); the system OpenSSL is used otherwise.
     openssl_opt = _option_value(opts, "--with-openssl-opt=")
-    if openssl_opt:
+    if openssl_opt and _option_value(opts, "--with-openssl="):
         features |= cpu.compiler_isa_features(cc, cpu.split_options(openssl_opt), run)
 
     zlib_rel = _option_value(opts, "--with-zlib=")
     if zlib_rel:
-        zlib_cflags = _zlib_cflags_or_none(ctx.nginx_src_dir / zlib_rel)
-        if zlib_cflags is not None:
-            # Probe even without machine flags: the compiler's own default
-            # may imply extensions.
-            flags = cpu.machine_flags(zlib_cflags)
-            # Cloudflare zlib checks CPUID before using PCLMUL, so its forced
-            # -mpclmul does not make the binary require the instruction. The
-            # other forced flags (SSE4.2, SSSE3) are used unchecked.
-            features |= cpu.compiler_isa_features(cc, flags, run) - {"pclmulqdq"}
+        # The bundled zlib was built with the CFLAGS its configure generated
+        # (Cloudflare zlib forces some -m flags): they must be learned.
+        zlib_cflags = _bundled_zlib_cflags(ctx.nginx_src_dir / zlib_rel)
+        # Probe even without machine flags: the compiler's own default
+        # may imply extensions.
+        flags = cpu.machine_flags(zlib_cflags)
+        # Cloudflare zlib checks CPUID before using PCLMUL, so its forced
+        # -mpclmul does not make the binary require the instruction. The
+        # other forced flags (SSE4.2, SSSE3) are used unchecked.
+        features |= cpu.compiler_isa_features(cc, flags, run) - {"pclmulqdq"}
 
     return sorted(features)
 

@@ -27,6 +27,7 @@ from .installers import (
     from_dict,
 )
 from .installers.base import is_builtin_module, parse_enabled_flag
+from .installers.core import SAFE_MESSAGE_ERRORS
 from .sensitive import SENSITIVE_FIELD_NAMES as SENSITIVE_FIELD_NAMES
 
 
@@ -231,7 +232,11 @@ def config_error_summary(exc: Exception) -> str:
                 str(part) if isinstance(part, int) or part in fields else "?"
                 for part in error["loc"]
             )
-            problems.append(f"{location or 'config'} ({error['type']})")
+            problem = f"{location or 'config'} ({error['type']})"
+            if error["type"] in SAFE_MESSAGE_ERRORS:
+                # Written to name an option and what to do, never a value.
+                problem += f": {error['msg']}"
+            problems.append(problem)
         return ", ".join(problems)
     if isinstance(exc, OSError):
         return "Could not read the configuration file"
