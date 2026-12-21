@@ -24,6 +24,8 @@ WORKSPACE_MARKER = ".nginx_install_workspace.json"
 WORKSPACE_LOCK = ".nginx_install_workspace.lock"
 WORKSPACE_OP_LOCK = ".nginx_install_workspace.op.lock"
 GENERATIONS_DIR = "generations"
+# The logs of failed builds, one directory per generation (see preserve_failed_logs).
+FAILED_LOGS_DIR = "failed-logs"
 META_FILENAME = "meta.json"
 FORMAT_VERSION = 1
 
@@ -960,6 +962,30 @@ class Workspace:
                 self._data["generations"] = [gen_id]
                 self._save_marker_locked()
 
+    @property
+    def failed_logs_dir(self) -> Path:
+        return self.root / FAILED_LOGS_DIR
+
+    def preserve_failed_logs(self, gen_id: str) -> Path | None:
+        """Move a failed generation's logs/ to <root>/failed-logs/<gen_id>/,
+        before the generation is removed; return where they went, or None if
+        it has no logs directory. Only the logs move: never sources or
+        build products. A symlinked failed-logs directory is refused."""
+        src = _safe_generation_path(self.root, gen_id) / "logs"
+        try:
+            st = os.lstat(src)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISDIR(st.st_mode):
+            return None  # a symlink or another file is not a logs directory
+        base = self.failed_logs_dir
+        if base.is_symlink():
+            raise WorkspaceError(f"Refusing to use symlinked directory: {base}")
+        base.mkdir(mode=0o700, exist_ok=True)
+        dest = base / _validate_gen_id(gen_id)
+        os.rename(src, dest)
+        return dest
+
     def remove_generation(self, gen_id: str) -> None:
         _validate_gen_id(gen_id)
         with self._marker_lock():
@@ -997,6 +1023,10 @@ class Workspace:
                 for gen_dir in validated_dirs:
                     if gen_dir.exists():
                         shutil.rmtree(gen_dir)
+
+                failed_logs = resolved / FAILED_LOGS_DIR
+                if failed_logs.is_dir() and not failed_logs.is_symlink():
+                    shutil.rmtree(failed_logs)
 
                 if gens_dir.exists() and gens_dir.is_dir() and not gens_dir.is_symlink():
                     try:

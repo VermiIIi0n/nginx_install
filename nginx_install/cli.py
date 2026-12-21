@@ -208,7 +208,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--keep-failed-logs",
         action="store_true",
-        help="When build --container fails, copy the build's files out to FILE.logs",
+        help="When build --container fails, copy the build's logs out to FILE.logs",
     )
     return parser
 
@@ -1273,6 +1273,16 @@ class _WorkspaceSession:
                 and self.workspace
                 and self.generation
             ):
+                # The logs outlive the failed generation: they are what
+                # explains the failure (build --container --keep-failed-logs
+                # copies them out).
+                try:
+                    kept = self.workspace.preserve_failed_logs(self.generation.gen_id)
+                except (OSError, WorkspaceError) as exc:
+                    sys.stderr.write(f"Warning: could not keep the failed build's logs: {exc}\n")
+                else:
+                    if kept is not None and user and user != "root":
+                        _chown_tree_to_user(kept.parent, user)
                 try:
                     self.workspace.remove_generation(self.generation.gen_id)
                 except OSError:

@@ -55,6 +55,7 @@ from .installers.core import BUILD_APT_PACKAGES
 from .sensitive import is_sensitive_key
 from .sources import redact_text
 from .utils import write_private_yaml
+from .workspace import FAILED_LOGS_DIR
 
 BUILDER_PACKAGES: tuple[str, ...] = (
     *BUILD_APT_PACKAGES,
@@ -814,6 +815,14 @@ def _reason(exc: OSError) -> str:
     return exc.strerror or type(exc).__name__
 
 
+def _has_a_file(path: Path) -> bool:
+    """Whether the tree at path holds at least one file."""
+    for _, _, files in os.walk(path):
+        if files:
+            return True
+    return False
+
+
 def _keep_failed_logs(
     engine: str,
     name: str,
@@ -822,21 +831,24 @@ def _keep_failed_logs(
     signals: _Signals,
     warn: Callable[[str], None],
 ) -> None:
-    """Copy a failed build's generations out into logs, a directory made here
-    for them, keep them only if scan passes, and say what happened by warn.
+    """Copy a failed build's logs out into logs, a directory made here for
+    them, keep them only if scan passes and they hold a file, and say what
+    happened by warn.
 
-    Once the directory is made, it is removed on every other way out, an
-    exception included, even if it is still empty. A rejection is reported
-    only once the copy is gone. A copy that could not be deleted is always
-    reported, and before any exception (an interruption, say) goes on.
+    Only the logs the build kept (the workspace's failed-logs directory, see
+    Workspace.preserve_failed_logs) are copied, never sources or build
+    products. Once the directory is made, it is removed on every other way
+    out, an exception included, even if it is still empty. A rejection is
+    reported only once the copy is gone. A copy that could not be deleted is
+    always reported, and before any exception (an interruption, say) goes on.
     """
     try:
         os.mkdir(logs, 0o700)
     except FileExistsError:
-        warn(f"Not copying the build files: {logs} already exists")
+        warn(f"Not copying the build logs: {logs} already exists")
         return
     except OSError as exc:
-        warn(f"Could not copy the build files out of the container: {exc}")
+        warn(f"Could not copy the build logs out of the container: {exc}")
         return
     made: tuple[int, int] | None = None
     kept = rejected = False
@@ -845,29 +857,33 @@ def _keep_failed_logs(
     try:
         made = _identity(logs)
         proc = _run(
-            [engine, "cp", f"{name}:{WORK}/generations/.", str(logs)],
+            [engine, "cp", f"{name}:{WORK}/{FAILED_LOGS_DIR}/.", str(logs)],
             signals=signals,
             capture=True,
         )
         if proc.returncode == 0:
             scan(logs)
-            kept = True
-            outcome = f"Copied the build files to {logs}"
+            if _has_a_file(logs):
+                kept = True
+                outcome = f"Copied the build logs to {logs}"
+            else:
+                outcome = "The failed build left no logs to copy"
         else:
             outcome = (
-                f"Could not copy the build files out of the container: {proc.stderr.strip()}"
+                "Could not copy the build logs out of the container (the build may "
+                f"have failed before it kept any): {proc.stderr.strip()}"
             )
     except BundleError as exc:  # the scan found a secret
         outcome, rejected = str(exc), True
     except OSError as exc:
-        outcome = f"Could not copy the build files out of the container: {exc}"
+        outcome = f"Could not copy the build logs out of the container: {exc}"
     finally:
         if not kept:
             failure = _remove_tree(logs, made)  # never leave an unchecked copy
             if failure is not None and outcome is None:
                 # An exception is on its way out: report this first.
                 warn(
-                    f"Could not delete {logs}, which holds build files not checked "
+                    f"Could not delete {logs}, which holds build logs not checked "
                     f"for secrets: {failure}"
                 )
     if outcome is None:  # not reached: only an exception leaves it unset
@@ -875,7 +891,7 @@ def _keep_failed_logs(
     if failure is not None:
         warn(f"{outcome}. Could not delete {logs}: {failure}")
     elif rejected:
-        warn(f"{outcome}. Deleted the copied build files.")
+        warn(f"{outcome}. Deleted the copied build logs.")
     else:
         warn(outcome)
 

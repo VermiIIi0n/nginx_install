@@ -4676,3 +4676,63 @@ async def test_subfilter_prepare_revision_invalidates_old_prepared_gen_not_built
         )
         assert rc_mismatch == 1
         assert host_actions == []
+
+
+# ---------------------------------------------------------------------------
+# Final review I7: a failed build keeps its logs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_failed_build_keeps_its_logs_outside_the_removed_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws_dir = tmp_path / "ws"
+    cfg_path = _write_config(tmp_path / "config.yaml")
+    seen: list[str] = []
+
+    async def _boom(self, ctx: Context) -> None:
+        seen.append(ctx.build_dir.name)
+        (ctx.build_dir / "logs" / "configure.log").write_text("checking for cc... no\n")
+        (ctx.build_dir / "nginx").mkdir(exist_ok=True)
+        (ctx.build_dir / "nginx" / "source.c").write_text("int main;\n")
+        raise RuntimeError("simulated build failure")
+
+    monkeypatch.setattr(NginxInstaller, "prepare", _boom)
+
+    assert await cli.main(["build", str(ws_dir), "-c", str(cfg_path), "-q"]) == 1
+
+    [gen_id] = seen
+    ws = Workspace.open_or_create(ws_dir, allow_create=False)
+    assert gen_id not in ws.generation_ids
+    assert not (ws_dir / "generations" / gen_id).exists()
+    kept = ws_dir / "failed-logs" / gen_id
+    assert (kept / "configure.log").read_text() == "checking for cc... no\n"
+    tool_log = [p for p in kept.iterdir() if p.name.startswith("nginx_install-")]
+    assert len(tool_log) == 1 and "simulated build failure" in tool_log[0].read_text()
+    assert sorted(p.name for p in kept.iterdir() if not p.name.startswith("nginx_install-")) == [
+        "configure.log"
+    ]  # the logs only: no sources
+
+    # A clean removes them with the workspace.
+    assert Workspace.clean(ws_dir) is True
+    assert not ws_dir.exists()
+
+
+def test_preserve_failed_logs_refuses_a_symlinked_failed_logs_dir(tmp_path: Path) -> None:
+    ws = Workspace.open_or_create(tmp_path / "ws")
+    gen = ws.create_generation({"state": "building"})
+    gen.ensure_layout()
+    (gen.logs_dir / "build.log").write_text("x")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (ws.root / "failed-logs").symlink_to(elsewhere)
+
+    with pytest.raises(WorkspaceError, match="symlinked"):
+        ws.preserve_failed_logs(gen.gen_id)
+    assert list(elsewhere.iterdir()) == []
+
+    (ws.root / "failed-logs").unlink()
+    gen2 = ws.create_generation({"state": "building"})
+    gen2.logs_dir.rmdir()
+    assert ws.preserve_failed_logs(gen2.gen_id) is None  # no logs directory: nothing to keep

@@ -50,7 +50,7 @@ from nginx_install.container import (
     run_container_build,
     sanitize_config,
 )
-from nginx_install.installers import ExternalPluginInstaller, GeoIP2Installer
+from nginx_install.installers import ExternalPluginInstaller, GeoIP2Installer, NginxInstaller
 from nginx_install.sources import redact_text
 from nginx_install.utils import model_dump_yaml
 from nginx_install.workspace import collect_staged_inventory
@@ -395,9 +395,15 @@ if command == "cp":
         (state / "captured_config.mode").write_text(oct(mode))
     elif ":/out/" in src:
         shutil.copyfile(os.environ["FAKE_BUNDLE"], dst)
-    else:  # SRC/. into a directory, which is made if it does not exist
-        os.makedirs(dst, exist_ok=True)
-        Path(dst, "build.log").write_text(os.environ.get("FAKE_LOG_TEXT", "failed\\n"))
+    else:  # NAME:DIR/. into a directory, which is made if it does not exist
+        # The container's filesystem is FAKE_CONTAINER_ROOT: only what the
+        # inner build really left there can be copied.
+        inside = src.split(":", 1)[1].removesuffix("/.")
+        found = os.path.join(os.environ["FAKE_CONTAINER_ROOT"], inside.lstrip("/"))
+        if not os.path.isdir(found):
+            sys.stderr.write(f"Error: Could not find the file {inside} in container\\n")
+            sys.exit(1)
+        shutil.copytree(found, dst, dirs_exist_ok=True)
     sys.exit(0)
 if command == "start":
     say("FAKE_START_STDOUT", sys.stdout)
@@ -461,6 +467,32 @@ def _bundle(root: Path, *, staged_text: str | None = None, **meta_overrides: Any
     return write_bundle(built.ws, built.gen, root / "bundle.tar.gz")
 
 
+
+def _failed_build(engine: FakeEngine, log_text: str = "checking for cc... no\n") -> Path:
+    """Run a real build that fails, as the container's inner build does, in
+    the container's /work/build: the real workspace cleanup decides what is
+    left for --keep-failed-logs to copy. The build's own tool writes
+    log_text to a log (configure's, say); return that log's path."""
+    work = Path(os.environ["FAKE_CONTAINER_ROOT"]) / WORK.lstrip("/")
+    work.parent.mkdir(parents=True, exist_ok=True)
+    cfg_path = engine.state / "inner-config.yaml"
+    inner = Config()
+    inner.installers = []
+    cfg_path.write_text(model_dump_yaml(inner), encoding="utf-8")
+
+    async def fail(self: Any, ctx: Any) -> None:
+        (ctx.build_dir / "logs" / "configure.log").write_text(log_text)
+        (ctx.build_dir / "nginx").mkdir(exist_ok=True)
+        (ctx.build_dir / "nginx" / "Makefile").write_text("all:\n")  # not a log
+        raise RuntimeError("configure failed")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(NginxInstaller, "prepare", fail)
+        assert asyncio.run(cli.main(["build", str(work), "-c", str(cfg_path), "-q"])) == 1
+    [gen] = (work / "failed-logs").iterdir()
+    return gen / "configure.log"
+
+
 @pytest.fixture
 def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
     state = tmp_path / "engine"
@@ -477,6 +509,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
         wrapper.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
     monkeypatch.setenv("FAKE_ENGINE_STATE", str(state))
+    monkeypatch.setenv("FAKE_CONTAINER_ROOT", str(state / "container"))
     monkeypatch.setenv("FAKE_BUNDLE", str(_bundle(tmp_path / "fixture")))
     for var in (
         "FAKE_ENGINE_DOWN", "FAKE_BUILD_FAIL", "FAKE_BUILD_STDOUT", "FAKE_OS",
@@ -484,7 +517,7 @@ def engine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeEngine:
         "FAKE_SIGNAL_ON", "FAKE_SIGNAL_ARG", "FAKE_SIGNAL", "FAKE_SIGNAL_WAIT",
         "FAKE_SIGNAL_IGNORED", "FAKE_SIGNAL_CHATTY", "FAKE_SIGNAL_AFTER",
         "FAKE_HOLD_ARG", "FAKE_START_LINES", "FAKE_START_FLOOD", "FAKE_START_SLEEP",
-        "FAKE_LOG_TEXT", "FAKE_RM_FAIL", "FAKE_IID", "MAXMIND_KEY", "MAXMIND_ID",
+        "FAKE_RM_FAIL", "FAKE_IID", "MAXMIND_KEY", "MAXMIND_ID",
     ):
         monkeypatch.delenv(var, raising=False)
     scratch = tmp_path / "tmp"
@@ -846,6 +879,7 @@ def test_start_failure_cleans_up_and_keeps_logs(
     keep_failed_logs: bool,
 ) -> None:
     monkeypatch.setenv("FAKE_START_FAIL", "1")
+    kept = _failed_build(engine)
     out = engine.out / "server.tar.gz"
     logs = Path(f"{out}.logs")
 
@@ -855,16 +889,41 @@ def test_start_failure_cleans_up_and_keeps_logs(
     commands = engine.commands()
     assert commands[-1] == "rm" and engine.calls()[-1] == ["docker", "rm", "-f", name]
     assert _beside(engine) == (["server.tar.gz.logs"] if keep_failed_logs else [])
-    copy_logs = ["docker", "cp", f"{name}:/work/build/generations/.", str(logs)]
+    copy_logs = ["docker", "cp", f"{name}:/work/build/failed-logs/.", str(logs)]
+    err = capsys.readouterr().err
     if keep_failed_logs:
         assert engine.calls().index(copy_logs) < len(commands) - 1
-        assert (logs / "build.log").is_file()
+        gen = kept.parent.name
+        assert (logs / gen / "configure.log").read_text() == "checking for cc... no\n"
+        assert any(p.name.startswith("nginx_install-") for p in (logs / gen).iterdir())
+        assert not list(logs.rglob("Makefile"))  # logs only, never sources
+        assert f"Copied the build logs to {logs}" in err
     else:
         assert copy_logs not in engine.calls()
         assert not logs.exists()
-    assert "exit status 2" in capsys.readouterr().err
+    assert "exit status 2" in err
     for argv in engine.calls():
         _assert_no_env_or_mounts(argv)
+
+
+def test_a_failure_that_kept_no_logs_is_not_reported_copied(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("FAKE_START_FAIL", "1")
+    out = engine.out / "server.tar.gz"
+
+    # The build failed before it made its workspace: nothing to copy.
+    assert _build(engine, output=out, keep_failed_logs=True) == 1
+    err = capsys.readouterr().err
+    assert "Could not copy the build logs out of the container" in err
+    assert "Copied" not in err and _beside(engine) == []
+
+    # An empty failed-logs directory (a failure that wrote no log file).
+    (Path(os.environ["FAKE_CONTAINER_ROOT"]) / "work/build/failed-logs/g1").mkdir(parents=True)
+    assert _build(engine, output=out, keep_failed_logs=True) == 1
+    err = capsys.readouterr().err
+    assert "The failed build left no logs to copy" in err
+    assert "Copied" not in err and _beside(engine) == []
 
 
 @pytest.mark.parametrize(
@@ -879,13 +938,13 @@ def test_retained_logs_holding_a_secret_are_deleted(
     log_text: str,
 ) -> None:
     monkeypatch.setenv("FAKE_START_FAIL", "1")
-    monkeypatch.setenv("FAKE_LOG_TEXT", log_text)
+    _failed_build(engine, log_text)
     out = engine.out / "server.tar.gz"
 
     assert _build(engine, output=out, keep_failed_logs=True) == 1
 
     err = capsys.readouterr().err
-    assert "build.log" in err and "Deleted" in err
+    assert "configure.log" in err and "Deleted" in err
     assert LICENSE_KEY not in err and ACCOUNT_ID not in err
     assert list(engine.out.iterdir()) == []
 
@@ -894,7 +953,7 @@ def test_rejected_logs_that_cannot_be_deleted_are_not_reported_deleted(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FAKE_START_FAIL", "1")
-    monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+    _failed_build(engine, f"LicenseKey {LICENSE_KEY}\n")
     out = engine.out / "server.tar.gz"
     logs = Path(f"{out}.logs")
     real_rmtree = shutil.rmtree
@@ -917,7 +976,7 @@ def test_rejected_logs_are_reported_deleted_only_once_they_are_gone(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("FAKE_START_FAIL", "1")
-    monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+    kept = _failed_build(engine, f"LicenseKey {LICENSE_KEY}\n")
     out = engine.out / "server.tar.gz"
     logs = Path(f"{out}.logs")
     real_rmtree = shutil.rmtree
@@ -933,7 +992,7 @@ def test_rejected_logs_are_reported_deleted_only_once_they_are_gone(
 
     assert _build(engine, output=out, keep_failed_logs=True) == 1
 
-    assert (logs / "build.log").is_file()
+    assert (logs / kept.parent.name / "configure.log").is_file()
     err = capsys.readouterr().err
     assert f"Could not delete {logs}" in err and "Deleted" not in err
     assert LICENSE_KEY not in err
@@ -946,7 +1005,7 @@ def test_logs_left_by_an_interrupted_copy_are_reported_before_it_stops_the_build
     # be deleted. That must be said before KeyboardInterrupt goes on its way.
     monkeypatch.setenv("FAKE_START_FAIL", "1")
     monkeypatch.setenv("FAKE_SIGNAL_ON", "cp")
-    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/generations/.")
+    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/failed-logs/.")
     out = engine.out / "server.tar.gz"
     logs = Path(f"{out}.logs")
     real_rmtree = shutil.rmtree
@@ -984,7 +1043,7 @@ def test_logs_that_cannot_even_be_looked_at_leave_the_interruption_to_go_on(
     still goes on, after a warning that names the copy."""
     monkeypatch.setenv("FAKE_START_FAIL", "1")
     monkeypatch.setenv("FAKE_SIGNAL_ON", "cp")
-    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/generations/.")
+    monkeypatch.setenv("FAKE_SIGNAL_ARG", "/failed-logs/.")
     out = engine.out / "server.tar.gz"
     logs = Path(f"{out}.logs")
     real_lstat, real_rmtree = os.lstat, shutil.rmtree
@@ -1680,20 +1739,20 @@ def test_failed_logs_are_never_left_behind_unchecked(
         monkeypatch.setattr(os, "mkdir", mkdir)
     elif how == "signal_during_the_copy":
         monkeypatch.setenv("FAKE_SIGNAL_ON", "cp")
-        monkeypatch.setenv("FAKE_SIGNAL_ARG", "/generations/.")
+        monkeypatch.setenv("FAKE_SIGNAL_ARG", "/failed-logs/.")
     elif how == "copy_fails":
         real_run = container._run
 
         def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             proc = real_run(argv, **kwargs)
-            if argv[1] == "cp" and argv[2].endswith("/generations/."):
+            if argv[1] == "cp" and argv[2].endswith("/failed-logs/."):
                 # Some files were copied before it failed.
                 return subprocess.CompletedProcess(argv, 1, "", "Error: no such path\n")
             return proc
 
         monkeypatch.setattr(container, "_run", run)
     else:
-        monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+        _failed_build(engine, f"LicenseKey {LICENSE_KEY}\n")
         if how == "signal_while_the_rejection_is_formatted":
             real_scan = container.scan_tree_for_secrets
 
@@ -1724,7 +1783,7 @@ def test_failed_logs_are_never_left_behind_unchecked(
     assert not os.path.lexists(logs)  # not even an empty directory
     assert _beside(engine) == []
     assert engine.commands()[-1] == "rm"
-    copy = ["docker", "cp", f"{_container_name(engine)}:/work/build/generations/.", str(logs)]
+    copy = ["docker", "cp", f"{_container_name(engine)}:/work/build/failed-logs/.", str(logs)]
     # A signal before the copy stops the build before the copy starts.
     assert started.count(copy) == (0 if how == "signal_while_making_the_directory" else 1)
     if how == "signal_during_the_copy":
@@ -1732,9 +1791,9 @@ def test_failed_logs_are_never_left_behind_unchecked(
     err = capsys.readouterr().err
     assert LICENSE_KEY not in err
     if how == "copy_fails":
-        assert "Could not copy the build files out of the container: Error: no such path" in err
+        assert "Could not copy the build logs out of the container (the build may have failed before it kept any): Error: no such path" in err
     elif how in ("signal_while_the_rejection_is_formatted", "signal_during_the_deletion"):
-        assert "build.log" in err and "Deleted the copied build files" in err
+        assert "configure.log" in err and "Deleted the copied build logs" in err
 
 
 def test_real_signal_while_the_bundle_is_checked_publishes_nothing(
@@ -2090,7 +2149,7 @@ def test_real_sigint_stops_a_container_build_under_asyncio_run(
     argv = ["build", "--container", "debian:13", "-c", str(_write_config(engine)), "-o", str(out)]
     if when == "log_deletion":
         monkeypatch.setenv("FAKE_START_FAIL", "1")
-        monkeypatch.setenv("FAKE_LOG_TEXT", f"LicenseKey {LICENSE_KEY}\n")
+        _failed_build(engine, f"LicenseKey {LICENSE_KEY}\n")
         argv.append("--keep-failed-logs")
         logs = Path(f"{out}.logs")
         real_rmtree = shutil.rmtree
