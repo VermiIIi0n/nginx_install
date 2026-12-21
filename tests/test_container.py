@@ -1957,27 +1957,33 @@ def test_write_fd_writes_everything_through_partial_writes(
     assert calls > len(data) // 7
 
 
-def test_engine_output_keeps_its_place_after_what_was_buffered(
+def test_engine_output_keeps_its_place_after_the_builds_own_messages(
     engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     # The output goes to the file descriptors behind sys.stdout and
-    # sys.stderr; what their objects still buffer must reach them first.
+    # sys.stderr, unflushed (a flush could wait on a full pipe and hold off
+    # a signal): the build's own messages are flushed as they are written.
     monkeypatch.setenv("FAKE_START_STDOUT", "during the build\n")
     monkeypatch.setenv("FAKE_START_STDERR", "a warning from the build\n")
+    monkeypatch.setenv("FAKE_RM_FAIL", "1")  # a warning of the build's own, after it
     paths = {name: tmp_path / f"{name}.txt" for name in ("stdout", "stderr")}
     streams = {name: open(path, "w", encoding="utf-8") for name, path in paths.items()}
     try:
         with monkeypatch.context() as patch:
             for name, stream in streams.items():
-                stream.write(f"before, on {name}\n")  # buffered, not yet written
                 patch.setattr(sys, name, stream)
-            assert _build(engine, quiet=True) == 0
+            assert _build(engine) == 1
     finally:
         for stream in streams.values():
             stream.close()
 
-    assert paths["stdout"].read_text() == "before, on stdout\nduring the build\n"
-    assert paths["stderr"].read_text() == "before, on stderr\na warning from the build\n"
+    stdout = paths["stdout"].read_text().splitlines()
+    assert stdout[0] == "Building in a linux/amd64 container from debian:13 with docker"
+    summary = next(i for i, line in enumerate(stdout) if line.startswith("Wrote bundle"))
+    assert 0 < stdout.index("during the build") < summary  # the summary comes after
+    stderr = paths["stderr"].read_text().splitlines()
+    assert stderr[0] == "a warning from the build"
+    assert stderr[-1].startswith("Could not remove the build container")
 
 
 class _ClosedTerminal(io.TextIOBase):
@@ -2417,3 +2423,79 @@ async def test_only_linux_amd64_containers_are_built(
     assert rc == 1
     assert "ISA compatibility can be checked for x86-64 only" in capsys.readouterr().err
     assert engine.calls() == [] and not out.exists()
+
+
+# --- final review I12, M2: a blocked terminal holds off neither a signal nor the clean-up
+
+
+class _BlockedFlush(io.TextIOBase):
+    """A stdout whose flush waits, as on a full pipe nobody reads; its file
+    descriptor (a file) takes the forwarded output."""
+
+    def __init__(self, path: Path) -> None:
+        self._file = open(path, "w", encoding="utf-8")  # noqa: SIM115
+        self.flushes = 0
+
+    def fileno(self) -> int:
+        return self._file.fileno()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        return self._file.write(text)
+
+    def flush(self) -> None:
+        self.flushes += 1
+        time.sleep(15)  # the handlers set for the build never raise
+
+
+def test_a_blocked_stdout_flush_does_not_hold_off_a_signal(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FAKE_SIGNAL_ON", "start")
+    blocked = _BlockedFlush(tmp_path / "stdout")
+    monkeypatch.setattr(sys, "stdout", blocked)
+    started = time.monotonic()
+
+    with _handlers_from_before():
+        with pytest.raises(KeyboardInterrupt):
+            _build(engine, quiet=True)
+
+    assert time.monotonic() - started < 8
+    assert blocked.flushes == 0
+    assert engine.commands()[-1] == "rm"
+    assert _beside(engine) == []
+
+
+@pytest.mark.parametrize("failure", ["start", "bundle"])
+def test_clean_up_runs_before_any_warning_is_written(
+    engine: FakeEngine, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    if failure == "start":
+        monkeypatch.setenv("FAKE_START_FAIL", "1")
+    else:  # refused once it is staged beside the output
+        bad = engine.state / "bad.tar.gz"
+        bad.write_bytes(b"not a bundle")
+        monkeypatch.setenv("FAKE_BUNDLE", str(bad))
+    seen: list[tuple[str, list[str], list[str]]] = []
+
+    class Recording(io.StringIO):
+        def write(self, text: str) -> int:
+            seen.append((text, engine.commands(), _beside(engine)))
+            return super().write(text)
+
+    monkeypatch.setattr(sys, "stderr", Recording())
+
+    assert _build(engine, quiet=True) == 1
+
+    warnings = [(cmds, beside) for text, cmds, beside in seen if text.strip()]
+    assert warnings  # a failure is reported
+    for commands, beside in warnings:
+        assert commands[-1] == "rm"  # the container was removed first
+        assert beside == []  # and the staging directory
+
+
+def test_fileno_of_a_stream_without_one_is_none() -> None:
+    assert container._fileno(object()) is None  # type: ignore[arg-type]
+    assert container._fileno(io.StringIO()) is None

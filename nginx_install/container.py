@@ -397,7 +397,7 @@ def _fileno(stream: TextIO) -> int | None:
     """stream's file descriptor, if it has one."""
     try:
         return stream.fileno()
-    except (OSError, ValueError):  # io.UnsupportedOperation is both
+    except (AttributeError, OSError, ValueError):  # io.UnsupportedOperation is both
         return None
 
 
@@ -681,12 +681,12 @@ def _forward(
     blocked terminal, never later; the output still to come is dropped. A
     failed write is raised within _POLL_SECONDS, even while proc is silent.
     The output goes to the file descriptors behind sys.stdout and
-    sys.stderr, which are flushed first, so it keeps its place after what
-    they already hold (see _RedactingWriter).
+    sys.stderr (see _RedactingWriter). They are not flushed here: a flush
+    waiting on a full pipe would hold off a signal. Every message before
+    this was flushed as it was written (see run_container_build's tell and
+    warn), so the output still keeps its place after them.
     """
     assert proc.stdout is not None and proc.stderr is not None
-    sys.stdout.flush()
-    sys.stderr.flush()
     writers = {
         proc.stdout.fileno(): redactor.writer(sys.stdout),
         proc.stderr.fileno(): redactor.writer(sys.stderr),
@@ -1216,6 +1216,7 @@ def run_container_build(
     created: str | None = None  # the container to remove, once one may exist
     published: tuple[dict[str, Any], int] | None = None
     cleaned = False
+    notes: list[str] = []  # warnings, written once the clean-up has run
     with _Signals() as signals:
         if not _engine_is_running(engine, signals):
             hint = _START_HINTS.get(engine, _START_HINTS["docker"])
@@ -1264,7 +1265,7 @@ def run_container_build(
             ).returncode
             if status != 0:
                 if keep_failed_logs:
-                    _keep_failed_logs(engine, name, logs, scan_logs, signals, warn)
+                    _keep_failed_logs(engine, name, logs, scan_logs, signals, notes.append)
                 raise _StepFailed(f"The build in the container failed (exit status {status})")
             stage = Path(tempfile.mkdtemp(prefix=".nginx-install-", dir=out.parent))
             stage_made = _identity(stage)
@@ -1281,11 +1282,17 @@ def run_container_build(
             _publish(staged, out)
             published = (meta, size)
         except _StepFailed as exc:
-            warn(str(exc))
+            notes.append(str(exc))
         except (BundleError, ValueError, OSError) as exc:
-            warn(f"An error occurred: {exc}")
+            notes.append(f"An error occurred: {exc}")
         finally:
-            cleaned = _clean_up(engine, tmp, stage, stage_made, created, warn)
+            try:
+                cleaned = _clean_up(engine, tmp, stage, stage_made, created, notes.append)
+            finally:
+                # Only now, with the container and the staging directory
+                # gone, can a write waiting on a full pipe do no harm.
+                for note in notes:
+                    warn(note)
     if published is None:
         return 1
     tell(_summary(out, *published, config_path))
