@@ -55,6 +55,7 @@ from nginx_install.sources import redact_text
 from nginx_install.utils import model_dump_yaml
 from nginx_install.workspace import collect_staged_inventory
 
+from tests.conftest import synthetic_build_env
 from tests.test_bundle import _published_workspace
 
 
@@ -450,9 +451,7 @@ def _bundle(root: Path, *, staged_text: str | None = None, **meta_overrides: Any
         (built.gen.stage_dir / "etc" / "nginx" / "geoip.conf").write_text(staged_text)
         meta["staged_files"] = collect_staged_inventory(built.gen.stage_dir)
     meta["build_env"] = {
-        "os_id": "debian",
-        "os_version_id": "13",
-        "target_cpu": "x86-64-v2",
+        **synthetic_build_env(SimpleNamespace(cfg=_config())),
         "required_cpu_features": ["sse4_2", "ssse3"],
     }
     # Built from the sanitised copy of the config the tests request.

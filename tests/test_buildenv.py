@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import dataclasses
 import errno
+import json
 from getpass import getuser
 import os
 from pathlib import Path
@@ -104,7 +105,11 @@ async def test_build_compiler_is_used_for_features_and_version(
             buildenv, "_compiler_version", lambda ctx, cc: versions.append(" ".join(cc)) or "v"
         )
         monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
-        monkeypatch.setattr(buildenv, "read_os_release", lambda *a, **k: {})
+        monkeypatch.setattr(
+            buildenv, "read_os_release", lambda *a, **k: {"ID": "debian", "VERSION_ID": "13"}
+        )
+        monkeypatch.setattr(buildenv, "_glibc_version", lambda: "glibc 2.41")
+        monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
         assert buildenv.collect_build_env(ctx)["compiler"] == "v"
         assert versions == ["/opt/x/bin/gcc"]
     finally:
@@ -127,6 +132,8 @@ async def test_collect_build_env_shape(
             },
         )
         monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
+        monkeypatch.setattr(buildenv, "_glibc_version", lambda: "glibc 2.41")
+        monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
         monkeypatch.setattr(
             buildenv, "_compiler_version", lambda ctx, cc: "cc (Debian 14.2.0-19) 14.2.0"
         )
@@ -248,6 +255,7 @@ def _meta(**overrides: Any) -> dict[str, Any]:
         "os_version_id": "13",
         "dpkg_arch": "amd64",
         "machine": "x86_64",
+        "glibc_version": "glibc 2.41",
         "required_cpu_features": ["avx2", "sse2"],
     }
     env.update(overrides)
@@ -326,12 +334,79 @@ def test_old_build_without_build_env_warns(tmp_path: Path) -> None:
     assert "build environment" in warnings[0]
 
 
-def test_missing_build_env_keys_are_skipped(tmp_path: Path) -> None:
-    host = buildenv.HostFacts(
-        os_id="", os_version_id="", dpkg_arch=None, machine="", cpu_flags=frozenset()
-    )
-    meta = {"build_env": {"package_version": nginx_install.__version__}}
-    assert buildenv.check_host_matches_build(meta, tmp_path / "absent", host) == []
+_REQUIRED = ("os_id", "os_version_id", "machine", "dpkg_arch", "glibc_version")
+
+
+@pytest.mark.parametrize("key", [*_REQUIRED, "required_cpu_features"])
+@pytest.mark.parametrize("value", ["<absent>", None, "", 13, ["x"]])
+def test_incomplete_build_env_is_refused(tmp_path: Path, key: str, value: Any) -> None:
+    # Only an absent build_env is a legacy build: a record missing a field
+    # no longer skips that check.
+    meta = _meta()
+    if value == "<absent>":
+        del meta["build_env"][key]
+    elif key == "required_cpu_features" and value == ["x"]:
+        meta["build_env"][key] = ["sse2", 5]
+    else:
+        meta["build_env"][key] = value
+    with pytest.raises(WorkspaceError, match=key):
+        buildenv.check_host_matches_build(meta, _elf(tmp_path, 62), _DEBIAN_HOST)
+
+
+@pytest.mark.parametrize("env", [None, [], "debian", {"package_version": "0.2.1"}])
+def test_null_or_malformed_build_env_is_refused(tmp_path: Path, env: Any) -> None:
+    with pytest.raises(WorkspaceError, match="build_env"):
+        buildenv.check_host_matches_build(
+            {"build_env": env}, _elf(tmp_path, 62), _DEBIAN_HOST
+        )
+
+
+@pytest.mark.parametrize(
+    "unknown", ["os_release", "dpkg_arch", "machine", "glibc_version"]
+)
+async def test_build_fails_rather_than_record_an_unknown_fact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unknown: str
+) -> None:
+    ctx = _ctx(tmp_path, [], "x86-64")
+    try:
+        monkeypatch.setattr(cpu, "compiler_isa_features", _fake_features)
+        monkeypatch.setattr(buildenv, "_compiler_version", lambda ctx, cc: "cc 14")
+        osr = {"ID": "debian", "VERSION_ID": "13"}
+        monkeypatch.setattr(
+            buildenv, "read_os_release", lambda *a, **k: {} if unknown == "os_release" else osr
+        )
+        monkeypatch.setattr(
+            buildenv, "_dpkg_arch", lambda: None if unknown == "dpkg_arch" else "amd64"
+        )
+        monkeypatch.setattr(
+            buildenv.platform, "machine", lambda: "" if unknown == "machine" else "x86_64"
+        )
+        monkeypatch.setattr(
+            buildenv, "_glibc_version", lambda: None if unknown == "glibc_version" else "glibc 2.41"
+        )
+        with pytest.raises(WorkspaceError, match="could not learn"):
+            buildenv.collect_build_env(ctx)
+    finally:
+        await ctx.aclose()
+
+
+async def test_install_refuses_a_null_build_env_before_host_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    meta = gen.load_meta()
+    meta["build_env"] = None
+    gen.save_meta(meta)
+    host_actions = _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+
+    for extra in (["--keep-build"], ["--dry"]):
+        argv = ["install", str(ws_dir), "--no-build", *extra, "-c", str(cfg_path), "-q"]
+        assert await cli.main(argv) == 1
+        assert "build_env" in capsys.readouterr().err
+    assert host_actions == []
 
 
 def test_package_version_difference_warns(tmp_path: Path) -> None:
@@ -393,8 +468,8 @@ def test_unreadable_cpu_flags_refused_only_when_features_required(tmp_path: Path
         ),
     ):
         buildenv.check_host_matches_build(_meta(), _elf(tmp_path, 62), host)
-    for meta in (_meta(required_cpu_features=[]), _meta(required_cpu_features=None)):
-        assert buildenv.check_host_matches_build(meta, _elf(tmp_path, 62), host) == []
+    meta = _meta(required_cpu_features=[])
+    assert buildenv.check_host_matches_build(meta, _elf(tmp_path, 62), host) == []
 
 
 def _prebuilt_workspace(
@@ -553,8 +628,6 @@ _SKIPPED = "prebuilt checks were skipped in the dry run"
         pytest.param("unreadable_stage_dir", marks=_AS_ROOT),
         pytest.param("unreadable_stage_root", marks=_AS_ROOT),
         pytest.param("unreadable_generations", marks=_AS_ROOT),
-        "invalid_marker",
-        "dangling_generation",
         "elf_read_error",
     ],
 )
@@ -580,11 +653,7 @@ async def test_dry_run_read_failures_warn_and_continue(
         "unreadable_stage_root": gen.stage_dir,
         "unreadable_generations": gen.root.parent,
     }.get(failure)
-    if failure == "invalid_marker":
-        (ws_dir / workspace.WORKSPACE_MARKER).write_text("{", encoding="utf-8")
-    elif failure == "dangling_generation":
-        shutil.rmtree(gen.root)
-    elif failure == "elf_read_error":
+    if failure == "elf_read_error":
 
         def _unreadable_elf(path: Path) -> int:
             raise PermissionError(13, "Permission denied", str(path))
@@ -602,6 +671,55 @@ async def test_dry_run_read_failures_warn_and_continue(
     finally:
         if unreadable is not None:
             unreadable.chmod(mode)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "invalid_marker_json",
+        "invalid_marker_format",
+        "unrecorded_current",
+        "dangling_generation",
+        "missing_meta",
+        "invalid_meta_json",
+    ],
+)
+async def test_dry_run_refuses_a_structurally_invalid_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: str,
+) -> None:
+    # Read-only inspection has shown the workspace cannot be installed: the
+    # dry run says so (even with -q) instead of skipping its checks.
+    ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
+    gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
+    assert gen is not None
+    host_actions = _record_host_actions(monkeypatch)
+    monkeypatch.setattr(buildenv, "current_host_facts", lambda **_: _DEBIAN_HOST)
+    marker = ws_dir / workspace.WORKSPACE_MARKER
+    if failure == "invalid_marker_json":
+        marker.write_text("{", encoding="utf-8")
+    elif failure == "invalid_marker_format":
+        marker.write_text('{"owner": "someone"}', encoding="utf-8")
+    elif failure == "unrecorded_current":
+        data = json.loads(marker.read_text())
+        data["generations"] = []
+        marker.write_text(json.dumps(data), encoding="utf-8")
+    elif failure == "dangling_generation":
+        shutil.rmtree(gen.root)
+    elif failure == "missing_meta":
+        gen.meta_path.unlink()
+    else:
+        gen.meta_path.write_text("not json", encoding="utf-8")
+
+    for quiet in ([], ["-q"]):
+        argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path), *quiet]
+        assert await cli.main(argv) == 1
+        err = capsys.readouterr().err
+        assert "An error occurred" in err
+        assert _SKIPPED not in err
+    assert host_actions == []
 
 
 @pytest.mark.parametrize(
@@ -1063,7 +1181,9 @@ async def test_dry_run_file_vanishing_mid_read_counts_as_missing(
     capsys: pytest.CaptureFixture[str],
     target: str,
 ) -> None:
-    """A marker or meta.json gone by the time it is read is missing, not a refusal."""
+    """A marker gone by the time it is read is missing: nothing to check. A
+    meta.json gone then leaves a generation that cannot be installed, which
+    the dry run refuses as the real run would."""
     ws_dir, cfg_path = _prebuilt_workspace(tmp_path, _meta()["build_env"])
     gen = Workspace.open_or_create(ws_dir, allow_create=False).get_current_generation()
     assert gen is not None
@@ -1079,7 +1199,7 @@ async def test_dry_run_file_vanishing_mid_read_counts_as_missing(
     _vanish_when_read(monkeypatch, path)
 
     argv = ["install", str(ws_dir), "--no-build", "--dry", "-c", str(cfg_path)]
-    assert await cli.main(argv) == 0
+    assert await cli.main(argv) == (0 if target == "marker" else 1)
     assert not path.exists()
     assert facts_calls == []
     err = capsys.readouterr().err
@@ -1087,5 +1207,5 @@ async def test_dry_run_file_vanishing_mid_read_counts_as_missing(
         # Like any directory without a marker: nothing to check, silently.
         assert "Warning" not in err
     else:
-        assert err.count(_SKIPPED) == 1
+        assert _SKIPPED not in err
         assert "Generation metadata missing" in err

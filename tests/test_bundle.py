@@ -15,6 +15,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,6 +33,7 @@ from nginx_install.config import Config
 from nginx_install.context import Context, config_secrets
 from nginx_install.installers import GeoIP2Installer, NginxInstaller
 from nginx_install.utils import model_dump_yaml
+from tests.conftest import FAKE_ELF, synthetic_build_env
 from nginx_install.workspace import (
     FORMAT_VERSION,
     WORKSPACE_LOCK,
@@ -73,7 +75,7 @@ def _published_workspace(tmp_path: Path) -> Built:
     stage = gen.stage_dir
     nginx = stage / "usr" / "sbin" / "nginx"
     nginx.parent.mkdir(parents=True)
-    nginx.write_bytes(b"prebuilt-nginx")
+    nginx.write_bytes(FAKE_ELF + b"prebuilt-nginx")
     os.chmod(nginx, 0o755)
     bin_dir = stage / "etc" / "nginx" / "bin"
     bin_dir.mkdir(parents=True)
@@ -257,7 +259,7 @@ def test_round_trip_validates(built: Built, bundle_path: Path, sandbox: Sandbox)
     assert not (root / WORKSPACE_OP_LOCK).exists()
     gen_dir = root / "generations" / built.gen.gen_id
     nginx = gen_dir / "stage" / "usr" / "sbin" / "nginx"
-    assert nginx.read_bytes() == b"prebuilt-nginx"
+    assert nginx.read_bytes() == FAKE_ELF + b"prebuilt-nginx"
     assert os.access(nginx, os.X_OK)
     assert stat.S_IMODE(nginx.stat().st_mode) == 0o755
     assert os.readlink(gen_dir / "stage" / "etc" / "nginx" / "bin" / "openresty") == (
@@ -1436,10 +1438,15 @@ async def _install(bundle_file: Path, built: Built, *extra: str) -> int:
     return await cli.main(argv)
 
 
-def _set_build_env(built: Built, **env: str) -> None:
+def _set_build_env(built: Built, **env: Any) -> None:
+    """Record the synthetic build machine's build_env, with env's changes."""
     meta = built.gen.load_meta()
-    meta["build_env"] = env
+    meta["build_env"] = {**synthetic_build_env_for(built.cfg), **env}
     built.gen.save_meta(meta)
+
+
+def synthetic_build_env_for(cfg: Config) -> dict[str, Any]:
+    return synthetic_build_env(SimpleNamespace(cfg=cfg))
 
 
 async def test_pack_then_install_from_file(
@@ -1886,7 +1893,11 @@ async def test_bundle_dry_run_writes_only_its_temp_dir(
     before = _snapshot(tmp_path, skip=scratch_root)
 
     host = buildenv.HostFacts(
-        os_id="debian", os_version_id="13", dpkg_arch=None, machine="", cpu_flags=frozenset()
+        os_id="debian",
+        os_version_id="13",
+        dpkg_arch=None,
+        machine="",
+        cpu_flags=frozenset({"sse", "sse2"}),
     )
     calls: list[dict[str, Any]] = []
 
@@ -2446,3 +2457,25 @@ async def test_root_lookup_diagnostics_redact_the_maxmind_key(
     assert rc == (0 if case == "eacces_dry_warning" else 1)
     assert SECRET not in err
     assert "keep-***" in err
+
+
+# --- final review I2: the general tests run the server checks -----------------
+
+
+async def test_general_tests_record_and_check_a_complete_build_env(
+    built: Built, bundle_path: Path, scratch_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The conftest stubs are one coherent machine: what a build records
+    # passes the checks against the host facts general tests see.
+    env = cli.collect_build_env(SimpleNamespace(cfg=built.cfg))  # type: ignore[arg-type]
+    assert buildenv.build_env_problems(env) == []
+    host = buildenv.current_host_facts(dry=False)
+    staged = built.gen.stage_dir / "usr" / "sbin" / "nginx"
+    assert buildenv.check_host_matches_build({"build_env": env}, staged, host) == []
+
+    # And an install through the CLI runs them: another CPU is refused.
+    _set_build_env(built, required_cpu_features=["avx512f"])
+    other = write_bundle(built.ws, built.gen, bundle_path.parent / "avx512.tar.gz")
+    host_actions = _record_host_actions(monkeypatch)
+    assert await _install(other, built) == 1
+    assert host_actions == []

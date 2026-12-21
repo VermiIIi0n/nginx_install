@@ -41,6 +41,7 @@ from nginx_install.sources import (
     verify_sha256,
 )
 from nginx_install.utils import model_dump_yaml
+from tests.conftest import FAKE_ELF
 from nginx_install.workspace import (
     Workspace,
     WorkspaceError,
@@ -306,6 +307,7 @@ async def test_managed_no_build_dry_run_starts_no_subprocess(
         "os_version_id": "13",
         "dpkg_arch": "amd64",
         "machine": "x86_64",
+        "glibc_version": "glibc 2.41",
         "target_cpu": "x86-64-v3",
         "required_cpu_features": ["avx2", "sse2"],
     }
@@ -4572,7 +4574,7 @@ async def test_subfilter_prepare_revision_invalidates_old_prepared_gen_not_built
         built_dirs.append(ctx.build_dir)
         b = ctx.stage_dir / "usr" / "sbin" / "nginx"
         b.parent.mkdir(parents=True, exist_ok=True)
-        b.write_bytes(b"built-nginx")
+        b.write_bytes(FAKE_ELF + b"built-nginx")  # the synthetic build machine's
         os.chmod(b, 0o755)
 
     monkeypatch.setattr(NginxInstaller, "prepare", _fake_core_prepare)

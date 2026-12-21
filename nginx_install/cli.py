@@ -551,13 +551,13 @@ def _staged_path(stage_dir: Path, path: Path) -> Path:
 def _dry_read_refuses(exc: BaseException) -> bool:
     """Whether a failure to read the workspace refuses --dry instead of skipping.
 
-    A missing file, a permission problem or contents that are not valid skip
-    the checks. Any other OSError, raised or kept as the cause, refuses.
+    Only a permission problem skips the checks (with a warning): the dry run
+    may lack the rights the real run has. Everything else that read-only
+    inspection establishes refuses as the real run would: an invalid
+    marker, a current generation the marker does not record, a dangling
+    generation, a missing or invalid meta.json, and any other OSError.
     """
-    if isinstance(exc, (WorkspaceMissingError, WorkspaceReadError, PermissionError)):
-        return False
-    err = exc if isinstance(exc, OSError) else exc.__cause__
-    return isinstance(err, OSError)
+    return not isinstance(exc, (WorkspaceReadError, PermissionError))
 
 
 def _verify_staged_nginx_binary(
@@ -1146,14 +1146,15 @@ class _WorkspaceSession:
     def dry_check_prebuilt(self, root: Path) -> None:
         """Run the prebuilt checks for --dry without any lock, write or subprocess.
 
-        A directory without a workspace marker has nothing to check. A
-        permission problem, an invalid marker or a missing generation
-        directory or meta.json skips the checks with a warning. Everything
-        else refuses as a real run would: validation failures (including
-        malformed, symlinked or overlong staged paths and missing staged
-        files) and OS errors other than a permission error. Each file is
-        classified on the one open that reads it, so a file that vanishes
-        meanwhile counts as missing.
+        A directory without a workspace marker has nothing to check. Only a
+        permission problem skips the checks with a warning. Everything else
+        refuses as a real run would, -q or not: an invalid marker, an
+        unrecorded current generation, a dangling generation, a missing or
+        invalid meta.json, validation failures (including malformed,
+        symlinked or overlong staged paths and missing staged files) and OS
+        errors other than a permission error. Each file is classified on the
+        one open that reads it, so a file that vanishes meanwhile counts as
+        missing.
         """
         skipped = _DRY_SKIPPED
         try:

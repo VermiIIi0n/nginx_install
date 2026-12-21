@@ -119,6 +119,11 @@ async def test_build_env_probes_run_as_the_build_user(
     popen = _Popen(ctx.nginx_src_dir)
     monkeypatch.setattr(context.subprocess, "Popen", popen)
     monkeypatch.setattr(buildenv, "_dpkg_arch", lambda: "amd64")
+    monkeypatch.setattr(
+        buildenv, "read_os_release", lambda *a, **k: {"ID": "debian", "VERSION_ID": "13"}
+    )
+    monkeypatch.setattr(buildenv, "_glibc_version", lambda: "glibc 2.41")
+    monkeypatch.setattr(buildenv.platform, "machine", lambda: "x86_64")
     ctx.build_compiler = ("/usr/bin/cc",)
     ctx.cfg.core.configure_opts = [
         "--with-openssl=../modules/openssl",
