@@ -282,6 +282,7 @@ A workspace without `build_env` (built before this change) skips checks 1–3 wi
    ```
    - The command inside runs as root: `nginx-install build /work/build --user builder -c /run/nginx-install/config.yaml --jobs N`, then `nginx-install pack /work/build -c … -o /out/<file>`.
    - The sanitised config contains no secrets. It exists only in the container's writable layer, which is deleted with the container.
+   - As built: the sanitised config drops the MaxMind `account_id` and `license_key` and every field named like a secret, but keeps the proxy and source URLs with any credentials in them, because the build downloads through them. Those reach only the throwaway container, by `<engine> cp`, never the image (whose build context holds only the package) nor an environment variable; the returned bundle and any kept logs are scanned and refused if they hold one.
    - The workspace stays on the container's own filesystem, never a macOS bind mount, which is many times slower.
    - The build user is created in the image.
    - Root inside the throwaway container lets the existing `install_packages` host action run in-process for any version-specific build packages not baked into layer 1.
@@ -290,6 +291,7 @@ A workspace without `build_env` (built before this change) skips checks 1–3 wi
 **Failure and interruption:**
 - On SIGINT or SIGTERM, run `<engine> rm -f <name>` and remove the `.part` file.
 - With `--keep-failed-logs`, a failed build first copies `/work/build/generations/*/logs` out with `<engine> cp` to `<file>.logs/`, before the container is removed.
+  - As built: a failed build moves its generation's `logs/` to `<workspace>/failed-logs/<generation>/` before the generation is removed, and the host copies only `/work/build/failed-logs/.`, reporting a copy only if it holds a file.
 
 **Image check:** the image must report a supported OS (Debian stable, Ubuntu 24.04 or 26.04) in `/etc/os-release`; otherwise refuse.
 
