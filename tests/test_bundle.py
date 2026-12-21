@@ -2605,3 +2605,41 @@ async def test_root_pack_refuses_a_plugin_its_worker_rejects(
     err = capsys.readouterr().err
     assert "Invalid plugin configuration: PackPlugin: flavour" in err
     assert not out.exists()
+
+
+# --- final review I5: a non-x86 build's target cannot be checked --------------
+
+
+@pytest.mark.parametrize("dry", [False, True])
+@pytest.mark.parametrize(
+    "machine, target, warned",
+    [
+        ("aarch64", "neoverse-n1", True),
+        ("aarch64", None, False),
+        ("x86_64", "x86-64-v2", False),
+    ],
+)
+async def test_pack_warns_that_a_non_x86_target_cannot_be_checked(
+    built: Built,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    machine: str,
+    target: str | None,
+    warned: bool,
+    dry: bool,
+) -> None:
+    built.cfg.core.target_cpu = target
+    built.cfg_path.write_text(model_dump_yaml(built.cfg), encoding="utf-8")
+    meta = built.gen.load_meta()
+    meta["config_fingerprint"] = cli._config_fingerprint(built.cfg)
+    built.gen.save_meta(meta)
+    _set_build_env(built, machine=machine, dpkg_arch="arm64" if machine == "aarch64" else "amd64")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out, *(["--dry"] if dry else [])) == 0
+
+    err = capsys.readouterr().err
+    message = "its CPU compatibility cannot be checked on the server"
+    assert (message in err) is warned
+    if warned:
+        assert "aarch64" in err and "x86-64 only" in err

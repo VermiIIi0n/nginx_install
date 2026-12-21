@@ -23,6 +23,9 @@ SUPPORTED_OS: frozenset[tuple[str, str]] = frozenset(
     {("debian", "13"), ("ubuntu", "24.04"), ("ubuntu", "26.04")}
 )
 
+# The machines whose CPU features are learned and checked (cpu.ISA_EXTENSIONS
+# are x86 extensions): x86-64 only.
+ISA_CHECKED_MACHINES = frozenset({"x86_64"})
 # platform.machine() -> ELF e_machine (EM_X86_64, EM_AARCH64)
 _ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 

@@ -2309,7 +2309,7 @@ async def test_cli_container_build_passes_its_options(
     rc = await cli.main(
         [
             "build", "--container", "debian:13", "-c", cfg, "-o", str(out),
-            "--engine", "podman", "--platform", "linux/arm64", "-j", "3", "-q",
+            "--engine", "podman", "--platform", "linux/amd64", "-j", "3", "-q",
         ]
     )
 
@@ -2318,9 +2318,9 @@ async def test_cli_container_build_passes_its_options(
     assert capsys.readouterr().out == ""
     assert {argv[0] for argv in engine.calls()} == {"podman"}
     create = engine.call("create")
-    assert create[4:6] == ["--platform", "linux/arm64"]
+    assert create[4:6] == ["--platform", "linux/amd64"]
     build = engine.call("build")
-    assert build[build.index("-t") + 1].startswith("nginx-install-builder:debian-13-arm64-")
+    assert build[build.index("-t") + 1].startswith("nginx-install-builder:debian-13-amd64-")
     assert "--jobs 3" in create[-1]
 
 
@@ -2396,3 +2396,24 @@ def test_the_success_fixture_matches_its_config(engine: FakeEngine) -> None:
     meta = read_bundle_meta(Path(os.environ["FAKE_BUNDLE"]))
     assert meta["config_fingerprint"] == cli._config_fingerprint(clean)
     assert meta["config_fingerprint"] == cli._config_fingerprint(_config())
+
+
+# --- final review I5: CPU compatibility is checked for x86-64 only ------------
+
+
+@pytest.mark.parametrize(
+    "platform", ["linux/arm64", "linux/arm/v7", "linux/riscv64", "linux/386", "LINUX/AMD64", ""]
+)
+async def test_only_linux_amd64_containers_are_built(
+    engine: FakeEngine, capsys: pytest.CaptureFixture[str], platform: str
+) -> None:
+    cfg = str(_write_config(engine))
+    out = engine.out / "x.tar.gz"
+
+    rc = await cli.main(
+        ["build", "--container", "debian:13", "-c", cfg, "-o", str(out), "--platform", platform]
+    )
+
+    assert rc == 1
+    assert "ISA compatibility can be checked for x86-64 only" in capsys.readouterr().err
+    assert engine.calls() == [] and not out.exists()

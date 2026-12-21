@@ -82,6 +82,18 @@ class ContainerConfigError(ValueError):
     """The config cannot be built reproducibly inside a container."""
 
 
+# The servers' CPU compatibility is learned and checked for x86-64 only.
+CONTAINER_PLATFORM = "linux/amd64"
+
+
+def check_container_platform(platform: str) -> None:
+    if platform != CONTAINER_PLATFORM:
+        raise ContainerConfigError(
+            f"--platform {platform!r} is not supported: ISA compatibility can be "
+            f"checked for x86-64 only, so a container build is for {CONTAINER_PLATFORM}"
+        )
+
+
 def check_container_config(config: Config) -> None:
     if config.core.effective_target_cpu == "native":
         raise ContainerConfigError(
@@ -1178,6 +1190,7 @@ def run_container_build(
         sys.stderr.flush()
 
     try:
+        check_container_platform(platform)
         check_container_config(config)
         out = (_default_output(config_path) if output is None else output).absolute()
     except (ContainerConfigError, OSError) as exc:

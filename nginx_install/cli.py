@@ -197,7 +197,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--platform",
         type=str,
         default="linux/amd64",
-        help="Platform of the build --container image (default: linux/amd64)",
+        help=(
+            "Platform of the build --container image; only linux/amd64 (the "
+            "default), as CPU compatibility is checked for x86-64 only"
+        ),
     )
     parser.add_argument(
         "--engine",
@@ -816,6 +819,24 @@ def _packable_generation(
     return generation
 
 
+def _unchecked_target_warning(generation: Generation, config: Config) -> str | None:
+    """Warn when the server cannot check the CPU this build targets.
+
+    CPU features are learned and checked for x86-64 only: a build for
+    another machine records none, so an explicit target_cpu goes unchecked.
+    A native build is still checked by machine type."""
+    target = config.core.target_cpu
+    env = generation.load_meta().get("build_env")
+    machine = env.get("machine") if isinstance(env, dict) else None
+    if target is None or not isinstance(machine, str) or machine in buildenv.ISA_CHECKED_MACHINES:
+        return None
+    return (
+        f"Warning: this build is for {machine} with target_cpu {target!r}; its CPU "
+        "compatibility cannot be checked on the server (ISA compatibility can be "
+        "checked for x86-64 only)"
+    )
+
+
 def _check_bundle_output(out: Path, root: Path) -> None:
     """Refuse an output path that is a symlink or whose directory is inside the workspace.
 
@@ -892,6 +913,9 @@ async def _pack(
         await _validate_pack_plugins(args, config)
         if args.dry:
             generation = _packable_generation(root, current, config)
+            warning = _unchecked_target_warning(generation, config)
+            if warning is not None:
+                sys.stderr.write(redact_text(warning, withheld, accounts) + "\n")
             if not args.quiet:
                 target = redact_text(str(out), withheld, accounts)
                 print(f"[dry-run] Pack generation {generation.gen_id} into {target}")
@@ -901,6 +925,9 @@ async def _pack(
         generation = _packable_generation(
             root, workspace.get_current_generation(), config
         )
+        warning = _unchecked_target_warning(generation, config)
+        if warning is not None:
+            sys.stderr.write(redact_text(warning, withheld, accounts) + "\n")
         written = write_bundle(
             workspace, generation, out, forbidden_values=forbidden, account_ids=accounts
         )

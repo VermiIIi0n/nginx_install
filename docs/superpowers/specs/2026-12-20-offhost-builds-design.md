@@ -160,6 +160,7 @@ The work comes in four parts, in this order. Each part can ship on its own.
 - **zlib:** `ZlibCFInstaller` always emits `--with-zlib-opt=-O3`, followed by `-march=<target>` when there is a target. If the user's `configure_opts` contain their own `--with-zlib-opt=`, `build_options` merges the two values into one option, with the user's part last so that it wins. nginx keeps only the last occurrence, so leaving both in would silently drop one.
   - Keep the `./configure` call in `ZlibCFInstaller.prepare` (see the findings above).
   - Bump the installer's `prepare_revision` so stale preparations aren't reused.
+  - As built: the bump was intentionally omitted. The zlib flags are derived at build time, not stored in the preparation, and the full config fingerprint (target included) is compared, so a stale preparation cannot be reused with different flags.
   - Without a target (`native`), zlib gets `-O3 -march=native`.
 - **OpenSSL:** `OpenSSLInstaller` emits `--with-openssl-opt=no-tests`, followed by `-march=<target>` when there is a target. User-supplied `--with-openssl-opt=` values are merged the same way as for zlib.
 - **Never passed the target:** LuaJIT `XCFLAGS` and libmaxminddb. Their build steps run programs on the build machine.
@@ -200,9 +201,11 @@ Every build, on a host or in a container, records a `build_env` object in genera
 - Bundled libraries can add requirements of their own: Cloudflare zlib forces SSSE3 and SSE4.2 even with a target that lacks them. The README notes that builds with Cloudflare zlib need a CPU with SSE4.2, which every x86 server made since about 2010 has.
 
 **Probing the build machine:**
-- Compile, without target flags, a small program that calls `__builtin_cpu_supports` for each required feature, and run it.
-- It must use CPUID this way and not `/proc/cpuinfo`. In a Colima `linux/amd64` container under Rosetta, the kernel is arm64 and `/proc/cpuinfo` describes the ARM host; only CPUID reflects what translated code can execute.
+- As built: run the build's compiler (as the build user) with `-march=native -dM -E - </dev/null` and map the ISA macros to flag names with the same table as above. GCC resolves `-march=native` with CPUID, so the macros name the extensions this machine executes.
+- Why not a `__builtin_cpu_supports` program: compiling, linking and running a test binary needs a writable, executable temp file and adds a failure mode, while the macro probe is the same read-only preprocessor call used to derive `required_cpu_features`, so both sides use one mapping. It was validated on real Rosetta (Colima `linux/amd64`).
+- It must use CPUID and not `/proc/cpuinfo`. In a Colima `linux/amd64` container under Rosetta, the kernel is arm64 and `/proc/cpuinfo` describes the ARM host; only CPUID reflects what translated code can execute.
 - If any required feature is missing, the build is foreign.
+- CPU features are learned and checked for x86-64 only. `build --container --platform` accepts only `linux/amd64`. A native build on another architecture still works and is checked by architecture; `pack` warns when it sets an explicit `target_cpu`, whose CPU compatibility the server cannot check.
 
 **Configure stand-in, used only for foreign builds:**
 - `NginxInstaller.build` creates a private temp directory with `cc` and `gcc` stand-ins and passes `env` with that directory first on `PATH`, but only to the `./configure` call. For OpenResty that covers nginx's configure and the LuaJIT build it runs.
