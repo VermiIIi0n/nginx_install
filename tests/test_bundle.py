@@ -1665,16 +1665,23 @@ async def test_pack_refuses_a_token_from_a_source_url(
     assert _URL_TOKEN not in captured.err + captured.out
 
 
-async def test_pack_allows_the_maxmind_account_id(
-    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("source", ["config", "env"])
+async def test_pack_refuses_the_maxmind_account_id_only_after_an_account_key(
+    built: Built, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
 ) -> None:
-    # A short numeric id would refuse binaries that happen to contain it.
-    _use_geoip2_credentials(built, account_id="424242")
-    monkeypatch.setenv("MAXMIND_ID", "424242")
+    # The container scan's targeted matcher: a bare number would refuse
+    # binaries that happen to contain it, so only "AccountID <id>" and the
+    # like refuse.
+    if source == "config":
+        _use_geoip2_credentials(built, account_id="424242")
+    else:
+        monkeypatch.setenv("MAXMIND_ID", "424242")
     monkeypatch.delenv("MAXMIND_KEY", raising=False)
     _stage_text(built, "AccountID 424242\n")
-    out = tmp_path / "server.tar.gz"
+    assert await _pack(built, tmp_path / "refused.tar.gz") == 1
 
+    _stage_text(built, "build 424242 took 3 s\n")
+    out = tmp_path / "server.tar.gz"
     assert await _pack(built, out) == 0
     assert read_bundle_manifest(out)["generation"] == built.gen.gen_id
 
@@ -1693,7 +1700,9 @@ async def test_config_secrets_is_the_list_context_registers(tmp_path: Path) -> N
     assert "" not in secrets
     ctx = Context(cfg, tmp_path, dry_run=True, verbose=False, quiet=True, user="nobody")
     try:
-        assert set(ctx.get_registered_secrets()) == secrets
+        # Context registers the whole redaction set, the environment's included.
+        assert secrets <= set(ctx.get_registered_secrets())
+        assert set(ctx.get_registered_secrets()) == context.withheld_secrets(cfg)
     finally:
         await ctx.aclose()
 
@@ -1722,10 +1731,12 @@ def test_refusal_secrets_leave_out_user_names_and_short_values(
     assert {"admin", "gh-user"} <= context.withheld_secrets(cfg)
     assert "admin" not in refusal and "gh-user" not in refusal
 
-    cfg.network.proxy = "http://u:short@proxy:3128"  # "short" and "u:short" are too short
+    # Only values from URLs need 8 characters: "short" and "u:short" are too
+    # short, but a license key and MAXMIND_KEY are refused at any length.
+    cfg.network.proxy = "http://u:short@proxy:3128"
     geoip2.license_key = "lk-1234"
     monkeypatch.setenv("MAXMIND_KEY", "k" * 7)
-    assert context.refusal_secrets(cfg) == {"query-token-99"}
+    assert context.refusal_secrets(cfg) == {"query-token-99", "lk-1234", "k" * 7}
 
 
 @pytest.mark.parametrize(

@@ -39,21 +39,17 @@ from .bundle import (
     BundleError,
     merge_spans,
     read_bundle_meta,
-    redact_secrets,
     scan_bundle_for_secrets,
     scan_tree_for_secrets,
     secret_pattern,
 )
-from .config import (
-    GEOIP2_RUNTIME_ONLY_FIELDS,
-    SENSITIVE_FIELD_NAMES,
-    Config,
-)
+from .config import GEOIP2_RUNTIME_ONLY_FIELDS, Config
 from .context import account_ids, refusal_secrets, withheld_secrets
 from .installers import ExternalPluginInstaller, GeoIP2Installer
 from .installers.base import is_builtin_module
 from .installers.core import BUILD_APT_PACKAGES
-from .sources import url_credential_spans
+from .sensitive import is_sensitive_key
+from .sources import redact_text
 from .utils import write_private_yaml
 
 BUILDER_PACKAGES: tuple[str, ...] = (
@@ -100,15 +96,13 @@ def check_container_config(config: Config) -> None:
             )
 
 
-_SCRUBBED_KEYS = SENSITIVE_FIELD_NAMES | {"account_id"}
-
-
 def _is_secret_key(key: Any) -> bool:
-    return str(key).lower() in _SCRUBBED_KEYS
+    return is_sensitive_key(key)
 
 
 def _scrub(obj: Any) -> Any:
-    """Remove or reset secret-named keys at every depth; returns the (possibly rebuilt) value.
+    """Remove or reset sensitive settings (see sensitive.py) at every depth;
+    returns the (possibly rebuilt) value.
 
     Mappings, lists and models are changed in place; tuples are rebuilt.
     """
@@ -289,11 +283,10 @@ class _Redactor:
 
     def text(self, message: str) -> str:
         """message with *** for each secret, account id and credential in a
-        URL (as redact_text finds them), all found in the original message,
-        so that none can hide another, and replaced in one pass."""
-        return redact_secrets(
-            message, self._secrets, self.account_ids, extra_spans=url_credential_spans(message)
-        )
+        URL, all found in the original message, so that none can hide
+        another, and replaced in one pass (see sources.redact_text, the one
+        implementation every output path uses)."""
+        return redact_text(message, self._secrets, self.account_ids)
 
     def writer(self, sink: TextIO) -> _RedactingWriter:
         return _RedactingWriter(self, sink)

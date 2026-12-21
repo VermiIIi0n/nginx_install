@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import partial
@@ -25,6 +25,7 @@ import httpx
 from rich.progress import Progress
 
 from . import host
+from .sensitive import sensitive_values
 from .sources import (
     extract_url_refusal_secrets,
     extract_url_secrets,
@@ -58,88 +59,101 @@ TRUSTED_HOST_HELPER_PATHS: tuple[Path, ...] = (
 _T = TypeVar("_T")
 
 
-def config_secrets(cfg: Config) -> set[str]:
-    """The secrets a config holds: license keys, and credentials in the proxy and installer URLs.
+# --- credential discovery ---------------------------------------------------
+#
+# The one place that finds this machine's credentials. Two sets come out of it:
+# - the redaction set (withheld_secrets): every secret, in every form it may
+#   appear in, which all output hides;
+# - the refusal set (refusal_secrets): the same set without user names that
+#   come with a password in a URL, which a bundle, or a failed build's logs,
+#   is refused for. Only values taken from URLs need 8 characters to count
+#   there; a license key, MAXMIND_KEY or any other sensitive setting is
+#   refused at any length.
+# A secret is a value under a sensitive key at any depth of the config (see
+# sensitive.py), MAXMIND_KEY, or a credential in the proxy or an installer's
+# URL. MaxMind account ids (account_id at any depth, and MAXMIND_ID) are
+# matched apart from these, only as an account key's value (see
+# sources.AccountMatcher). Each value is also matched in its JSON-escaped
+# form, as it would appear inside meta.json.
 
-    Context redacts these from logs and output, and pack refuses a bundle that
-    contains one. A MaxMind account_id is not a secret here: it is a short
-    numeric id that could match unrelated bytes.
-    """
-    found: set[str] = set()
-    if cfg.network.proxy:
-        found.update(extract_url_secrets(cfg.network.proxy))
-    for inst in cfg.installers:
-        url_val = getattr(inst, "url", None)
-        if isinstance(url_val, str) and url_val:
-            found.update(extract_url_secrets(url_val))
-        lk_val = getattr(inst, "license_key", None)
-        if isinstance(lk_val, str) and lk_val:
-            found.add(lk_val)
-    found.discard("")
+# Shorter values taken from URLs are left out of refusal_secrets: they match by chance.
+_REFUSAL_MIN_LENGTH = 8
+
+
+def _with_json_forms(values: set[str]) -> set[str]:
+    """values, each also as it is written inside a JSON string, where that differs."""
+    found = {value for value in values if value}
+    found |= {json.dumps(value)[1:-1] for value in found}
     return found
+
+
+def _config_urls(cfg: Config) -> list[str]:
+    urls = [cfg.network.proxy, *(getattr(inst, "url", None) for inst in cfg.installers)]
+    return [url for url in urls if isinstance(url, str) and url]
+
+
+def config_secrets(cfg: Config) -> set[str]:
+    """The secrets the config holds, in every form output may show them:
+    every value under a sensitive key at any depth, and the credentials in
+    the proxy and installer URLs (user names included)."""
+    found, _ = sensitive_values(cfg)
+    for url in _config_urls(cfg):
+        found.update(extract_url_secrets(url))
+    return _with_json_forms(found)
 
 
 def env_secrets() -> set[str]:
     """The secret known before any config is loaded: MAXMIND_KEY from the environment."""
     maxmind_key = os.environ.get("MAXMIND_KEY", "")
-    return {maxmind_key} if maxmind_key else set()
-
-
-def withheld_secrets(cfg: Config) -> set[str]:
-    """Values that never leave this machine, which output and messages redact:
-    the config's secrets, the MaxMind key, and every refusal secret.
-
-    The refusal secrets are added here, the one place this set is made, so
-    that a value that refuses a bundle is always hidden in output too, in the
-    same form (a token is refused as written and percent-decoded, say).
-    pack, and a container build on the host, refuse a bundle for the
-    refusal secrets alone. The MaxMind account id is left out: a short number
-    would match unrelated bytes.
-    """
-    return config_secrets(cfg) | env_secrets() | refusal_secrets(cfg)
-
-
-# Shorter values are left out of refusal_secrets: they match by chance.
-_REFUSAL_MIN_LENGTH = 8
+    return _with_json_forms({maxmind_key}) if maxmind_key else set()
 
 
 def refusal_secrets(cfg: Config) -> set[str]:
     """The withheld values a bundle, or a build's kept files, is refused for.
 
-    License keys (the config's and MAXMIND_KEY), and the passwords,
+    Every value under a sensitive key at any depth of the config (license
+    keys included) and MAXMIND_KEY, at any length; and the passwords,
     user:password pairs, tokens (a user part with no password) and sensitive
-    query values in the proxy and installer URLs, each of at least 8
-    characters. User names that come with a password, and shorter values, are
+    query values in the proxy and installer URLs, as written and decoded,
+    each of at least 8 characters. User names that come with a password are
     left out: they are often ordinary words that a build may hold by chance.
-    Output and messages are redacted with withheld_secrets, which holds
-    all of these.
+    Output and messages are redacted with withheld_secrets, which holds all
+    of these.
+    """
+    found, _ = sensitive_values(cfg)
+    found |= {value for value in env_secrets() if value}
+    for url in _config_urls(cfg):
+        found.update(
+            value
+            for value in extract_url_refusal_secrets(url)
+            if len(value) >= _REFUSAL_MIN_LENGTH
+        )
+    return _with_json_forms(found)
+
+
+def withheld_secrets(cfg: Config) -> set[str]:
+    """Every value that never leaves this machine, which output and messages
+    redact: the config's secrets, the MaxMind key, and every refusal secret,
+    so that a value that refuses a bundle is always hidden in output too, in
+    the same form. The MaxMind account ids are matched apart (see account_ids).
+    """
+    return config_secrets(cfg) | env_secrets() | refusal_secrets(cfg)
+
+
+def account_ids(cfg: Config | None) -> set[str]:
+    """The MaxMind account ids: every account_id setting at any depth, and
+    MAXMIND_ID from the environment.
+
+    Not searched for on their own (a short number would match unrelated
+    bytes), but hidden in output, and refused in a bundle, wherever one is
+    given as an account key's value.
     """
     found: set[str] = set()
-    for url in [cfg.network.proxy, *(getattr(inst, "url", None) for inst in cfg.installers)]:
-        if isinstance(url, str) and url:
-            found.update(extract_url_refusal_secrets(url))
-    for inst in cfg.installers:
-        license_key = getattr(inst, "license_key", None)
-        if isinstance(license_key, str) and license_key:
-            found.add(license_key)
-    found |= env_secrets()
-    return {value for value in found if len(value) >= _REFUSAL_MIN_LENGTH}
-
-
-def account_ids(cfg: Config) -> set[str]:
-    """The MaxMind account ids: each installer's account_id, and MAXMIND_ID from the environment.
-
-    Not searched for on their own (see withheld_secrets), but a bundle that
-    gives one as an account setting's value is refused all the same.
-    """
-    found: set[str] = set()
-    for value in [getattr(inst, "account_id", None) for inst in cfg.installers] + [
-        os.environ.get("MAXMIND_ID")
-    ]:
-        if isinstance(value, int) and not isinstance(value, bool):
-            value = str(value)
-        if isinstance(value, str) and value.strip():
-            found.add(value.strip())
+    if cfg is not None:
+        _, found = sensitive_values(cfg)
+    env_id = os.environ.get("MAXMIND_ID", "").strip()
+    if env_id:
+        found.add(env_id)
     return found
 
 
@@ -353,7 +367,11 @@ def _sudo_argv(argv: list[str], user: str, allow_root: bool) -> list[str]:
 
 
 def _drain_stream(
-    stream: Any, target: io.StringIO, mirror: bool, all_secrets: Sequence[str]
+    stream: Any,
+    target: io.StringIO,
+    mirror: bool,
+    all_secrets: Sequence[str],
+    accounts: Sequence[str] = (),
 ) -> None:
     line_buf = ""
     try:
@@ -372,10 +390,12 @@ def _drain_stream(
                 if "\n" in line_buf:
                     completed, line_buf = line_buf.rsplit("\n", 1)
                     print(
-                        redact_text(completed + "\n", all_secrets), end="", flush=True
+                        redact_text(completed + "\n", all_secrets, accounts),
+                        end="",
+                        flush=True,
                     )
         if mirror and line_buf:
-            print(redact_text(line_buf, all_secrets), end="", flush=True)
+            print(redact_text(line_buf, all_secrets, accounts), end="", flush=True)
     finally:
         stream.close()
 
@@ -385,6 +405,7 @@ def _capture_output(
     stdin_data: bytes | str | None,
     mirror_stdout: bool,
     all_secrets: Sequence[str],
+    accounts: Sequence[str] = (),
 ) -> tuple[io.StringIO, io.StringIO]:
     out_io = io.StringIO()
     err_io = io.StringIO()
@@ -393,7 +414,7 @@ def _capture_output(
 
     t_out = threading.Thread(
         target=_drain_stream,
-        args=(proc.stdout, out_io, mirror_stdout, all_secrets),
+        args=(proc.stdout, out_io, mirror_stdout, all_secrets, accounts),
         daemon=True,
     )
     t_err = threading.Thread(
@@ -536,13 +557,19 @@ def _system_python_executable() -> str:
 
 
 class _RedactingFormatter(logging.Formatter):
-    def __init__(self, fmt: str, secrets_provider: Callable[[], Sequence[str]]):
+    def __init__(
+        self,
+        fmt: str,
+        secrets_provider: Callable[[], Sequence[str]],
+        accounts_provider: Callable[[], Sequence[str]] = tuple,
+    ):
         super().__init__(fmt)
         self._secrets_provider = secrets_provider
+        self._accounts_provider = accounts_provider
 
     def format(self, record: logging.LogRecord) -> str:
         rendered = super().format(record)
-        return redact_text(rendered, self._secrets_provider())
+        return redact_text(rendered, self._secrets_provider(), self._accounts_provider())
 
 
 class Result:
@@ -554,17 +581,20 @@ class Result:
         cmds: tuple[str, ...] | list[str],
         *,
         redact_secrets: Sequence[str] = (),
+        redact_accounts: Sequence[str] = (),
     ):
         self.returncode = returncode
         self.output = output
         self.error = error
         self._redact_secrets = tuple(redact_secrets)
-        self.cmds = redact_argv(cmds, self._redact_secrets)
+        self._redact_accounts = tuple(redact_accounts)
+        self.cmds = redact_argv(cmds, self._redact_secrets, self._redact_accounts)
 
     def raise_for_returncode(self) -> None:
         if self.returncode != 0:
-            output = redact_text(self.get_output_str(), self._redact_secrets)
-            error = redact_text(self.get_error_str(), self._redact_secrets)
+            secrets_, accounts = self._redact_secrets, self._redact_accounts
+            output = redact_text(self.get_output_str(), secrets_, accounts)
+            error = redact_text(self.get_error_str(), secrets_, accounts)
             raise subprocess.CalledProcessError(
                 self.returncode,
                 self.cmds,
@@ -651,6 +681,7 @@ class Context:
 
         self._secrets_lock = threading.Lock()
         self._secrets: set[str] = set()
+        self._account_ids: set[str] = set(account_ids(cfg))
         self._register_config_secrets(cfg)
 
         proxy = cfg.network.proxy
@@ -684,13 +715,29 @@ class Context:
         self._active_procs: set[subprocess.Popen[Any]] = set()
 
     def _register_config_secrets(self, cfg: Config) -> None:
+        """Register the whole redaction set: the config's secrets at any
+        depth, MAXMIND_KEY, and every refusal secret."""
         with self._secrets_lock:
-            self._secrets.update(config_secrets(cfg))
+            self._secrets.update(withheld_secrets(cfg))
 
     def register_secret(self, secret: str) -> None:
         if secret:
             with self._secrets_lock:
                 self._secrets.add(secret)
+
+    def register_secrets(self, values: Iterable[str]) -> None:
+        with self._secrets_lock:
+            self._secrets.update(value for value in values if value)
+
+    def register_account_ids(self, ids: Iterable[str]) -> None:
+        with self._secrets_lock:
+            self._account_ids.update(value for value in ids if value)
+
+    @property
+    def account_ids(self) -> tuple[str, ...]:
+        """MaxMind account ids, hidden where given as an account key's value."""
+        with self._secrets_lock:
+            return tuple(sorted(self._account_ids))
 
     def register_url_secrets(self, url: str) -> None:
         extracted = extract_url_secrets(url)
@@ -740,6 +787,7 @@ class Context:
         formatter = _RedactingFormatter(
             cfg.logging.format,
             self.get_registered_secrets,
+            lambda: self.account_ids,
         )
 
         logger = logging.getLogger(f"nginx_install.{id(self)}")
@@ -939,7 +987,8 @@ class Context:
 
         raw_argv = _command_argv(cmds, shell)
         all_secrets = self._command_secrets(raw_argv, redact_secrets)
-        safe_display_argv = redact_argv(raw_argv, all_secrets)
+        accounts = self.account_ids
+        safe_display_argv = redact_argv(raw_argv, all_secrets, accounts)
 
         rendered = shlex.join(safe_display_argv)
         if (self.dry_run or self.verbose) and not self.quiet:
@@ -947,7 +996,14 @@ class Context:
         self.logger.debug("Command: %s (cwd=%s, user=%s)", rendered, cwd_str, user)
 
         if self.dry_run and not run_in_dry:
-            return Result(0, None, None, safe_display_argv, redact_secrets=all_secrets)
+            return Result(
+                0,
+                None,
+                None,
+                safe_display_argv,
+                redact_secrets=all_secrets,
+                redact_accounts=accounts,
+            )
 
         popen_kw: dict[str, Any] = dict(kw)
         proc_env: dict[str, str] | None = dict(env) if env is not None else None
@@ -971,7 +1027,7 @@ class Context:
         try:
             mirror_stdout = self.verbose and not self.quiet and mirror_output
             out_io, err_io = _capture_output(
-                proc, stdin_data, mirror_stdout, all_secrets
+                proc, stdin_data, mirror_stdout, all_secrets, accounts
             )
         finally:
             self.unregister_process(proc)
@@ -982,6 +1038,7 @@ class Context:
             err_io,
             safe_display_argv,
             redact_secrets=all_secrets,
+            redact_accounts=accounts,
         )
 
     async def extract_tar(self, archive_path: Path, dest_dir: Path) -> Path:

@@ -26,7 +26,6 @@ from .buildenv import collect_build_env
 from .bundle import BundleError, extract_bundle, write_bundle
 from .config import (
     GEOIP2_RUNTIME_ONLY_FIELDS as _GEOIP2_RUNTIME_ONLY_FIELDS,
-    SENSITIVE_FIELD_NAMES as _SENSITIVE_FIELD_NAMES,
     Config,
     config_error_summary,
 )
@@ -34,6 +33,7 @@ from .context import (
     DEFAULT_TRUSTED_HOST_HELPER_PATH,
     Context,
     _ScopedPrepareContext,
+    account_ids as _account_ids,
     env_secrets as _env_secrets,
     install_trusted_host_helper,
     refusal_secrets as _refusal_secrets,
@@ -45,6 +45,7 @@ from .installers.base import (
     is_builtin_module,
 )
 from .installers.core import normalize_cc_opt
+from .sensitive import is_sensitive_key, without_sensitive
 from .sources import normalize_git_url, redact_argv, redact_text, redact_url
 from .utils import write_private_yaml
 from .workspace import (
@@ -353,7 +354,9 @@ def _installer_build_fingerprint(installer: BaseInstaller) -> dict[str, Any]:
         dumped = dict(installer.validated_dumped)
     else:
         dumped = installer.model_dump(mode="json")
-    excluded = set(_SENSITIVE_FIELD_NAMES) | {"enabled"}
+    # Sensitive settings (sensitive.py) are left out at every depth, as
+    # sanitising removes them, so a sanitised copy has the same fingerprint.
+    excluded = {"enabled"}
     if installer.classname == "GeoIP2Installer":
         excluded |= _GEOIP2_RUNTIME_ONLY_FIELDS
 
@@ -366,9 +369,9 @@ def _installer_build_fingerprint(installer: BaseInstaller) -> dict[str, Any]:
         fp["module_dest"] = Path(dest_attr).as_posix()
 
     for key in sorted(dumped):
-        if key in excluded or key.lower() in _SENSITIVE_FIELD_NAMES:
+        if key in excluded or is_sensitive_key(key):
             continue
-        val = dumped[key]
+        val = without_sensitive(dumped[key])
         if key == "url" and isinstance(val, str) and val:
             fp[key] = redact_url(normalize_git_url(val))
         else:
@@ -573,10 +576,35 @@ def _check_build_compatibility(meta: dict[str, Any], config: Config) -> None:
 
     if recorded.get("installers") != expected.get("installers"):
         raise WorkspaceError(
-            "Prebuilt artifact mismatch for enabled installer build settings: "
-            f"built with {recorded.get('installers')!r}, "
-            f"config requests {expected.get('installers')!r}"
+            _installer_mismatch(recorded.get("installers"), expected["installers"])
         )
+
+
+def _installer_mismatch(recorded: Any, expected: list[dict[str, Any]]) -> str:
+    """Which installer settings differ, by installer and top-level key only:
+    a setting's value may be anything, so none is ever shown."""
+    prefix = "Prebuilt artifact mismatch for enabled installer build settings"
+    if not isinstance(recorded, list) or len(recorded) != len(expected):
+        return f"{prefix}: the build recorded a different list of installers"
+    for built, wanted in zip(recorded, expected):
+        if built == wanted:
+            continue
+        name = wanted.get("classname")
+        if not isinstance(built, dict):
+            return f"{prefix}: the build recorded no settings for {name}"
+        keys = sorted(
+            str(key)
+            for key in set(built) | set(wanted)
+            if built.get(key, _MISSING) != wanted.get(key, _MISSING)
+        )
+        return (
+            f"{prefix}: {name} differs in {', '.join(repr(key) for key in keys)} "
+            "between the build and this config"
+        )
+    return prefix  # not reached: the lists differ somewhere
+
+
+_MISSING = object()
 
 
 def _staged_path(stage_dir: Path, path: Path) -> Path:
@@ -892,6 +920,7 @@ def _pack(
     out = Path(args.output)
     withheld = sorted(_withheld_secrets(config))  # redacted from every message
     forbidden = sorted(_refusal_secrets(config))  # refuse a bundle holding one
+    accounts = sorted(_account_ids(config))  # refused, and hidden, after an account key
     lock: WorkspaceLock | None = None
     errors: list[str] = []
     try:
@@ -912,7 +941,7 @@ def _pack(
         if args.dry:
             generation = _packable_generation(root, current, config)
             if not args.quiet:
-                target = redact_text(str(out), withheld)
+                target = redact_text(str(out), withheld, accounts)
                 print(f"[dry-run] Pack generation {generation.gen_id} into {target}")
             return 0
         workspace = Workspace.open_without_creating(root)
@@ -920,7 +949,9 @@ def _pack(
         generation = _packable_generation(
             root, workspace.get_current_generation(), config
         )
-        written = write_bundle(workspace, generation, out, forbidden_values=forbidden)
+        written = write_bundle(
+            workspace, generation, out, forbidden_values=forbidden, account_ids=accounts
+        )
     except (WorkspaceError, OSError) as exc:
         errors.append(str(exc))
     finally:
@@ -932,10 +963,10 @@ def _pack(
     if errors:
         # write_bundle keeps secrets out of its own errors; this covers the rest.
         for error in errors:
-            sys.stderr.write(f"An error occurred: {redact_text(error, withheld)}\n")
+            sys.stderr.write(f"An error occurred: {redact_text(error, withheld, accounts)}\n")
         return 1
     if not args.quiet:
-        print(f"Wrote bundle {redact_text(str(written), withheld)}")
+        print(f"Wrote bundle {redact_text(str(written), withheld, accounts)}")
     return 0
 
 
@@ -1198,7 +1229,11 @@ class _WorkspaceSession:
 
     def warn(self, message: str) -> None:
         if not self.args.quiet:
-            safe = redact_text(message, sorted(_withheld_secrets(self.config)))
+            safe = redact_text(
+                message,
+                sorted(_withheld_secrets(self.config)),
+                sorted(_account_ids(self.config)),
+            )
             sys.stderr.write(f"Warning: {safe}\n")
 
     def for_build(self, user: str) -> Path:
@@ -1488,15 +1523,31 @@ async def _clean_after_install(ctx: Context, session: _WorkspaceSession) -> None
         await _clean(ctx)
 
 
-def _report_failure(exc: Exception, ctx: Context | None) -> None:
-    registered_secrets = ctx.get_registered_secrets() if ctx is not None else ()
+def _report_failure(
+    exc: Exception,
+    ctx: Context | None,
+    *,
+    withheld: Sequence[str] = (),
+    accounts: Sequence[str] = (),
+) -> None:
+    """Report exc on stderr (and in the log), with every secret hidden: the
+    environment's, withheld and accounts (the loaded config's, which hold
+    even before any Context exists), and all that ctx registered."""
+    secret_set = set(withheld) | _env_secrets()
+    account_set = set(accounts) | _account_ids(None)
+    if ctx is not None:
+        secret_set.update(ctx.get_registered_secrets())
+        account_set.update(ctx.account_ids)
+    registered_secrets, accounts = sorted(secret_set), sorted(account_set)
     if isinstance(exc, CalledProcessError):
         if isinstance(exc.cmd, (list, tuple)):
-            safe_cmd: Any = redact_argv([str(p) for p in exc.cmd], registered_secrets)
+            safe_cmd: Any = redact_argv(
+                [str(p) for p in exc.cmd], registered_secrets, accounts
+            )
         else:
-            safe_cmd = redact_text(str(exc.cmd), registered_secrets)
-        safe_stderr = redact_text(str(exc.stderr or ""), registered_secrets)
-        safe_output = redact_text(str(exc.output or ""), registered_secrets)
+            safe_cmd = redact_text(str(exc.cmd), registered_secrets, accounts)
+        safe_stderr = redact_text(str(exc.stderr or ""), registered_secrets, accounts)
+        safe_output = redact_text(str(exc.output or ""), registered_secrets, accounts)
         err_msg = (
             f"Command {safe_cmd} returned status {exc.returncode}, "
             f"error: {safe_stderr}\n"
@@ -1507,7 +1558,7 @@ def _report_failure(exc: Exception, ctx: Context | None) -> None:
             ctx.logger.debug("Error output: %s", safe_output)
         sys.stderr.write(err_msg)
     else:
-        safe_err = redact_text(str(exc), registered_secrets)
+        safe_err = redact_text(str(exc), registered_secrets, accounts)
         err_msg = f"An error occurred: {safe_err}\n"
         if ctx is not None:
             ctx.logger.critical(err_msg)
@@ -1535,6 +1586,10 @@ async def _select_workspace(session: _WorkspaceSession) -> tuple[str, Path | Non
 async def _execute(
     args: argparse.Namespace, config: Config, build_dir: _BuildDir | None = None
 ) -> int:
+    # Every secret of the whole config, disabled installers included, taken
+    # before they are dropped: failures are redacted with these from the start.
+    withheld = sorted(_withheld_secrets(config))
+    accounts = sorted(_account_ids(config))
     all_installer_names = [i.classname for i in config.installers]
     enabled_installers = [i for i in config.installers if i.enabled]
     config.installers = enabled_installers
@@ -1566,6 +1621,8 @@ async def _execute(
                 workspace_root=root or path,
                 log_dir=session.log_dir,
             )
+            ctx.register_secrets(withheld)
+            ctx.register_account_ids(accounts)
             if args.jobs is not None:
                 ctx.jobs = args.jobs
             ctx.active_owners = ["core", *enabled_installer_names]
@@ -1576,7 +1633,7 @@ async def _execute(
             rc = await _dispatch(ctx, session)
     except Exception as exc:
         failed = True
-        _report_failure(exc, ctx)
+        _report_failure(exc, ctx, withheld=withheld, accounts=accounts)
         rc = 1
     finally:
         try:

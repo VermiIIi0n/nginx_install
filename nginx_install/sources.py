@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 import hashlib
 import hmac
 from importlib import resources
@@ -258,16 +259,13 @@ def extract_url_secrets(url: str) -> list[str]:
     if parsed.netloc and "@" in parsed.netloc:
         userinfo, _ = parsed.netloc.rsplit("@", 1)
         if userinfo:
-            secrets_found.add(userinfo)
+            secrets_found.update((userinfo, unquote(userinfo)))
             if ":" in userinfo:
                 user, passwd = userinfo.split(":", 1)
                 if passwd:
-                    secrets_found.add(passwd)
-                    unquoted_pw = unquote(passwd)
-                    if unquoted_pw:
-                        secrets_found.add(unquoted_pw)
+                    secrets_found.update((passwd, unquote(passwd)))
                 if user and parsed.scheme.lower() in ("http", "https"):
-                    secrets_found.add(user)
+                    secrets_found.update((user, unquote(user)))
             elif parsed.scheme.lower() in ("http", "https"):
                 secrets_found.add(userinfo)
                 unquoted_u = unquote(userinfo)
@@ -275,13 +273,10 @@ def extract_url_secrets(url: str) -> list[str]:
                     secrets_found.add(unquoted_u)
 
     if parsed.query:
-        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-            if k.lower() in _SENSITIVE_QUERY_KEYS and v:
-                secrets_found.add(v)
-                quoted_v = quote(v, safe="")
-                if quoted_v:
-                    secrets_found.add(quoted_v)
+        for value in _sensitive_query_values(parsed.query):
+            secrets_found |= _query_value_forms(value)
 
+    secrets_found.discard("")
     return sorted(secrets_found, key=len, reverse=True)
 
 
@@ -346,15 +341,38 @@ def url_credential_spans(text: str) -> list[tuple[int, int]]:
         query = url.find("?", netloc_end, stop)
         if query == -1:
             continue
-        pos = query + 1
-        while pos < stop:
-            end = url.find("&", pos, stop)
-            end = stop if end == -1 else end
-            name, equals, value = url[pos:end].partition("=")
-            if equals and value and unquote_plus(name).lower() in _SENSITIVE_QUERY_KEYS:
-                spans.append((base + pos + len(name) + 1, base + end))
-            pos = end + 1
+        at = base + query + 1
+        spans += [(at + start, at + end) for start, end in _sensitive_query_spans(url[query + 1 : stop])]
     return spans
+
+
+def _sensitive_query_spans(query: str) -> list[tuple[int, int]]:
+    """(start, end) of each non-empty value of a sensitive parameter in a
+    query string, split as parse_qsl splits it (its name decoded likewise)."""
+    spans: list[tuple[int, int]] = []
+    pos, stop = 0, len(query)
+    while pos < stop:
+        end = query.find("&", pos)
+        end = stop if end == -1 else end
+        name, equals, value = query[pos:end].partition("=")
+        if equals and value and unquote_plus(name).lower() in _SENSITIVE_QUERY_KEYS:
+            spans.append((pos + len(name) + 1, end))
+        pos = end + 1
+    return spans
+
+
+def _sensitive_query_values(query: str) -> list[str]:
+    """Each non-empty value of a sensitive parameter, exactly as written."""
+    return [query[start:end] for start, end in _sensitive_query_spans(query)]
+
+
+def _query_value_forms(raw: str) -> set[str]:
+    """A query value as written, percent-decoded (unquote), form-decoded
+    (unquote_plus, as parse_qsl decodes it) and that re-encoded."""
+    decoded = unquote_plus(raw)
+    forms = {raw, unquote(raw), decoded, quote(decoded, safe="")}
+    forms.discard("")
+    return forms
 
 
 def extract_url_refusal_secrets(url: str) -> list[str]:
@@ -381,42 +399,240 @@ def extract_url_refusal_secrets(url: str) -> list[str]:
         userinfo = parsed.netloc.rsplit("@", 1)[0]
         user, _, passwd = userinfo.partition(":")
         if passwd:
-            found.update((userinfo, passwd, unquote(passwd)))
+            found.update((userinfo, unquote(userinfo), passwd, unquote(passwd)))
         elif user:
             found.update((user, unquote(user)))
     if parsed.query:
-        for k, v in parse_qsl(parsed.query, keep_blank_values=True):
-            if k.lower() in _SENSITIVE_QUERY_KEYS and v:
-                found.update((v, quote(v, safe="")))
+        for value in _sensitive_query_values(parsed.query):
+            found |= _query_value_forms(value)
     found.discard("")
     return sorted(found, key=len, reverse=True)
 
 
-def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
-    """Redact credentialed URLs and explicit secret substrings from free-form text."""
+# --- redaction ---------------------------------------------------------------
+#
+# One implementation for every output path (Context's logs and command
+# output, the CLI's messages, pack, and container builds): literal secrets,
+# MaxMind account ids given as an account key's value, and credentials in
+# URLs are all found in the original text, and the union of what they cover
+# is replaced with *** in one pass, so that no kind can hide another.
+
+# The keys an account id is given under (lower case); see AccountMatcher.
+_ACCOUNT_KEY_RE = re.compile(rb"account_?id|maxmind_id", re.IGNORECASE)
+_ACCOUNT_KEY_LONGEST = len(b"account_id")
+# What may stand between a key and its value, besides one ":" or "=".
+_ACCOUNT_GAP_RE = re.compile(rb"[ \t\r\n\f\v'\"]*")
+_DIGITS_RE = re.compile(rb"[0-9]*")
+
+
+def _run_end(buf: bytes, pos: int) -> int:
+    """Where the run of digits at pos in buf ends."""
+    digits = _DIGITS_RE.match(buf, pos)
+    return digits.end() if digits else pos
+
+
+class AccountMatcher:
+    """Finds a MaxMind account id given as an account key's value, in a stream.
+
+    A key (accountid, account_id or maxmind_id, in any case), then any run of
+    whitespace and quotes, newlines included, with at most one ":" or "=",
+    then digits that equal one of the ids and are followed by a non-digit or
+    the end. A bare number never matches. State carries from one feed() to
+    the next, so a match split between them is found; digits at the end of a
+    feed are decided by the next byte, or by close(), unless there are
+    already more of them than in the longest id: the rest of that run is
+    skipped. Ids that are not all digits are ignored.
+    """
+
+    _IDLE, _GAP, _DIGITS, _SKIP = range(4)
+
+    def __init__(self, account_ids: Iterable[str]) -> None:
+        self._ids = frozenset(
+            i.encode("ascii") for i in account_ids if i and i.isascii() and i.isdigit()
+        )
+        self._longest = max((len(i) for i in self._ids), default=0)
+        self._offset = 0  # stream offset of the next byte fed
+        self._state = self._IDLE
+        self._tail = b""  # unconsumed end of the last feed, which may begin a key
+        self._separator = False
+        self._digits = b""
+        self._digits_at = 0
+
+    def __bool__(self) -> bool:
+        return bool(self._ids)
+
+    @property
+    def pending(self) -> int | None:
+        """The stream offset of digits that may yet prove to be an id, if any."""
+        return self._digits_at if self._state == self._DIGITS else None
+
+    def feed(self, data: bytes) -> list[tuple[int, int]]:
+        """The (start, end) stream offsets of each id decided by data."""
+        found: list[tuple[int, int]] = []
+        if not self._ids:
+            return found
+        if self._state == self._IDLE:
+            buf, base = self._tail + data, self._offset - len(self._tail)
+        else:
+            buf, base = data, self._offset
+        self._offset += len(data)
+        pos, end = 0, len(buf)
+        while pos < end:
+            if self._state == self._IDLE:
+                key = _ACCOUNT_KEY_RE.search(buf, pos)
+                if key is None:
+                    break
+                pos = key.end()
+                self._state, self._separator = self._GAP, False
+            elif self._state == self._GAP:
+                gap = _ACCOUNT_GAP_RE.match(buf, pos)
+                pos = gap.end() if gap else pos
+                if pos == end:
+                    break
+                byte = buf[pos]
+                if byte in b":=" and not self._separator:
+                    self._separator = True
+                    pos += 1
+                elif 0x30 <= byte <= 0x39:
+                    self._state, self._digits, self._digits_at = self._DIGITS, b"", base + pos
+                else:
+                    self._state = self._IDLE  # that byte may begin a key
+            elif self._state == self._DIGITS:
+                run_end = _run_end(buf, pos)
+                if len(self._digits) + run_end - pos > self._longest:
+                    # Too long for any id: no longer pending, whatever follows.
+                    self._state, self._digits = self._SKIP, b""
+                    continue
+                self._digits += buf[pos:run_end]
+                pos = run_end
+                if pos == end:
+                    break
+                if self._digits in self._ids:
+                    found.append((self._digits_at, self._digits_at + len(self._digits)))
+                self._state = self._IDLE
+            else:  # the rest of a run too long for any id
+                pos = _run_end(buf, pos)
+                if pos == end:
+                    break
+                self._state = self._IDLE
+        if self._state == self._IDLE:
+            self._tail = buf[max(pos, end - (_ACCOUNT_KEY_LONGEST - 1)) :]
+        else:
+            self._tail = b""
+        return found
+
+    def close(self) -> list[tuple[int, int]]:
+        """End of the stream: digits waiting there count if they are an id."""
+        found: list[tuple[int, int]] = []
+        if self._state == self._DIGITS and self._digits in self._ids:
+            found.append((self._digits_at, self._digits_at + len(self._digits)))
+        self._state, self._tail = self._IDLE, b""
+        return found
+
+
+def account_ids_in(data: bytes, account_ids: Iterable[str]) -> list[tuple[int, int]]:
+    """The offsets of each account id given as an account key's value in data."""
+    matcher = AccountMatcher(account_ids)
+    return matcher.feed(data) + matcher.close()
+
+
+@lru_cache(maxsize=64)
+def _compiled_pattern(needles: tuple[bytes, ...]) -> re.Pattern[bytes]:
+    return re.compile(b"(?=(" + b"|".join(re.escape(needle) for needle in needles) + b"))")
+
+
+def secret_pattern(values: Iterable[str]) -> re.Pattern[bytes] | None:
+    """A pattern that matches, empty, at each offset where one of values (as
+    UTF-8) starts, with the longest one there as group 1; so values that
+    overlap one another are all found. None without any value."""
+    needles = sorted(
+        {value.encode("utf-8", "surrogateescape") for value in values if value},
+        key=lambda needle: (-len(needle), needle),
+    )
+    if not needles:
+        return None
+    return _compiled_pattern(tuple(needles))
+
+
+def merge_spans(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """spans sorted, with each run of overlapping ones made one."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return [(start, end) for start, end in merged]
+
+
+def _byte_offsets(text: str, offsets: Iterable[int]) -> dict[int, int]:
+    """Each of offsets into text, as an offset into its UTF-8 bytes."""
+    found: dict[int, int] = {}
+    char = byte = 0
+    for offset in sorted(set(offsets)):
+        byte += len(text[char:offset].encode("utf-8", "surrogateescape"))
+        char = offset
+        found[offset] = byte
+    return found
+
+
+def redact_with_pattern(
+    text: str,
+    pattern: re.Pattern[bytes] | None,
+    account_ids: Iterable[str],
+    extra_spans: Iterable[tuple[int, int]] = (),
+) -> str:
+    """text with *** over the union of what pattern matches (see
+    secret_pattern), each account id given as an account key's value, and
+    extra_spans (character offsets into text), all found in the original."""
+    data = text.encode("utf-8", "surrogateescape")
+    spans = account_ids_in(data, account_ids)
+    if pattern is not None:
+        spans += [match.span(1) for match in pattern.finditer(data)]
+    extra = list(extra_spans)
+    if extra:
+        at = _byte_offsets(text, (offset for span in extra for offset in span))
+        spans += [(at[start], at[end]) for start, end in extra]
+    if not spans:
+        return text
+    parts, pos = [], 0
+    for start, end in merge_spans(spans):
+        parts += [data[pos:start], b"***"]
+        pos = end
+    parts.append(data[pos:])
+    return b"".join(parts).decode("utf-8", "surrogateescape")
+
+
+def redact_text(
+    text: str, extra_secrets: Iterable[str] = (), account_ids: Iterable[str] = ()
+) -> str:
+    """text with *** over every credential in a URL (as url_credential_spans
+    finds them), every occurrence of each of extra_secrets, and each of
+    account_ids given as an account key's value (see AccountMatcher), all
+    found in the original text and replaced in one pass."""
     if not text:
         return text
-    result = _URL_IN_TEXT_RE.sub(lambda m: redact_url(m.group(0)), text)
-    ordered_secrets = sorted({s for s in extra_secrets if s}, key=len, reverse=True)
-    for secret in ordered_secrets:
-        if secret in result:
-            result = result.replace(secret, "***")
-    return result
+    return redact_with_pattern(
+        text, secret_pattern(extra_secrets), account_ids, url_credential_spans(text)
+    )
 
 
-def redact_argv(argv: Sequence[str], extra_secrets: Sequence[str] = ()) -> list[str]:
+def redact_argv(
+    argv: Sequence[str], extra_secrets: Iterable[str] = (), account_ids: Iterable[str] = ()
+) -> list[str]:
     """Return a copy of argv with credentialed URLs and explicit secrets redacted."""
     secrets_pool: list[str] = list(extra_secrets)
     for arg in argv:
         arg_str = str(arg)
         if "://" in arg_str or "@" in arg_str:
             secrets_pool.extend(extract_url_secrets(arg_str))
+    accounts = tuple(account_ids)
     out: list[str] = []
     for arg in argv:
         arg_str = str(arg)
         if _SCP_CRED_URL_RE.match(arg_str.strip()):
             arg_str = redact_url(arg_str)
-        out.append(redact_text(arg_str, secrets_pool))
+        out.append(redact_text(arg_str, secrets_pool, accounts))
     return out
 
 

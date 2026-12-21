@@ -27,6 +27,7 @@ from .installers import (
     from_dict,
 )
 from .installers.base import is_builtin_module, parse_enabled_flag
+from .sensitive import SENSITIVE_FIELD_NAMES as SENSITIVE_FIELD_NAMES
 
 
 _VALID_LOG_LEVELS = frozenset(
@@ -43,19 +44,6 @@ _VALID_LOG_LEVELS = frozenset(
 )
 
 
-SENSITIVE_FIELD_NAMES = frozenset(
-    {
-        "license_key",
-        "licensekey",
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "access_token",
-        "api_key",
-        "apikey",
-    }
-)
 GEOIP2_RUNTIME_ONLY_FIELDS = frozenset(
     {
         "account_id",
