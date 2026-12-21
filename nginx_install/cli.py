@@ -837,7 +837,21 @@ def _check_bundle_output(out: Path, root: Path) -> None:
         raise WorkspaceError(f"Refusing to write the bundle over a directory: {out}")
 
 
-def _pack(
+async def _validate_pack_plugins(args: argparse.Namespace, config: Config) -> None:
+    """Validate external plugins as build and install do, before the
+    fingerprints are compared.
+
+    As root, plugin code is never imported: an enabled plugin is a proxy
+    until the unprivileged worker validates it (and fills in its defaults),
+    which the build's recorded fingerprint reflects."""
+    external = [i for i in config.installers if isinstance(i, ExternalPluginInstaller)]
+    if not external:
+        return
+    user = _resolve_build_user(args.user, require_non_root=True)
+    await _validate_plugins(config, external, user)
+
+
+async def _pack(
     args: argparse.Namespace, config: Config, build_dir: _BuildDir | None = None
 ) -> int:
     """Write the workspace's published build to one bundle file.
@@ -875,6 +889,7 @@ def _pack(
                 f"Refusing to pack {root}: not a managed nginx_install workspace"
             ) from exc
         _check_bundle_output(out, root)
+        await _validate_pack_plugins(args, config)
         if args.dry:
             generation = _packable_generation(root, current, config)
             if not args.quiet:
@@ -891,6 +906,9 @@ def _pack(
         )
     except (WorkspaceError, OSError) as exc:
         errors.append(str(exc))
+    except (ValueError, TypeError, RuntimeError, CalledProcessError) as exc:
+        # A plugin the worker refused (see _plugin_worker._raise_worker_error).
+        errors.append(f"Invalid plugin configuration: {exc}")
     finally:
         if lock is not None:
             try:
@@ -1677,7 +1695,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(err_msg)
         return 1
     if action == "pack":
-        return _pack(args, config, build_dir)
+        return await _pack(args, config, build_dir)
     if args.container is not None:
         return container.run_container_build(
             config=config,

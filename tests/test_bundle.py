@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import shutil
@@ -2479,3 +2480,128 @@ async def test_general_tests_record_and_check_a_complete_build_env(
     host_actions = _record_host_actions(monkeypatch)
     assert await _install(other, built) == 1
     assert host_actions == []
+
+
+# --- final review I9: a root pack sees the plugins as the root build did ------
+
+
+_PACK_PLUGIN = '''
+from nginx_install.installers.base import BaseInstaller
+
+
+class PackPlugin(BaseInstaller):
+    enabled: bool = True
+    flavour: str = "default-flavour"
+
+    async def prepare(self, ctx):
+        return None
+
+    async def build(self, ctx):
+        return None
+
+    async def install(self, ctx):
+        return None
+
+    async def uninstall(self, ctx):
+        return None
+
+    async def clean(self, ctx):
+        return None
+'''
+
+
+@pytest.mark.parametrize("dry", [False, True])
+async def test_root_pack_validates_plugins_as_the_root_build_did(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry: bool,
+) -> None:
+    import sys
+
+    import yaml
+
+    from nginx_install import _plugin_worker
+    from nginx_install.installers import ExternalPluginInstaller
+
+    plugin_dir = tmp_path / "plugins"
+    plugin_dir.mkdir()
+    (plugin_dir / "pack_plugin.py").write_text(_PACK_PLUGIN, encoding="utf-8")
+    data = yaml.safe_load(built.cfg_path.read_text(encoding="utf-8"))
+    data["pymodule_paths"] = [str(plugin_dir)]
+    # flavour is omitted: only the plugin's own validation supplies it.
+    data["installers"] = [
+        {"enabled": True, "classname": "PackPlugin", "modulename": "pack_plugin"}
+    ]
+    built.cfg_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    # The real worker, without the privilege drop this test process cannot make.
+    workers: list[Any] = []
+    real_popen = subprocess.Popen
+
+    def popen(*args: Any, **kwargs: Any) -> Any:
+        workers.append(kwargs.pop("user", None))
+        kwargs.pop("group", None)
+        kwargs.pop("extra_groups", None)
+        return real_popen(*args, **kwargs)
+
+    monkeypatch.setattr(_plugin_worker.subprocess, "Popen", popen)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+
+    # What a root build records: the plugin as its worker validated it.
+    cfg = cli._load_and_validate_config(built.cfg_path)
+    [proxy] = cfg.installers
+    assert isinstance(proxy, ExternalPluginInstaller)
+    await cli._validate_plugins(cfg, [proxy], "nobody")
+    assert (proxy.validated_dumped or {}).get("flavour") == "default-flavour"
+    meta = built.gen.load_meta()
+    meta["config_fingerprint"] = cli._config_fingerprint(cfg)
+    built.gen.save_meta(meta)
+    workers.clear()
+
+    out = tmp_path / "server.tar.gz"
+    rc = await _pack(built, out, "--user", "nobody", *(["--dry"] if dry else []))
+
+    assert capsys.readouterr().err == ""
+    assert rc == 0
+    assert out.is_file() is not dry
+    assert workers == [pwd.getpwnam("nobody").pw_uid]  # validated in the worker
+    assert "pack_plugin" not in sys.modules  # never imported by root
+
+    # Without an unprivileged account, root refuses to run plugin code at all.
+    out.unlink(missing_ok=True)
+    assert await _pack(built, out) == 1
+    assert "non-root" in capsys.readouterr().err
+    assert not out.exists()
+
+
+async def test_root_pack_refuses_a_plugin_its_worker_rejects(
+    built: Built,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    async def refuse(paths: Any, payload: dict[str, Any], user: str) -> dict[str, Any]:
+        assert user == "nobody"
+        raise ValueError("PackPlugin: flavour: Input should be a valid string")
+
+    monkeypatch.setattr(cli, "run_plugin_validate_in_worker", refuse)
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.delenv("SUDO_USER", raising=False)
+    import yaml
+
+    data = yaml.safe_load(built.cfg_path.read_text(encoding="utf-8"))
+    data["pymodule_paths"] = [str(tmp_path)]
+    data["installers"] = [
+        {"enabled": True, "classname": "PackPlugin", "modulename": "pack_plugin"}
+    ]
+    built.cfg_path.write_text(yaml.safe_dump(data), encoding="utf-8")
+    out = tmp_path / "server.tar.gz"
+
+    assert await _pack(built, out, "--user", "nobody") == 1
+
+    err = capsys.readouterr().err
+    assert "Invalid plugin configuration: PackPlugin: flavour" in err
+    assert not out.exists()
