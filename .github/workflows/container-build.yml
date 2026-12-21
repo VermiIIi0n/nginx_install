@@ -81,8 +81,21 @@ jobs:
           sudo -Hu builder poetry install
       - name: Install the bundle and uninstall it
         run: |
-          cli="$(sudo -Hu builder poetry env info --path)/bin/nginx-install"
+          venv="$(sudo -Hu builder poetry env info --path)"
+          cli="$venv/bin/nginx-install"
           sudo "$cli" install-helper
           cd artifact
+          # The nginx binary the config installs: its core.sbin_path.
+          sbin="$(sudo -Hu builder "$venv/bin/python" -c 'import sys, yaml; from nginx_install.config import Config; print(Config.model_validate(yaml.safe_load(open(sys.argv[1]))).core.sbin_path)' config.yaml)"
+          test -n "$sbin"
           sudo -Hu builder "$cli" install bundle.tar.gz --no-build -c config.yaml
+          if ! { test -f "$sbin" && test -x "$sbin"; }; then
+            echo "::error::$sbin is not an executable file after install"
+            exit 1
+          fi
+          "$sbin" -V
           sudo -Hu builder "$cli" uninstall -c config.yaml
+          if test -e "$sbin" || test -L "$sbin"; then
+            echo "::error::$sbin is still there after uninstall"
+            exit 1
+          fi
