@@ -281,7 +281,7 @@ A workspace without `build_env` (built before this change) skips checks 1–3 wi
    <engine> rm -f nginx-install-<nonce>          # always, in finally
    ```
    - The command inside runs as root: `nginx-install build /work/build --user builder -c /run/nginx-install/config.yaml --jobs N`, then `nginx-install pack /work/build -c … -o /out/<file>`.
-   - The sanitised config contains no secrets. It exists only in the container's writable layer, which is deleted with the container.
+   - The sanitised config drops the MaxMind credentials and every field named like a secret; for the URL credentials it keeps, see "As built" below. It exists only in the container's writable layer, which is deleted with the container.
    - As built: the sanitised config drops the MaxMind `account_id` and `license_key` and every field named like a secret, but keeps the proxy and source URLs with any credentials in them, because the build downloads through them. Those reach only the throwaway container, by `<engine> cp`, never the image (whose build context holds only the package) nor an environment variable; the returned bundle and any kept logs are scanned and refused if they hold one (by pack's rules: URL credentials of at least 8 characters refuse; shorter ones are only redacted).
    - The workspace stays on the container's own filesystem, never a macOS bind mount, which is many times slower.
    - The build user is created in the image.
